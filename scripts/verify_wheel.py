@@ -220,6 +220,22 @@ w.set_language("en")
 assert w.fit_button.width() >= 44 and not w.photo_toolbar.two_rows
 assert w.zoom_preset_actions["fit"].text() == "Fit"
 assert set(w.zoom_preset_actions) == {"fit", "50", "100", "200"}
+# The packaged toolbar must stay one row with less canvas space than its default split.
+w.resize(1280, 800)
+app.processEvents()
+w.editor_splitter.setSizes([840, 440])
+for language, expected in (("en", "Preview unavailable"), ("zh", "调节预览不可用")):
+    w.set_language(language)
+    w.preview.set_quality("Adjustment preview unavailable")
+    for _ in range(4):
+        app.processEvents()
+    assert not w.photo_toolbar.two_rows
+    assert w.detail_label.text() == expected
+    assert w.detail_label.fontMetrics().horizontalAdvance(expected) <= w.detail_label.contentsRect().width()
+w.set_language("en")
+w.preview.set_quality("Quick preview")
+w.editor_splitter.setSizes([900, 344])
+app.processEvents()
 assert w.edit_scroll.focusPolicy() == Qt.FocusPolicy.NoFocus
 assert w.preview.focusPolicy() == Qt.FocusPolicy.StrongFocus
 assert w.preview.nextInFocusChain() is not None

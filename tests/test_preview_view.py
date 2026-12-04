@@ -766,6 +766,64 @@ def test_photo_toolbar_single_row_at_1280x800_en_zh(tmp_path, application):
         application.processEvents()
 
 
+
+def test_photo_toolbar_keeps_controls_visible_with_wider_edit_panel(tmp_path, application):
+    from PySide6.QtGui import QFontDatabase, QIcon, QPalette
+    from photocoach.settings import SettingsStore
+
+    fonts = [QFontDatabase.addApplicationFont(f"C:/Windows/Fonts/{name}")
+             for name in ("segoeui.ttf", "msyh.ttc")]
+    previous = (application.styleSheet(), application.style().objectName(),
+                QPalette(application.palette()), QIcon(application.windowIcon()))
+    desktop.configure_appearance(application)
+    win = desktop.MainWindow(settings_store=SettingsStore(tmp_path / "settings.json"))
+    try:
+        win.resize(1280, 800)
+        win.show()
+        application.processEvents()
+        win.editor_splitter.setSizes([840, 440])
+        for lang in ("en", "zh"):
+            win.set_language(lang)
+            for status in ("Quick preview", "Adjustment preview unavailable"):
+                win.preview.set_quality(status)
+                for _ in range(4):
+                    application.processEvents()
+                toolbar = win.photo_toolbar
+                assert win.width() == 1280
+                assert not toolbar.two_rows, (lang, status, toolbar.width())
+                parts = [part.geometry() for part in toolbar.parts]
+                assert all(toolbar.rect().contains(rect) for rect in parts)
+                assert all(not left.intersects(right) for i, left in enumerate(parts) for right in parts[i + 1:])
+                label = win.detail_label
+                assert label.fontMetrics().horizontalAdvance(label.text()) <= label.contentsRect().width()
+
+        # An actually narrow canvas still wraps; controls stay reachable.
+        win.editor_splitter.setSizes([675, 605])
+        for _ in range(4):
+            application.processEvents()
+        toolbar = win.photo_toolbar
+        assert toolbar.two_rows
+        parts = [part.geometry() for part in toolbar.parts]
+        assert all(toolbar.rect().contains(rect) for rect in parts)
+        assert parts[2].top() > parts[0].bottom()
+
+        win.editor_splitter.setSizes([840, 440])
+        for _ in range(4):
+            application.processEvents()
+        assert not toolbar.two_rows
+    finally:
+        _close_test_window(application, win)
+        application.setStyle(previous[1])
+        application.setStyleSheet(previous[0])
+        application.setPalette(previous[2])
+        application.setWindowIcon(previous[3])
+        for font_id in fonts:
+            if font_id >= 0:
+                QFontDatabase.removeApplicationFont(font_id)
+        application.processEvents()
+
+
+
 def _canvas_rgb_array(widget) -> np.ndarray:
     image = widget.grab().toImage().convertToFormat(widget.grab().toImage().Format.Format_RGB888)
     width, height, stride = image.width(), image.height(), image.bytesPerLine()

@@ -2834,7 +2834,11 @@ class MainWindow(QMainWindow):
             }
             self.detail_label.setText(detail_map.get(quality, quality))
         else:
-            self.detail_label.setText("Loading detail…" if quality == "Loading detail" else quality)
+            detail_map = {
+                "Loading detail": "Loading detail…",
+                "Adjustment preview unavailable": "Preview unavailable",
+            }
+            self.detail_label.setText(detail_map.get(quality, quality))
         self.detail_busy.setVisible(quality in ("Loading detail", "Refining", "Opening photo…"))
         self.fit_button.setChecked(self.preview.fit_mode)
         self.actual_size_button.setChecked(not self.preview.fit_mode and abs(self.preview.zoom - 1.0) < 1e-4)

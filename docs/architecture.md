@@ -37,6 +37,8 @@ flowchart LR
 | Connections | `connections.py`, `settings.py`, `credentials.py`, `model_catalog.py`, `budget.py`, `text_probe.py`, `models.py` | Nonsecret settings, explicit credential sources, catalogs, budgets and compatibility names |
 | Local AI | `ollama_client.py`, `local_runtime.py`, `local_models_ui.py` | Fixed loopback protocol, owned process, model preparation and cancellation |
 
+The photo toolbar measures its three groups within the allocated canvas width. A compact, fixed-width status label avoids shifting controls during preview updates; a narrow canvas moves the quality controls below navigation and comparison.
+
 ## Rendering order
 
 RAW is opened read-only. LibRaw handles sensor black/white levels, camera/custom sensor white balance, demosaicing and camera-to-linear-sRGB conversion. Its uint16 output becomes float32. Gamma is linear at decode and sRGB encoding occurs once downstream.

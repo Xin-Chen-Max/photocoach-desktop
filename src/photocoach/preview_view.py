@@ -86,8 +86,19 @@ class PhotoToolbar(QWidget):
         self.two_rows = None
         self._arrange()
 
+    def minimumSizeHint(self):
+        hint = super().minimumSizeHint()
+        nav, compare, status = (part.minimumSizeHint().width() for part in self.parts)
+        # Always allow the splitter to reach a width where wrapping is useful.
+        # Otherwise the active one-row grid's minimum blocks further shrinkage.
+        hint.setWidth(max(status, nav + compare + self.grid.horizontalSpacing()))
+        return hint
+
     def _arrange(self):
-        required=sum(part.minimumSizeHint().width() for part in self.parts)+3*self.grid.horizontalSpacing()
+        required = (
+            sum(part.minimumSizeHint().width() for part in self.parts)
+            + 2 * self.grid.horizontalSpacing()
+        )
         narrow = self.width() < max(740,required)
         if narrow == self.two_rows:
             return
@@ -100,12 +111,19 @@ class PhotoToolbar(QWidget):
         if narrow:
             self.grid.addWidget(self.parts[2], 1, 0, 1, 3, Qt.AlignmentFlag.AlignLeft)
         else:
-            self.grid.addWidget(self.parts[2], 0, 3, Qt.AlignmentFlag.AlignRight)
+            self.grid.addWidget(self.parts[2], 0, 2, Qt.AlignmentFlag.AlignRight)
 
     def refresh_layout(self):
         self.two_rows = None
         self._arrange()
         self.updateGeometry()
+
+    def event(self, event):
+        handled = super().event(event)
+        # The retry control can appear without a toolbar resize.
+        if event.type() == QEvent.Type.LayoutRequest:
+            self._arrange()
+        return handled
 
     def resizeEvent(self, event):
         super().resizeEvent(event)

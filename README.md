@@ -44,7 +44,7 @@ Extract the whole ZIP and run **PhotoCoach/PhotoCoach.exe**. Keep `_internal` be
 - Natural / As Shot and Neutral base rendering, a shared RGB curve, 3-way Color Grading (Shadows / Midtones / Highlights wheels with blend & balance), and an eight-color HSL mixer.
 - Crop, straighten, manual lens distortion/vignetting, non-destructive spot removal / healing (`Heal` / `Clone`), and up to four linear, radial, or brush masks with perceptual luminance-range (`Luma min` / `Luma max` / `Range feather`) and edge-aware guided filtering (anti-halo).
 - Calibrated detail engine: sharpening, edge masking, luminance noise reduction, and color noise reduction running before display reduction.
-- Progressive previews, 100% detail inspection, seamless zoom pyramid, histogram, clipping overlays, and a neutral white balance picker.
+- Progressive previews, 100% detail inspection, seamless zoom pyramid, histogram, clipping overlays, and a neutral white balance picker. The photo toolbar keeps its controls on one row when they fit; on narrow canvases, the quality controls move below.
 - Named snapshots with zoom/pan-preserving A/B comparison, grouped undo/redo, and local Schema 15 projects that preserve full edit history.
 - Full-resolution JPEG and 16-bit TIFF export with an embedded sRGB profile.
 - Autonomous multimodal coaching agent (Agent v2) with a bounded ReAct state-graph runtime (`observe -> reason -> tool_call -> trial_render -> reflect -> finalize`), default multi-pass **Full Retouch** & **Coach** modes, visual reflexion trial self-repair (including `halo_bleed` anti-halo checks & silhouette isolation), manual **Did it help?** follow-up review, and strict turn/budget limits.

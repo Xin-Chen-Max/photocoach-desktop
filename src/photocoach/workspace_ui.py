@@ -850,7 +850,14 @@ def build_workspace(self) -> None:
     self.zoom_preset_button.setMenu(zoom_menu)
     self.detail_label = QLabel("Quick preview")
     self.detail_label.setProperty("secondary", True)
-    self.detail_label.setFixedWidth(self.detail_label.fontMetrics().horizontalAdvance('Adjustment preview unavailable')+8)
+    # Keep a stable slot across quality updates, but don't reserve width for the
+    # long internal error state. _view_status displays it as "Preview unavailable".
+    self.detail_label.ensurePolished()
+    status_metrics = self.detail_label.fontMetrics()
+    self.detail_label.setFixedWidth(max(status_metrics.horizontalAdvance(text) for text in (
+        "Preview unavailable", "Detail unavailable", "Opening photo…",
+        "调节预览不可用", "正在打开照片…",
+    )) + 8)
     self.clipping=QPushButton('Clipping')
     self.clipping.setCheckable(True)
     self.clipping.setAccessibleName("Show SDR clipping overlay")
