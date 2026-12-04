@@ -337,3 +337,16 @@ class ConnectionStore:
             self.path.unlink(missing_ok=True)
         except (OSError, ValueError):
             raise SettingsError("clear") from None
+
+    @property
+    def ui_preferences_path(self) -> Path:
+        return SettingsStore(self.path).ui_preferences_path
+
+    def load_panel_states(self) -> dict[str, bool]:
+        return SettingsStore(self.path).load_panel_states()
+
+    def save_panel_states(self, panels: dict[str, bool]) -> None:
+        SettingsStore(self.path).save_panel_states(panels)
+
+    def clear_panel_states(self) -> None:
+        SettingsStore(self.path).clear_panel_states()

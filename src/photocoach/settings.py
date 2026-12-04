@@ -28,6 +28,23 @@ _BUDGET_FIELDS = frozenset(("call_limit", "budget_usd", "reserve_usd",
 _DOCUMENT_FIELDS = frozenset(("schema_version", "config", "budget", "key_source", "key_environment"))
 _KEY_SOURCES = frozenset(("session", "environment", "saved"))
 
+UI_PREFERENCES_SCHEMA_VERSION = 1
+MAX_UI_PREFERENCES_BYTES = 16 * 1024
+DEFAULT_PANEL_STATES: dict[str, bool] = {
+    "light": True,
+    "crop": False,
+    "lens": False,
+    "detail": False,
+    "local": False,
+    "spots": False,
+    "color": False,
+    "curve": False,
+    "color_mixer": False,
+    "color_grading": False,
+}
+PANEL_STATE_KEYS = frozenset(DEFAULT_PANEL_STATES)
+_UI_PREFERENCES_FIELDS = frozenset(("schema_version", "panels"))
+
 
 @dataclass(frozen=True)
 class ApiSettings:
@@ -143,6 +160,30 @@ def parse_schema1(raw: bytes) -> ApiSettings:
         raise SettingsError() from None
 
 
+def validate_panel_states(values: dict[str, bool], *, strict: bool = False) -> dict[str, bool]:
+    """Validate sidebar panel collapse/expand flags against the exact 10-panel allowlist."""
+    _require(type(values) is dict)
+    _require(not (values.keys() - PANEL_STATE_KEYS))
+    if strict:
+        _require(values.keys() == PANEL_STATE_KEYS)
+    for value in values.values():
+        _require(type(value) is bool)
+    return {key: values.get(key, default) for key, default in DEFAULT_PANEL_STATES.items()}
+
+
+def parse_ui_preferences(raw: bytes) -> dict[str, bool]:
+    """Parse strict schema-1 sidebar panel states without touching connection settings."""
+    try:
+        _require(len(raw) <= MAX_UI_PREFERENCES_BYTES)
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_reject_duplicate_fields,
+                          parse_constant=_reject_json_constant)
+        _require(type(data) is dict and data.keys() == _UI_PREFERENCES_FIELDS)
+        _require(type(data["schema_version"]) is int and data["schema_version"] == UI_PREFERENCES_SCHEMA_VERSION)
+        return validate_panel_states(data["panels"], strict=True)
+    except (UnicodeError, ValueError, TypeError, KeyError, RecursionError):
+        raise SettingsError() from None
+
+
 class SettingsStore:
     """A small atomic JSON file; the file contains no key or credential target."""
 
@@ -210,6 +251,64 @@ class SettingsStore:
     def clear(self) -> None:
         try:
             self.path.unlink(missing_ok=True)
+        except (OSError, ValueError):
+            raise SettingsError("clear") from None
+
+    @property
+    def ui_preferences_path(self) -> Path:
+        """Sibling JSON file storing non-secret UI layout flags separately from settings.json."""
+        return self.path.with_name("ui_preferences.json")
+
+    def load_panel_states(self) -> dict[str, bool]:
+        """Load persisted sidebar panel expand/collapse flags or clean defaults if missing."""
+        try:
+            with self.ui_preferences_path.open("rb") as stream:
+                raw = stream.read(MAX_UI_PREFERENCES_BYTES + 1)
+        except FileNotFoundError:
+            return dict(DEFAULT_PANEL_STATES)
+        except (OSError, ValueError):
+            raise SettingsError("read") from None
+        return parse_ui_preferences(raw)
+
+    def save_panel_states(self, panels: dict[str, bool]) -> None:
+        """Validate and atomically persist sidebar panel states into ui_preferences.json."""
+        normalized = validate_panel_states(panels)
+        document = {"schema_version": UI_PREFERENCES_SCHEMA_VERSION, "panels": normalized}
+        try:
+            raw = (json.dumps(document, ensure_ascii=False, allow_nan=False,
+                              sort_keys=True, indent=2) + "\n").encode("utf-8")
+        except (TypeError, ValueError, UnicodeError):
+            raise SettingsError() from None
+        _require(len(raw) <= MAX_UI_PREFERENCES_BYTES)
+        target = self.ui_preferences_path
+        temporary = None
+        descriptor = None
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            descriptor, name = tempfile.mkstemp(prefix=".photocoach-ui-prefs-", suffix=".tmp", dir=target.parent)
+            temporary = Path(name)
+            with os.fdopen(descriptor, "wb") as stream:
+                descriptor = None
+                stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, target)
+            temporary = None
+        except (OSError, ValueError):
+            raise SettingsError("save") from None
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
+            if temporary is not None:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def clear_panel_states(self) -> None:
+        """Remove ui_preferences.json only without touching settings.json."""
+        try:
+            self.ui_preferences_path.unlink(missing_ok=True)
         except (OSError, ValueError):
             raise SettingsError("clear") from None
 

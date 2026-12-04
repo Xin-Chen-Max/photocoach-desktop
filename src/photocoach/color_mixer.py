@@ -12,7 +12,11 @@ COLOR_KEYS = tuple(name.lower() for name in COLOR_NAMES)
 CENTERS = np.array((0, 30, 60, 120, 180, 240, 270, 300, 360), np.float32) / 360
 CENTERS_LO = np.ascontiguousarray(CENTERS[:-1])
 CENTERS_SPAN = np.ascontiguousarray(CENTERS[1:] - CENTERS[:-1])
-CENTERS_INNER = tuple(np.float32(center) for center in CENTERS[1:8])
+# Every band boundary is an exact multiple of 1/12, so int(hue * 12) in 0..12 maps 1:1 to a band.
+_SECTOR_TO_BAND = np.array((0, 1, 2, 2, 3, 3, 4, 4, 5, 6, 7, 7, 7), dtype=np.intp)
+CENTERS_LO_12 = np.ascontiguousarray(CENTERS_LO[_SECTOR_TO_BAND])
+CENTERS_SPAN_12 = np.ascontiguousarray(CENTERS_SPAN[_SECTOR_TO_BAND])
+_COLOR_MIXER_BLOCK_PX = 131_072
 AXES = ("hue", "saturation", "lightness")
 NEUTRAL_BANDS = ((0., 0., 0.),) * 8
 
@@ -24,7 +28,11 @@ def _prepared_bands(bands: tuple[tuple[float, float, float], ...]):
     for axis in range(3):
         column = table[:, axis]
         if np.any(column):
-            active.append((axis, np.ascontiguousarray(column[:-1]), np.ascontiguousarray(column[1:])))
+            active.append((
+                axis,
+                np.ascontiguousarray(column[:-1][_SECTOR_TO_BAND]),
+                np.ascontiguousarray(column[1:][_SECTOR_TO_BAND]),
+            ))
     return tuple(active)
 
 
@@ -74,10 +82,15 @@ def apply_color_mixer(rgb, mixer, *, scratch: Scratch | None = None):
     protection fades from zero at S=0 to full strength at S=.1. S/L move toward
     available headroom; positive values are not exposure multipliers.
     """
-    if mixer.neutral:
+    if mixer.neutral or rgb.size == 0:
         return
     if scratch is None:
         scratch = Scratch()
+    rows_per_block = max(1, _COLOR_MIXER_BLOCK_PX // max(1, rgb.shape[1]))
+    if rgb.shape[0] > rows_per_block:
+        for top in range(0, rgb.shape[0], rows_per_block):
+            apply_color_mixer(rgb[top : top + rows_per_block], mixer, scratch=scratch)
+        return
     shape = rgb.shape[:2]
     red = scratch.get("hsl_r", shape, np.float32)
     green = scratch.get("hsl_g", shape, np.float32)
@@ -92,13 +105,13 @@ def apply_color_mixer(rgb, mixer, *, scratch: Scratch | None = None):
     lightness = scratch.get("hsl_light", shape, np.float32)
     saturation = scratch.get("hsl_sat", shape, np.float32)
     hue = scratch.get("hsl_hue", shape, np.float32)
+    hue12 = scratch.get("hsl_h12", shape, np.float32)
     buf0 = scratch.get("hsl_b0", shape, np.float32)
     buf1 = scratch.get("hsl_b1", shape, np.float32)
     buf2 = scratch.get("hsl_b2", shape, np.float32)
-    colored = scratch.get("hsl_col", shape, np.bool_)
+    is_gray = scratch.get("hsl_col", shape, np.bool_)
     mask = scratch.get("hsl_mask", shape, np.bool_)
-    index = scratch.get("hsl_idx", shape, np.uint8)
-    mask_u8 = mask.view(np.uint8)
+    idx12 = scratch.get("hsl_idx12", shape, np.intp)
 
     np.maximum(red, green, out=maximum)
     np.maximum(maximum, blue, out=maximum)
@@ -106,98 +119,108 @@ def apply_color_mixer(rgb, mixer, *, scratch: Scratch | None = None):
     np.minimum(minimum, blue, out=minimum)
     np.subtract(maximum, minimum, out=chroma)
     np.add(maximum, minimum, out=lightness)
-    lightness *= np.float32(.5)
-    np.greater(chroma, 0, out=colored)
-    saturation.fill(0)
+    lightness *= np.float32(0.5)
+
     # At almost-white/black pixels float32 can round L to an endpoint while
-    # chroma is still nonzero. HSL S is bounded; avoid an endpoint division by 0.
-    np.multiply(lightness, np.float32(2), out=buf0)
-    np.subtract(buf0, np.float32(1), out=buf0)
+    # chroma is still nonzero. Adding is_gray keeps denominator >= 1 for grays
+    # so unconditional SIMD division stays finite with +0.0 saturation.
+    np.equal(chroma, np.float32(0.0), out=is_gray)
+    np.multiply(lightness, np.float32(2.0), out=buf0)
+    np.subtract(buf0, np.float32(1.0), out=buf0)
     np.abs(buf0, out=buf0)
-    np.subtract(np.float32(1), buf0, out=buf0)
+    np.subtract(np.float32(1.0), buf0, out=buf0)
     np.maximum(buf0, chroma, out=buf0)
-    np.divide(chroma, buf0, out=saturation, where=colored)
-    hue.fill(0)
-    difference = buf0
-    off = buf1
-    off.fill(0)
-    for channel, offset in ((0, 0), (1, 2), (2, 4)):
-        np.equal(maximum, channels[channel], out=mask)
-        np.logical_and(colored, mask, out=mask)
-        np.subtract(channels[(channel+1) % 3], channels[(channel+2) % 3], out=buf2)
-        np.copyto(difference, buf2, where=mask)
-        np.copyto(off, np.float32(offset), where=mask)
-    np.divide(difference, chroma, out=hue, where=colored)
-    np.add(hue, off, out=hue, where=colored)
-    hue /= np.float32(6)
-    np.less(hue, np.float32(0), out=mask)
-    np.add(hue, np.float32(1), out=hue, where=mask)
-    hue += np.float32(0)
-    index.fill(0)
-    for center in CENTERS_INNER:
-        np.greater_equal(hue, center, out=mask)
-        index += mask_u8
-    blend = buf0
-    protection = buf1
-    tmp = buf2
-    np.take(CENTERS_LO, index, out=blend)
+    buf0 += is_gray
+    np.divide(chroma, buf0, out=saturation)
+
+    # Branchless RGB -> Hue with tie-breaking precedence matching B > G > R.
+    np.subtract(green, blue, out=buf0)
+    buf1.fill(np.float32(0.0))
+    np.equal(maximum, green, out=mask)
+    np.subtract(blue, red, out=buf2)
+    buf0 = np.where(mask, buf2, buf0)
+    buf1 = np.where(mask, np.float32(2.0), buf1)
+    np.equal(maximum, blue, out=mask)
+    np.subtract(red, green, out=buf2)
+    buf0 = np.where(mask, buf2, buf0)
+    buf1 = np.where(mask, np.float32(4.0), buf1)
+    np.add(chroma, is_gray, out=buf2)
+    np.divide(buf0, buf2, out=hue)
+    hue += buf1
+    np.logical_not(is_gray, out=mask)
+    hue *= mask
+    hue /= np.float32(6.0)
+    np.less(hue, np.float32(0.0), out=mask)
+    hue += mask
+    hue += np.float32(0.0)
+
+    np.multiply(hue, np.float32(12.0), out=hue12)
+    np.copyto(idx12, hue12, casting="unsafe")
+    np.clip(idx12, 0, 12, out=idx12)
+
+    blend = CENTERS_LO_12[idx12]
     np.subtract(hue, blend, out=blend)
-    np.take(CENTERS_SPAN, index, out=tmp)
-    blend /= tmp
-    np.multiply(blend, np.float32(2), out=tmp)
-    np.subtract(np.float32(3), tmp, out=tmp)
-    np.multiply(blend, tmp, out=tmp)
-    blend *= tmp
-    np.divide(saturation, np.float32(.1), out=protection)
-    np.clip(protection, 0, 1, out=protection)
-    np.multiply(protection, np.float32(2), out=tmp)
-    np.subtract(np.float32(3), tmp, out=tmp)
-    np.multiply(protection, tmp, out=tmp)
-    protection *= tmp
+    blend /= CENTERS_SPAN_12[idx12]
+    np.multiply(blend, np.float32(2.0), out=buf2)
+    np.subtract(np.float32(3.0), buf2, out=buf2)
+    np.multiply(blend, buf2, out=buf2)
+    blend *= buf2
+
+    protection = buf1
+    np.divide(saturation, np.float32(0.1), out=protection)
+    np.clip(protection, np.float32(0.0), np.float32(1.0), out=protection)
+    np.multiply(protection, np.float32(2.0), out=buf2)
+    np.subtract(np.float32(3.0), buf2, out=buf2)
+    np.multiply(protection, buf2, out=buf2)
+    protection *= buf2
+
     one_minus_blend = chroma
-    np.subtract(np.float32(1), blend, out=one_minus_blend)
-    amount = maximum
+    np.subtract(np.float32(1.0), blend, out=one_minus_blend)
+
+    hue_changed = False
     for axis, band_lo, band_hi in _prepared_bands(mixer.bands):
-        np.take(band_lo, index, out=amount)
+        amount = band_lo[idx12]
         amount *= one_minus_blend
-        np.take(band_hi, index, out=tmp)
-        tmp *= blend
-        amount += tmp
+        hi_val = band_hi[idx12]
+        hi_val *= blend
+        amount += hi_val
         amount *= protection
         if axis == 0:
-            amount /= np.float32(360)
+            hue_changed = True
+            amount /= np.float32(360.0)
             hue += amount
-            np.greater_equal(hue, np.float32(1), out=mask)
-            np.subtract(hue, np.float32(1), out=hue, where=mask)
-            np.less(hue, np.float32(0), out=mask)
-            np.add(hue, np.float32(1), out=hue, where=mask)
-            hue += np.float32(0)
+            np.greater_equal(hue, np.float32(1.0), out=mask)
+            hue -= mask
+            np.less(hue, np.float32(0.0), out=mask)
+            hue += mask
+            hue += np.float32(0.0)
         else:
-            amount /= np.float32(100)
+            amount /= np.float32(100.0)
             target = saturation if axis == 1 else lightness
-            np.subtract(np.float32(1), target, out=tmp)
-            np.less(amount, 0, out=mask)
-            np.copyto(tmp, target, where=mask)
-            np.multiply(amount, tmp, out=tmp)
-            target += tmp
-            np.clip(target, 0, 1, out=target)
+            np.subtract(np.float32(1.0), target, out=buf2)
+            headroom = np.where(amount < np.float32(0.0), target, buf2)
+            headroom *= amount
+            target += headroom
+            np.clip(target, np.float32(0.0), np.float32(1.0), out=target)
+
     amplitude = buf0
-    np.subtract(np.float32(1), lightness, out=amplitude)
+    np.subtract(np.float32(1.0), lightness, out=amplitude)
     np.minimum(lightness, amplitude, out=amplitude)
     amplitude *= saturation
-    hue12 = buf1
+    if hue_changed:
+        np.multiply(hue, np.float32(12.0), out=hue12)
     k = buf2
     tmp = maximum
-    np.multiply(hue, np.float32(12), out=hue12)
     for channel, offset in enumerate((0, 8, 4)):
         np.add(np.float32(offset), hue12, out=k)
-        np.greater_equal(k, np.float32(12), out=mask)
-        np.subtract(k, np.float32(12), out=k, where=mask)
-        np.subtract(k, np.float32(3), out=tmp)
-        np.subtract(np.float32(9), k, out=k)
+        np.greater_equal(k, np.float32(12.0), out=mask)
+        np.multiply(mask, np.float32(12.0), out=tmp)
+        k -= tmp
+        np.subtract(k, np.float32(3.0), out=tmp)
+        np.subtract(np.float32(9.0), k, out=k)
         np.minimum(tmp, k, out=tmp)
-        np.minimum(tmp, np.float32(1), out=tmp)
-        np.maximum(np.float32(-1), tmp, out=tmp)
+        np.minimum(tmp, np.float32(1.0), out=tmp)
+        np.maximum(np.float32(-1.0), tmp, out=tmp)
         tmp *= amplitude
         np.subtract(lightness, tmp, out=channels[channel])
-        np.clip(channels[channel], 0, 1, out=rgb[..., channel])
+        np.clip(channels[channel], np.float32(0.0), np.float32(1.0), out=rgb[..., channel])

@@ -67,7 +67,7 @@ def summarize_parameter_deltas(before_params: dict[str, Any], current_params: di
             "after_angle": round(float(current_ev.composition.angle), 3),
         })
 
-    for field in ("distortion", "vignetting_ev"):
+    for field in ("distortion", "vignetting_ev", "ca_red", "ca_blue"):
         b_val = getattr(before_ev.lens_corrections, field)
         c_val = getattr(current_ev.lens_corrections, field)
         if b_val != c_val:
@@ -373,24 +373,82 @@ class SessionWorkingMemory:
 def _estimate_message_tokens(msg: dict[str, Any]) -> int:
     role = msg.get("role")
     if role == "user":
-        text_len = len(msg.get("text", ""))
-        img_count = len(msg.get("images", ()))
+        text_len = len(msg.get("text") or "")
+        img_count = len(msg.get("images") or ())
         return text_len // 4 + img_count * 256
     if role == "tool_results":
         total = 0
-        for r in msg.get("results", ()):
-            total += len(json.dumps(r.payload, ensure_ascii=False)) // 4
+        for r in (msg.get("results") or ()):
+            total += len(json.dumps(r.payload, ensure_ascii=False, default=str)) // 4
             total += len(r.images) * 256
         return total
     return len(json.dumps(msg, ensure_ascii=False, default=str)) // 4
 
 
+def measure_conversation_budget(messages: list[dict[str, Any]]) -> dict[str, int]:
+    """Compute deterministic estimated tokens and image counts across canonical conversation messages."""
+    if not isinstance(messages, (list, tuple)):
+        return {"est_tokens": 0, "images": 0, "tool_images": 0, "messages": 0}
+    est_tokens = 0
+    total_images = 0
+    tool_images = 0
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        est_tokens += _estimate_message_tokens(msg)
+        role = msg.get("role")
+        if role == "user":
+            total_images += len(msg.get("images") or ())
+        elif role == "tool_results":
+            for r in (msg.get("results") or ()):
+                n_imgs = len(getattr(r, "images", ()) or ())
+                total_images += n_imgs
+                tool_images += n_imgs
+    return {
+        "est_tokens": int(est_tokens),
+        "images": int(total_images),
+        "tool_images": int(tool_images),
+        "messages": len(messages),
+    }
+
+
+def compact_conversation_with_stats(
+    messages: list[dict[str, Any]],
+    max_est_tokens: int = 6000,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Run `compact_conversation` and return `(compacted_messages, reduction_stats)`."""
+    before = measure_conversation_budget(messages)
+    compacted = compact_conversation(messages, max_est_tokens=max_est_tokens)
+    after = measure_conversation_budget(compacted)
+    tokens_saved = max(0, before["est_tokens"] - after["est_tokens"])
+    images_evicted = max(0, before["images"] - after["images"])
+    stats = {
+        "applied": bool(images_evicted > 0 or tokens_saved > 0),
+        "before_est_tokens": before["est_tokens"],
+        "after_est_tokens": after["est_tokens"],
+        "tokens_saved": tokens_saved,
+        "before_images": before["images"],
+        "after_images": after["images"],
+        "images_evicted": images_evicted,
+        "before_tool_images": before["tool_images"],
+        "after_tool_images": after["tool_images"],
+    }
+    return compacted, stats
+
+
 def compact_conversation(messages: list[dict[str, Any]], max_est_tokens: int = 6000) -> list[dict[str, Any]]:
     """Evict older tool-returned images when context grows, keeping initial and latest images pinned."""
-    copied = [dict(m) for m in messages]
+    copied = []
+    for m in messages:
+        cm = dict(m)
+        if cm.get("role") == "user" and cm.get("images") is not None:
+            cm["images"] = list(cm["images"])
+        if cm.get("role") == "tool_results" and "results" in cm:
+            cm["results"] = list(cm.get("results") or ())
+        copied.append(cm)
     tool_img_indices = [
         idx for idx, msg in enumerate(copied)
-        if msg.get("role") == "tool_results" and any(r.images for r in msg.get("results", ()))
+        if msg.get("role") == "tool_results" and any(r.images for r in (msg.get("results") or ()))
     ]
     if len(tool_img_indices) <= 1 and sum(_estimate_message_tokens(m) for m in copied) <= max_est_tokens:
         return copied
@@ -401,7 +459,7 @@ def compact_conversation(messages: list[dict[str, Any]], max_est_tokens: int = 6
         if idx == keep_idx:
             continue
         new_results = []
-        for r in copied[idx].get("results", ()):
+        for r in (copied[idx].get("results") or ()):
             if r.images:
                 new_payload = dict(r.payload)
                 new_payload["compacted_images"] = [img.label for img in r.images]
@@ -413,6 +471,40 @@ def compact_conversation(messages: list[dict[str, Any]], max_est_tokens: int = 6
             [i for i in tool_img_indices if i > idx]
         ) <= 1:
             break
+
+    if keep_idx >= 0 and sum(_estimate_message_tokens(m) for m in copied) > max_est_tokens:
+        results = copied[keep_idx].get("results") or ()
+        img_pos = [pos for pos, r in enumerate(results) if r.images]
+        if len(img_pos) > 1:
+            last_pos = img_pos[-1]
+            new_results = list(results)
+            for pos in img_pos:
+                if pos == last_pos:
+                    continue
+                r = new_results[pos]
+                new_payload = dict(r.payload)
+                new_payload["compacted_images"] = [img.label for img in r.images]
+                new_results[pos] = ToolResult(r.call_id, r.name, r.ok, new_payload, images=(), error=r.error)
+                copied[keep_idx]["results"] = new_results
+                if sum(_estimate_message_tokens(m) for m in copied) <= max_est_tokens:
+                    break
+        if sum(_estimate_message_tokens(m) for m in copied) > max_est_tokens:
+            results = copied[keep_idx].get("results") or ()
+            img_pos = [pos for pos, r in enumerate(results) if r.images]
+            if img_pos:
+                last_pos = img_pos[-1]
+                last_res = results[last_pos]
+                if len(last_res.images) > 1:
+                    new_results = list(results)
+                    new_payload = dict(last_res.payload)
+                    prior = list(new_payload.get("compacted_images") or ())
+                    prior.extend(img.label for img in last_res.images[:-1])
+                    new_payload["compacted_images"] = prior
+                    new_results[last_pos] = ToolResult(
+                        last_res.call_id, last_res.name, last_res.ok, new_payload,
+                        images=last_res.images[-1:], error=last_res.error,
+                    )
+                    copied[keep_idx]["results"] = new_results
     return copied
 
 
@@ -769,11 +861,11 @@ PLAYBOOK_CARDS: tuple[PlaybookCard, ...] = (
     ),
     PlaybookCard(
         "pb_lens_corrections",
-        "Manual Lens Distortion & Vignetting",
-        "lens distortion barrel pincushion vignette corners 镜头 畸变 暗角 边缘",
-        "Use lens_corrections.distortion (-100..+100) for barrel/pincushion bowing and vignetting_ev (-2..+2 EV) for linear-light corner brightening or framing. Geometry changes invalidate regional luminance comparisons.",
+        "Manual Lens Distortion, Vignetting & Lateral Chromatic Aberration",
+        "lens distortion barrel pincushion vignette corners chromatic aberration lateral ca fringe defringe ca_red ca_blue 镜头 畸变 暗角 边缘 色差 紫边 彩边 红青 蓝黄",
+        "Use lens_corrections.distortion (-100..+100) for barrel/pincushion bowing, vignetting_ev (-2..+2 EV) for linear-light corner brightening or framing, and ca_red / ca_blue (-100..+100) for +/-0.5% radial Red/Blue defringing (inspect high-contrast corners at 100% first). Geometry changes invalidate regional luminance comparisons.",
         ("lens_corrections",),
-        "Use visual verification checks when distortion changes.",
+        "Use visual verification checks when distortion changes, and check 100% corners when adjusting ca_red/ca_blue.",
     ),
     PlaybookCard(
         "pb_stop_abstain",
@@ -790,6 +882,38 @@ PLAYBOOK_CARDS: tuple[PlaybookCard, ...] = (
         "When follow_up is present, give a direct verdict first (helped / mixed / neutral or reverted / regressed) comparing prior_advice, actual parameter_deltas, undo/redo history, and before-vs-current application_evidence. Separate measured pixel/histogram changes from subjective preference, and choose decision='stop' with actions=[] when the edit already met the goal or was reverted.",
         (),
         "Stop cleanly once the adjustment achieves the goal or was intentionally reverted, rather than stacking redundant edits.",
+    ),
+    PlaybookCard(
+        "pb_spots_cleanup",
+        "Spot Removal, Sensor Dust & Blemish Healing",
+        "spot spots removal heal clone dust sensor blemish distraction speck 污点 修复 除尘 传感器灰尘 杂物 仿制 去除 斑点",
+        "Open Spot removal panel (Edit on photo; up to 64 circular spots in original-oriented coordinates) for sensor dust, specks, or distractions. Choose Heal on smooth skies or skin so perimeter luminance and gradient blend seamlessly, and Clone near sharp boundaries or repeating textures to prevent smears. Inspect native pixels first, keep spot size tight around each blemish (0.3%-15.0%) with ~50% feather, and drag source ring onto uniform nearby texture. Coach actions cannot add or alter spots.",
+        ("spots",),
+        "Stop if healed spots show repeated texture patterns, blurred borders, or blotchy patches.",
+    ),
+    PlaybookCard(
+        "pb_split_compare",
+        "Canvas Split Wipe, Hold (\\) & Snapshot A/B Comparison",
+        "split wipe compare before after hold backslash divider snapshot a/b baseline peek verify overedit 分屏 对比 卷帘 按住 反斜杠 原片基准 快照 比较 过度修图",
+        "To inspect restraint before committing a look, use main-canvas Split Wipe (draggable vertical divider clamped 5%-95%, double-click to reset 50%, Left/Right arrows to nudge) or momentary Hold (\\) to peek against Baseline or an active Snapshot A/B checkpoint at matching zoom and pan. Both views are display-only (activating Split Wipe from Baseline/A/B returns state comparison to Edited without altering parameters), and candidate looks belong in History -> Snapshots.",
+        (),
+        "Stop or dial back parameters when Split Wipe or Hold (\\) exposes crushed blacks, unnatural transitions, unwanted casts, or lost highlight texture versus Baseline.",
+    ),
+    PlaybookCard(
+        "pb_export_output",
+        "Export Sizing, JPEG Quality & Web/Print Settings",
+        "export save jpeg jpg tiff quality resize long edge web print screen sharing 导出 保存 输出 文件 压缩 画质 尺寸 长边 网页 打印 输出锐化",
+        "In the Export dialog, choose Original size or Max long edge (64-32768 px, strictly no upscaling), JPEG quality 1-100 (default 95, ~85-95 for web) or lossless 16-bit TIFF, and luminance-only Output sharpening (None, Screen for web resizing, or Print for physical prints). Coach actions cannot export files or change export settings.",
+        (),
+        "Stop recommending extra image edits when the user only asks for export sizing, JPEG compression, or TIFF format guidance.",
+    ),
+    PlaybookCard(
+        "pb_look_presets",
+        "Reusable Look Presets & Portable Bundles",
+        "preset presets starter bundle json builtin reusable 调色预设 内置预设 风格预设 暖调胶片 清透纪实 柔和雾感 高反差黑白 冷调蓝时 预设包 导入预设 导出预设",
+        "Open Edit -> Presets (five read-only built-in starter looks: Warm Film, Crisp Editorial, Muted Matte, High-Contrast B&W, Cool Twilight), up to 64 user presets, or portable photocoach-preset-bundle JSON Import/Export. Preset application runs in one Undo step updating vignetting_ev plus global style controls while preserving crop, spots, distortion, CA, plus goal; leave Apply WB and Apply masks unchecked unless replacing photo white balance or masks. Coach actions never save, mutate, or export presets.",
+        (),
+        "Stop recommending extra image edits when the user only asks to save, share, import, export, or pick a starter look preset.",
     ),
 )
 

@@ -135,7 +135,7 @@ def test_v5_migration_all_history_and_strict_current_schema(tmp_path):
             for item in value:strip(item)
     strip(data);data['schema_version']=5;data['pipeline_version']='phase1-sdr-srgb-v5'
     old=copy.deepcopy(data);up=upgrade_project(data)
-    assert old==data and up['schema_version']==14
+    assert old==data and up['schema_version']==15
     undo,redo=validate_project(up)
     assert undo==store.undo_stack and redo==store.redo_stack
     broken=copy.deepcopy(up);broken['state']['parameters'].pop('local_gradients')
@@ -257,14 +257,25 @@ def test_schema13_to_14_migration_and_legacy_mask_rejection(tmp_path):
     store.set_parameter("spots", (SpotRemoval("s1", (0.3, 0.4), (0.5, 0.4)),))
     store.set_parameter("local_gradients", (gradient(),))
     doc = snapshot_project(store)
-    assert doc["schema_version"] == 14
+    assert doc["schema_version"] == 15
 
     v13_doc = copy.deepcopy(doc)
+    def _strip_ca(node):
+        if isinstance(node, dict):
+            if isinstance(node.get("lens_corrections"), dict):
+                node["lens_corrections"].pop("ca_red", None)
+                node["lens_corrections"].pop("ca_blue", None)
+            for child in node.values():
+                _strip_ca(child)
+        elif isinstance(node, list):
+            for child in node:
+                _strip_ca(child)
+    _strip_ca(v13_doc)
     v13_doc["schema_version"] = 13
     v13_doc["pipeline_version"] = "phase1-sdr-srgb-v13"
     v13_doc["source"]["byte_length"] = src.stat().st_size
     upgraded = upgrade_project(v13_doc)
-    assert upgraded["schema_version"] == 14
+    assert upgraded["schema_version"] == 15
     validate_project(upgraded)
 
     v14_mask = gradient(luma_max=0.35, edge_aware=True).to_dict()

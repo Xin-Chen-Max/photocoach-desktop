@@ -451,3 +451,242 @@ def test_halo_bleed_detector_flags_unmasked_orb_and_passes_isolated_mask():
     ref_ok = build_reflexion_prompt_summary(rep_ok, delta_ok)
     assert not any("halo_bleed" in w_msg for w_msg in delta_ok["warnings"])
     assert not ref_ok["needs_repair"]
+
+
+def test_lateral_ca_requires_100pct_inspection_while_distortion_and_vignetting_stay_unblocked():
+    from photocoach.adjustments import render_edit
+    from photocoach.coach_agent import evaluate_trial_candidate
+    from photocoach.composition import Composition
+    from photocoach.gradients import RenderGeometry
+    from photocoach.imaging import quantize_srgb
+
+    _, base_request = setup_request()
+    req = replace(base_request, question="Clean lateral chromatic aberration at corners.")
+    plan = parse_plan(workflow(
+        decision="recommend",
+        checks=[dict(region="whole", metric="visual", direction="visual", expectation="Confirm corner edges look clean.")],
+    ))
+    h, w = 96, 144
+    yy, xx = np.mgrid[:h, :w]
+    base_pat = (0.08 + 0.65 * (0.5 + 0.45 * np.sin(0.25 * xx) * np.sin(0.25 * yy))).astype(np.float32)
+    linear = np.stack([base_pat, base_pat * 0.96, base_pat * 1.04], axis=-1).astype(np.float32)
+
+    def render_ca(values):
+        g = RenderGeometry.full((w, h), values.composition, (w, h), values.lens_corrections.distortion)
+        return quantize_srgb(render_edit(linear, values, geometry=g, source_linear=linear))
+
+    ca_acts = resolve_actions([
+        {"operation": "set", "parameter": "lens_corrections.ca_red", "value": 45},
+        {"operation": "set", "parameter": "lens_corrections.ca_blue", "value": -35},
+    ], EditValues(), (w, h))
+
+    # 1. Uninspected lateral CA is blocked with ca_requires_100pct (EN & ZH notices).
+    rep_blocked, delta_blocked = evaluate_trial_candidate(req, plan, ca_acts, render_ca, allow_detail=False)
+    assert rep_blocked.status == "blocked" and rep_blocked.can_apply is False
+    assert delta_blocked["failed_checks"] == ["ca_requires_100pct"]
+    assert "100%" in rep_blocked.notices[0][0] and "100%" in rep_blocked.notices[0][1]
+
+    # 1b. Center-only inspection (allow_detail=True, allow_ca=False) unlocks Detail but STILL blocks lateral CA!
+    rep_center, delta_center = evaluate_trial_candidate(req, plan, ca_acts, render_ca, allow_detail=True, allow_ca=False)
+    assert rep_center.status == "blocked" and rep_center.can_apply is False
+    assert delta_center["failed_checks"] == ["ca_requires_100pct"]
+
+    # 2. Combined uninspected Detail + lateral CA reports both gate reasons cleanly.
+    both_acts = resolve_actions([
+        {"operation": "set", "parameter": "detail.sharpening", "value": 30},
+        {"operation": "set", "parameter": "lens_corrections.ca_red", "value": 45},
+    ], EditValues(), (w, h))
+    rep_both, delta_both = evaluate_trial_candidate(req, plan, both_acts, render_ca, allow_detail=False)
+    assert rep_both.status == "blocked" and not rep_both.can_apply
+    assert delta_both["failed_checks"] == ["detail_requires_100pct", "ca_requires_100pct"]
+
+    # 3. 100% corner inspection unlocks lateral CA with bilingual confirmation notice.
+    rep_ok, delta_ok = evaluate_trial_candidate(req, plan, ca_acts, render_ca, allow_detail=True)
+    assert rep_ok.status == "review" and rep_ok.can_apply is True
+    assert any("Lateral CA tested after 100%" in n[0] and "横向色差" in n[1] for n in rep_ok.notices)
+    assert delta_ok["failed_checks"] == []
+
+    # 4. Distortion & vignetting alone are NOT blocked when allow_detail=False.
+    dist_vign_acts = resolve_actions([
+        {"operation": "set", "parameter": "lens_corrections.distortion", "value": -20.0},
+        {"operation": "set", "parameter": "lens_corrections.vignetting_ev", "value": -0.5},
+    ], EditValues(), (w, h))
+    rep_vign, _ = evaluate_trial_candidate(req, plan, dist_vign_acts, render_ca, allow_detail=False)
+    assert rep_vign.status == "review" and rep_vign.can_apply is True
+
+
+def test_trial_score_band_separation_penalties_and_bilingual_report():
+    import math
+    from photocoach.coach_agent import (
+        AgentPlan,
+        AgentReport,
+        CheckResult,
+        Finding,
+        VerificationCheck,
+        score_trial_candidate,
+    )
+
+    check = VerificationCheck("center", "mean_luminance", "increase", "Lift center subject")
+    plan = AgentPlan(
+        "recommend",
+        "Lift center subject cleanly without halo bleed",
+        (Finding("center", "Subject dim.", "Needs shadow lift.", "technical", "high"),),
+        (check,),
+        "Verify highlights.",
+    )
+    rep_ok = AgentReport("review", True, checks=(CheckResult(check, 0.15, 0.28, "observed"),))
+    score_ok = score_trial_candidate(
+        rep_ok,
+        {"whole_luminance_delta": 0.08, "ceiling_delta": 0.0, "floor_delta": 0.0, "warnings": ()},
+        plan=plan,
+        goal="提亮主体同时保持背景自然无光晕",
+        question="Lift center",
+    )
+    assert 50.0 <= score_ok.total <= 100.0
+    assert score_ok.total >= 80.0
+    assert score_ok.clipping_penalty == 0.0
+    assert score_ok.halo_penalty == 0.0
+    assert score_ok.passed_checks == 1 and score_ok.total_checks == 1
+    assert score_ok.to_dict()["total"] == score_ok.total
+
+    rep_with_score = AgentReport("review", True, checks=rep_ok.checks, score=score_ok)
+    en_lines = "\n".join(rep_with_score.lines(False))
+    zh_lines = "\n".join(rep_with_score.lines(True))
+    assert f"Technical check score: {score_ok.total:.1f}/100" in en_lines
+    assert f"客观核验分：{score_ok.total:.1f}/100" in zh_lines
+
+    rep_blocked = AgentReport("blocked", False, checks=(CheckResult(check, 0.15, 0.15, "failed"),))
+    score_blocked = score_trial_candidate(
+        rep_blocked,
+        {"failed_checks": ("target_failed",), "warnings": ()},
+        plan=plan,
+        goal="Lift center",
+    )
+    assert 0.0 <= score_blocked.total <= 45.0
+    assert score_blocked.total < score_ok.total
+
+    score_clip = score_trial_candidate(
+        rep_ok,
+        {
+            "ceiling_delta": 0.05,
+            "floor_delta": 0.0,
+            "whole_luminance_delta": 0.08,
+            "warnings": ("Display ceiling clipping increased",),
+        },
+        plan=plan,
+        goal="Keep highlights safe",
+    )
+    assert score_clip.clipping_penalty > 0.0
+    assert 50.0 <= score_clip.total < score_ok.total
+
+    score_halo = score_trial_candidate(
+        rep_ok,
+        {
+            "whole_luminance_delta": 0.08,
+            "warnings": (
+                "halo_bleed: outer background rose disproportionately",
+                "Mask < 0.20x0.16 on subject",
+                "feather is below 0.45",
+            ),
+        },
+        plan=plan,
+        goal="Preserve silhouette without halo",
+    )
+    assert score_halo.has_halo_bleed is True
+    assert score_halo.halo_penalty > 0.0
+    assert 50.0 <= score_halo.total < score_ok.total
+
+    score_nan = score_trial_candidate(
+        rep_ok,
+        {"ceiling_delta": float("nan"), "floor_delta": float("inf"), "whole_luminance_delta": float("-inf")},
+        plan=plan,
+    )
+    assert math.isfinite(score_nan.total)
+    assert 50.0 <= score_nan.total <= 100.0
+
+
+def test_trial_ledger_capacity_eviction_tie_preference_and_comparison():
+    from photocoach.coach_agent import (
+        MAX_TRIAL_CANDIDATES,
+        AgentPlan,
+        AgentReport,
+        TrialCandidate,
+        TrialLedger,
+        TrialScore,
+        compare_trial_candidates,
+    )
+
+    assert MAX_TRIAL_CANDIDATES == 8
+    ledger = TrialLedger()
+    assert len(ledger) == 0
+    assert ledger.best() is None and ledger.latest() is None
+    assert ledger.rendered_candidates() == ()
+
+    plan = AgentPlan("recommend", "Goal", (), (), "")
+    scores = [92.0, 61.0, 64.0, 62.0, 68.0, 65.0, 70.0, 69.0, 72.0, 75.0, 71.0]
+    for idx, total in enumerate(scores, start=1):
+        cand = TrialCandidate(
+            trial_index=idx,
+            actions=(),
+            plan=plan,
+            report=AgentReport("review", True),
+            metrics_delta={},
+            score=TrialScore(total, total, 0.0, 0.0, 0.0, 1, 1, 0, 0),
+            action_label=f"Pass {idx}",
+            rendered=True,
+        )
+        ledger.record(cand)
+
+    assert len(ledger) == MAX_TRIAL_CANDIDATES
+    assert ledger.best() is not None and ledger.best().trial_index == 1
+    assert ledger.latest() is not None and ledger.latest().trial_index == 11
+    kept_indices = [c.trial_index for c in ledger.candidates]
+    assert 1 in kept_indices and 11 in kept_indices
+    assert ledger.to_summary_list()[-1]["trial_index"] == 11
+
+    tie_ledger = TrialLedger()
+    c1 = TrialCandidate(1, (), plan, AgentReport("review", True), {}, TrialScore(84.0, 80.0, 0.0, 0.0, 4.0, 1, 1, 0, 0), rendered=True)
+    c2 = TrialCandidate(2, (), plan, AgentReport("review", True), {}, TrialScore(84.0, 80.0, 0.0, 0.0, 4.0, 1, 1, 0, 0), rendered=True)
+    c3_blocked = TrialCandidate(3, (), plan, AgentReport("blocked", False), {}, TrialScore(44.0, 40.0, 0.0, 0.0, 4.0, 1, 1, 0, 1), rendered=True)
+    tie_ledger.record(c1)
+    tie_ledger.record(c2)
+    tie_ledger.record(c3_blocked)
+    assert tie_ledger.best() is not None and tie_ledger.best().trial_index == 2
+
+    regressed = TrialCandidate(4, (), plan, AgentReport("review", True), {}, TrialScore(68.0, 80.0, 12.0, 0.0, 0.0, 1, 1, 1, 0), rendered=True)
+    cmp_dict = compare_trial_candidates(regressed, c2, c2)
+    assert cmp_dict["comparison_label"] == "Trial #4 vs #2"
+    assert cmp_dict["trend"] == "regressed"
+    assert cmp_dict["should_backtrack"] is True
+    assert "Trial #4 vs #2" in cmp_dict["summary"]
+
+    # Early-blocked evaluate_trial_candidate paths attach deterministic [0, 45] TrialScore too.
+    from pathlib import Path
+    import numpy as np
+    from photocoach.coach import build_request
+    from photocoach.coach_actions import resolve_actions
+    from photocoach.coach_agent import evaluate_trial_candidate
+    from photocoach.state import EditValues, StateStore
+
+    store = StateStore()
+    store.activate(Path("detail-gate.arw"), "a" * 64)
+    st = store.current
+    px = np.full((32, 48, 3), 90, dtype=np.uint8)
+    early_req = build_request(st, st, store.events, px, px, question="Sharpen", source_size=(48, 32))
+    early_detail_acts = resolve_actions(
+        [{"operation": "set", "parameter": "detail.sharpening", "value": 30.0}],
+        EditValues(),
+        (48, 32),
+    )
+    rep_early_blocked, _ = evaluate_trial_candidate(
+        early_req,
+        plan,
+        early_detail_acts,
+        lambda _vals: px,
+        allow_detail=False,
+    )
+    assert not rep_early_blocked.can_apply
+    assert rep_early_blocked.score is not None
+    assert 0.0 <= rep_early_blocked.score.total <= 45.0
+
+

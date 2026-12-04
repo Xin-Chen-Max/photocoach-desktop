@@ -2,13 +2,18 @@
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
+import copy
 from dataclasses import dataclass, field, replace
 import json
+import math
+import os
 from pathlib import Path
 from urllib.parse import urlsplit
 import sys
 import time
 import threading
+import weakref
 from concurrent.futures import CancelledError
 import numpy as np
 from typing import Callable
@@ -20,15 +25,16 @@ from PySide6.QtWidgets import (
 )
 
 from . import __version__
-from .imaging import DecodedCache, RawOptions, decode_raw, export_image, quantize_srgb, render_srgb
+from .imaging import (DecodedCache, ExportOptions, RawOptions, decode_raw,
+                      export_image, export_target_size, quantize_srgb, render_srgb)
 from .models import ProbeState, ProbeStore
 from .state import EditValues
 from .lens import LensCorrections
 from .detail import DetailControls
-from .adjustments import render_edit, render_photo
+from .adjustments import render_edit, render_photo, required_halo
 from .composition import Composition, output_size, sample_composition
 from .composition_ui import CompositionDialog
-from .histogram import sampled_histogram
+from .histogram import histogram_from_pixels, sampled_histogram
 from .project import snapshot_project, write_project, read_project, SourceMissing
 from .coach import MockCoach, CoachFeedback, build_request
 from .coach_agent import check_trial
@@ -36,14 +42,19 @@ from .agent_memory import (PlaybookRAG, SessionWorkingMemory, StyleMemoryStore,
                            TurnSummary, compact_conversation)
 from .agent_runtime import AgentProgress, AgentRunResult, AgentRuntime, RunBudget
 from .agent_tools import build_default_tool_registry
-from .telemetry import TraceStore, export_otel_spans
+from .telemetry import TraceStore, export_otel_spans, forbidden_trace_literals
 from .devmode import dev_mode_enabled
 from .auto_coach import AutoCoachSchedule
 from .api_coach import ApiCoach, ApiError, ApiResult, TransportProgress, TRANSPORT_STAGES
 from .budget import SessionBudget
 from .coach_ui import ApiSettingsDialog, SendReviewDialog, TextProbeReviewDialog, budget_text
 from .coach_view import format_live_agent_step, usage_summary
-from .settings import SettingsStore, SettingsError, resolve_api_key, credential_target
+from .settings import (SettingsStore, SettingsError, DEFAULT_PANEL_STATES,
+                       resolve_api_key, credential_target)
+from .presets import (EditPreset, PresetError, PresetImportResult, PresetStore, apply_preset_values,
+                      create_preset, delete_preset, export_preset_bundle, find_preset,
+                      format_preset_error, is_builtin_preset_id, localize_preset_name,
+                      merge_imported_presets, preset_display_name, read_preset_bundle, rename_preset)
 from .connections import ConnectionStore, settings_for, ConnectionBook, infer_provider, connection_from_settings
 from .model_catalog import (ModelCatalogStore, classify_model, capability_evidence, CatalogError,
                             DEFAULT_CURATED, KNOWN_VISION_MODELS, is_ui_selectable_model)
@@ -54,6 +65,7 @@ from .preview import (reduce_linear, oriented_size, DetailRequest, render_region
                       LINEAR_CACHE_BYTES, SMALL_RESERVE_BYTES)
 from .detail_cache import DetailGeometryCache
 from .render_timing import StageTimer, timed
+from .scratch import Scratch
 from .gradients import RenderGeometry, OverlaySpec, overlay_pixels
 from .safe_io import atomic_write, is_supported_raw_suffix, sha256_file, validate_destination
 
@@ -94,43 +106,66 @@ class Job:
     overlay: OverlaySpec | None = None
     overlay_generation: int = 0
     coach_request: object | None = None
+    compare_key: tuple | None = None
+    trial_subset_key: tuple | None = None
 
 
 TIMED_JOB_KINDS = ("preview", "detail", "adjusting")
 ADJUSTING_MAX_EDGE = 960
+PREVIEW_CACHE_MAX_ENTRIES = 3
+PREVIEW_CACHE_MAX_BYTES = 16 * 1024 * 1024
+HISTOGRAM_CACHE_MAX_ENTRIES = 4
+_DEFAULT_SAMPLED_HISTOGRAM = sampled_histogram
+
+
+def baseline_render_spec(state: ProbeState) -> tuple[RawOptions, EditValues]:
+    """Return aligned Baseline (RawOptions, EditValues) keeping current crop, angle, and distortion."""
+    return (
+        RawOptions(),
+        EditValues(
+            base_rendering=state.base_rendering,
+            composition=state.composition,
+            lens_corrections=LensCorrections(state.lens_corrections.distortion),
+        ),
+    )
+
+
+def snapshot_render_spec(state: ProbeState, snapshot) -> tuple[RawOptions, EditValues]:
+    """Return aligned EditSnapshot (RawOptions, EditValues) keeping current crop, angle, and distortion."""
+    snap = snapshot.values
+    if (
+        snap.composition != state.composition
+        or snap.lens_corrections.distortion != state.lens_corrections.distortion
+    ):
+        snap = replace(
+            snap,
+            composition=state.composition,
+            lens_corrections=replace(
+                snap.lens_corrections,
+                distortion=state.lens_corrections.distortion,
+            ),
+        )
+    return snap.raw_options, snap
+
+
+def comparison_reference_spec(state: ProbeState, snapshot=None) -> tuple[RawOptions, EditValues]:
+    """Return aligned reference (RawOptions, EditValues) for Baseline or a saved snapshot."""
+    if snapshot is not None:
+        return snapshot_render_spec(state, snapshot)
+    return baseline_render_spec(state)
 
 
 def display_render_spec(state: ProbeState) -> tuple[RawOptions, EditValues]:
     """Return the (RawOptions, EditValues) pair to render on canvas without altering state.values.
 
-    - Baseline comparison keeps current crop/angle and distortion with neutral vignetting.
+    - Baseline comparison keeps current crop/angle and distortion with neutral vignetting and lateral CA.
     - Snapshot A/B comparison keeps the snapshot's tone/color/detail/local masks while
       aligning crop/angle and distortion to the active viewport geometry so pan/zoom stay intact.
     """
     if state.compare_baseline:
-        return (
-            RawOptions(),
-            EditValues(
-                base_rendering=state.base_rendering,
-                composition=state.composition,
-                lens_corrections=LensCorrections(state.lens_corrections.distortion),
-            ),
-        )
+        return baseline_render_spec(state)
     if state.compare_snapshot is not None:
-        snap = state.compare_snapshot.values
-        if (
-            snap.composition != state.composition
-            or snap.lens_corrections.distortion != state.lens_corrections.distortion
-        ):
-            snap = replace(
-                snap,
-                composition=state.composition,
-                lens_corrections=replace(
-                    snap.lens_corrections,
-                    distortion=state.lens_corrections.distortion,
-                ),
-            )
-        return snap.raw_options, snap
+        return snapshot_render_spec(state, state.compare_snapshot)
     return state.raw_options, state.values
 
 
@@ -146,6 +181,10 @@ class PreviewEngine:
         self._small = None
         self._histogram_key = None
         self._histogram = None
+        self._histogram_cache: OrderedDict[tuple, dict] = OrderedDict()
+        self._preview_cache: OrderedDict[tuple, np.ndarray] = OrderedDict()
+        self.preview_cache_hits = 0
+        self.histogram_reuse_hits = 0
         self._adjusting_key = None
         self._adjusting_pixels = None
 
@@ -158,6 +197,8 @@ class PreviewEngine:
         self._small = None
         self._histogram_key = None
         self._histogram = None
+        self._histogram_cache.clear()
+        self._preview_cache.clear()
 
     @property
     def retained_bytes(self) -> int:
@@ -166,24 +207,124 @@ class PreviewEngine:
                 + (0 if self._small is None else self._small.nbytes)
                 + (0 if self._adjusting_pixels is None else self._adjusting_pixels.nbytes))
 
+    @property
+    def preview_cache_bytes(self) -> int:
+        """Total bytes retained in the bounded display-preview reuse cache."""
+        return sum(arr.nbytes for arr in self._preview_cache.values())
+
     def _clear_derived(self):
         self._geometry.clear()
         self._adjusting_pixels = None
         self._adjusting_key = None
 
-    def _display_metadata(self, photo, values):
-        key = (photo.metadata["sha256"], photo.options, photo.half_size, values)
-        if key != self._histogram_key:
-            with timed(self.timer, "histogram"):
-                options={} if not (any(g.active for g in values.local_gradients) or any(s.active for s in values.spots) or values.lens_corrections != LensCorrections()) else {
-                    'source_size':(photo.linear_rgb.shape[1],photo.linear_rgb.shape[0]) if not photo.half_size else oriented_size(photo.metadata)}
-                self._histogram = sampled_histogram(photo.linear_rgb, values,**options)
+    def _check_cancel(self) -> None:
+        if self.cancel is not None and self.cancel.is_set():
+            raise CancelledError()
+
+    def _cache_get(self, path: Path, options: RawOptions, *, half_size: bool = True,
+                   expected_bytes: int = 0, before_decode=None):
+        self._check_cancel()
+        kwargs: dict = {"half_size": half_size, "before_decode": before_decode}
+        if expected_bytes:
+            kwargs["expected_bytes"] = expected_bytes
+        if (
+            self.cancel is not None
+            and isinstance(self.cache, DecodedCache)
+            and "get" not in self.cache.__dict__
+        ):
+            kwargs["cancel"] = self.cancel
+        return self.cache.get(path, options, **kwargs)
+
+    @staticmethod
+    def _photo_source_size(photo) -> tuple[int, int]:
+        meta = photo.metadata
+        if meta.get("half_size") is False and "output_size" in meta:
+            out = meta["output_size"]
+            return int(out[0]), int(out[1])
+        if "visible_size" in meta:
+            return oriented_size(meta)
+        return int(photo.linear_rgb.shape[1]), int(photo.linear_rgb.shape[0])
+
+    def _preview_cache_key(self, photo, values: EditValues) -> tuple:
+        return (
+            photo.metadata["sha256"],
+            photo.options,
+            self._photo_source_size(photo),
+            replace(values, goal=""),
+        )
+
+    def _remember_preview(self, photo, values: EditValues, pixels: np.ndarray, *, prefer_larger: bool = True) -> None:
+        if (
+            not isinstance(pixels, np.ndarray)
+            or pixels.dtype != np.uint8
+            or pixels.ndim != 3
+            or pixels.shape[2] != 3
+        ):
+            return
+        photo_id = photo.metadata["sha256"]
+        for old_key in list(self._preview_cache):
+            if old_key[0] != photo_id:
+                del self._preview_cache[old_key]
+        if pixels.nbytes > PREVIEW_CACHE_MAX_BYTES:
+            return
+        key = self._preview_cache_key(photo, values)
+        if prefer_larger and key in self._preview_cache:
+            existing = self._preview_cache[key]
+            if existing.shape[0] >= pixels.shape[0] and existing.shape[1] >= pixels.shape[1]:
+                self._preview_cache.move_to_end(key)
+                return
+        stored = pixels if not pixels.flags.writeable else pixels.copy()
+        stored.setflags(write=False)
+        self._preview_cache[key] = stored
+        self._preview_cache.move_to_end(key)
+        while self._preview_cache and (
+            len(self._preview_cache) > PREVIEW_CACHE_MAX_ENTRIES
+            or self.preview_cache_bytes > PREVIEW_CACHE_MAX_BYTES
+        ):
+            self._preview_cache.popitem(last=False)
+
+    def _display_metadata(self, photo, values, *, full_pixels: np.ndarray | None = None):
+        self._check_cancel()
+        photo_id = photo.metadata["sha256"]
+        key = (photo_id, photo.options, photo.half_size, replace(values, goal=""))
+        if key in self._histogram_cache:
+            self._histogram_cache.move_to_end(key)
+            self._histogram = self._histogram_cache[key]
             self._histogram_key = key
+            self.histogram_reuse_hits += 1
+            return dict(photo.metadata, display_histogram=self._histogram)
+        if full_pixels is not None:
+            hist = histogram_from_pixels(full_pixels, max_edge=512, timer=self.timer)
+            self.histogram_reuse_hits += 1
+        else:
+            with timed(self.timer, "histogram"):
+                options: dict = {} if not (
+                    any(g.active for g in values.local_gradients)
+                    or any(s.active for s in values.spots)
+                    or values.lens_corrections != LensCorrections()
+                ) else {
+                    "source_size": (photo.linear_rgb.shape[1], photo.linear_rgb.shape[0])
+                    if not photo.half_size else oriented_size(photo.metadata)
+                }
+                if self.cancel is not None and sampled_histogram is _DEFAULT_SAMPLED_HISTOGRAM:
+                    options["cancel"] = self.cancel
+                hist = sampled_histogram(photo.linear_rgb, values, **options)
+        for old_key in list(self._histogram_cache):
+            if old_key[0] != photo_id:
+                del self._histogram_cache[old_key]
+        self._histogram_cache[key] = hist
+        self._histogram_cache.move_to_end(key)
+        while len(self._histogram_cache) > HISTOGRAM_CACHE_MAX_ENTRIES:
+            self._histogram_cache.popitem(last=False)
+        self._histogram = hist
+        self._histogram_key = key
         return dict(photo.metadata, display_histogram=self._histogram)
 
     def photo(self, path: Path, options: RawOptions):
+        self._check_cancel()
         self._geometry.clear()
-        photo = self.cache.get(path, options, half_size=True, before_decode=self._clear_derived)
+        photo = self._cache_get(path, options, half_size=True, before_decode=self._clear_derived)
+        self._check_cancel()
         if self._adjusting_key and self._adjusting_key[:2] != (photo.metadata["sha256"], options):
             self._clear_derived()
         key = (photo.metadata["sha256"], options)
@@ -198,18 +339,22 @@ class PreviewEngine:
         return photo, self._small
 
     def load(self, path: Path):
+        self._check_cancel()
         self.clear()
         photo, small = self.photo(path, RawOptions())
         values = EditValues(base_rendering="natural_v1")
-        return replace(photo, metadata=self._display_metadata(photo, values)), quantize_srgb(render_edit(small, values))
+        pixels = quantize_srgb(render_edit(small, values, cancel=self.cancel))
+        pixels.setflags(write=False)
+        self._remember_preview(photo, values, pixels)
+        return replace(photo, metadata=self._display_metadata(photo, values, full_pixels=pixels)), pixels
 
     def render(self, state: ProbeState):
+        self._check_cancel()
         options, values = display_render_spec(state)
         if values.detail.active:
             # A half-size decode changes the radius/noise represented by detail
             # controls. Restored projects must use the same native filters too.
             size = self._source_size(state)
-            from .composition import output_size
             full = output_size(size, values.composition)
             request = DetailRequest(0, full, (0, 0, *full),
                                     max(1, int(np.ceil(max(full) / 1600))), size)
@@ -219,13 +364,19 @@ class PreviewEngine:
             raise RuntimeError("The source file has changed. Reopen the photo.")
         started = time.perf_counter()
         pixels = self._render_small(photo, small, values, cancel=self.cancel, timer=self.timer)
-        metadata = self._display_metadata(photo, values)
+        pixels.setflags(write=False)
+        if not state.compare_baseline and state.compare_snapshot is None:
+            self._remember_preview(photo, values, pixels)
+        small_out = output_size((photo.linear_rgb.shape[1], photo.linear_rgb.shape[0]), values.composition)
+        usable_for_hist = max(pixels.shape[0], pixels.shape[1]) >= min(512, max(small_out))
+        metadata = self._display_metadata(photo, values, full_pixels=pixels if usable_for_hist else None)
         if self.overlay_spec is not None:
             self._overlay(metadata,pixels,RenderGeometry.full(oriented_size(photo.metadata),values.composition,(pixels.shape[1],pixels.shape[0]),values.lens_corrections.distortion))
         return pixels, time.perf_counter() - started, metadata
 
     def backdrop(self, state: ProbeState):
         """Render a viewport-independent full-frame backdrop strictly from already-decoded RAM cache."""
+        self._check_cancel()
         options, values = display_render_spec(state)
         photo = self.cache.peek_loaded(state.photo_id, options)
         if photo is None:
@@ -240,41 +391,145 @@ class PreviewEngine:
         pixels = self._render_small(photo, small, values, cancel=self.cancel, timer=None)
         return pixels, output_size(oriented_size(photo.metadata), values.composition)
 
+    def render_reference(self, state: ProbeState, ref_snapshot=None, request: DetailRequest | None = None):
+        """Render aligned Baseline or snapshot pixels for Split Wipe / Hold Before without updating histogram."""
+        self._check_cancel()
+        ref_state = replace(
+            state,
+            compare_baseline=(ref_snapshot is None),
+            compare_snapshot=ref_snapshot,
+        )
+        prev_overlay = self.overlay_spec
+        self.overlay_spec = None
+        try:
+            if request is not None:
+                if "detail" in self.__dict__:
+                    pixels, elapsed, _ = self.detail(ref_state, request)
+                else:
+                    pixels, elapsed, _ = self.detail(ref_state, request, include_metadata=False)
+                return pixels, elapsed, None
+            if "render" in self.__dict__:
+                pixels, elapsed, _ = self.render(ref_state)
+                return pixels, elapsed, None
+            options, values = comparison_reference_spec(state, ref_snapshot)
+            if values.detail.active:
+                size = self._source_size(ref_state)
+                full = output_size(size, values.composition)
+                req = DetailRequest(
+                    0,
+                    full,
+                    (0, 0, *full),
+                    max(1, int(np.ceil(max(full) / 1600))),
+                    size,
+                )
+                pixels, elapsed, _ = self.detail(ref_state, req, include_metadata=False)
+                return pixels, elapsed, None
+            photo = self._cache_get(
+                ref_state.source_path,
+                options,
+                half_size=True,
+                before_decode=self._clear_derived,
+            )
+            if photo.metadata["sha256"] != ref_state.photo_id:
+                raise RuntimeError("The source file has changed. Reopen the photo.")
+            if self.retained_bytes > LINEAR_CACHE_BYTES:
+                self._geometry.clear()
+                small_bytes = 0 if self._small is None else self._small.nbytes
+                temp_bytes = 0 if self._adjusting_pixels is None else self._adjusting_pixels.nbytes
+                self.cache.trim_to(max(0, LINEAR_CACHE_BYTES - small_bytes - temp_bytes))
+                if self.retained_bytes > LINEAR_CACHE_BYTES and self._adjusting_pixels is not None:
+                    self._adjusting_pixels = None
+                    self._adjusting_key = None
+                    self.cache.trim_to(max(0, LINEAR_CACHE_BYTES - small_bytes))
+            small = (
+                self._small
+                if self._small is not None and self._small_key == (photo.metadata["sha256"], options)
+                else reduce_linear(photo.linear_rgb)
+            )
+            started = time.perf_counter()
+            pixels = self._render_small(photo, small, values, cancel=self.cancel, timer=None)
+            return pixels, time.perf_counter() - started, None
+        finally:
+            self.overlay_spec = prev_overlay
+
     def _source_size(self, state):
+        self._check_cancel()
         options, _ = display_render_spec(state)
         warm = self.cache.full_identity == (state.photo_id, options)
-        photo = self.cache.get(state.source_path, options, half_size=not warm, before_decode=self._clear_derived)
+        photo = self._cache_get(state.source_path, options, half_size=not warm, before_decode=self._clear_derived)
         return oriented_size(photo.metadata)
 
     def detail(self, state: ProbeState, request: DetailRequest, *, include_metadata=True):
+        self._check_cancel()
         options, values = display_render_spec(state)
         started = time.perf_counter()
         size = request.source_size or request.full_size
-        photo = self.cache.get(state.source_path, options, half_size=False,
-                               expected_bytes=size[0] * size[1] * 12,
-                               before_decode=self._clear_derived)
+        photo = self._cache_get(state.source_path, options, half_size=False,
+                                expected_bytes=size[0] * size[1] * 12,
+                                before_decode=self._clear_derived)
         if photo.metadata["sha256"] != state.photo_id:
             raise RuntimeError("The source file has changed. Reopen the photo.")
         small_bytes = 0 if self._small is None else self._small.nbytes
-        temporary_bytes = 0 if self._adjusting_pixels is None else self._adjusting_pixels.nbytes
-        if values.detail.active:
-            region = None
+        halo = required_halo(values)
+        if halo > 0:
+            l, t, r, b = request.rect
+            geom_rect = (
+                max(0, l - halo),
+                max(0, t - halo),
+                min(request.full_size[0], r + halo),
+                min(request.full_size[1], b + halo),
+            )
         else:
-            with timed(self.timer, "geometry"):
-                region = self._geometry.region(
-                    photo.linear_rgb, (state.photo_id, photo.options, photo.half_size),
-                    values.composition, request.rect, distortion=values.lens_corrections.distortion,
-                    max_bytes=LINEAR_CACHE_BYTES - small_bytes - photo.linear_rgb.nbytes - temporary_bytes,
-                    reserve=lambda needed: self.cache.trim_to(LINEAR_CACHE_BYTES - small_bytes - needed - temporary_bytes))
-        pixels = render_region(photo.linear_rgb, values, request, composed_region=region, cancel=self.cancel,
-                               timer=self.timer)
-        metadata = self._display_metadata(photo, values) if include_metadata else {}
+            geom_rect = request.rect
+        if (self._adjusting_key is not None and self._adjusting_key[:6] != (
+                state.photo_id, options, photo.half_size, id(photo.linear_rgb),
+                values.composition, request.full_size)):
+            self._adjusting_pixels = None
+            self._adjusting_key = None
+        temporary_bytes = 0 if self._adjusting_pixels is None else self._adjusting_pixels.nbytes
+        geom_needed = (geom_rect[2] - geom_rect[0]) * (geom_rect[3] - geom_rect[1]) * 12
+        avail_with_temp = LINEAR_CACHE_BYTES - small_bytes - photo.linear_rgb.nbytes - temporary_bytes
+        if temporary_bytes and geom_needed > avail_with_temp:
+            self._adjusting_pixels = None
+            self._adjusting_key = None
+            temporary_bytes = 0
+        with timed(self.timer, "geometry"):
+            region = self._geometry.region(
+                photo.linear_rgb, (state.photo_id, photo.options, photo.half_size),
+                values.composition, geom_rect, distortion=values.lens_corrections.distortion,
+                max_bytes=max(0, LINEAR_CACHE_BYTES - small_bytes - photo.linear_rgb.nbytes - temporary_bytes),
+                reserve=lambda needed: self.cache.trim_to(max(0, LINEAR_CACHE_BYTES - small_bytes - needed - temporary_bytes)),
+                cancel=self.cancel)
+        if self.retained_bytes > LINEAR_CACHE_BYTES:
+            self.cache.trim_to(max(0, LINEAR_CACHE_BYTES - small_bytes - self._geometry.retained_bytes - temporary_bytes))
+            if self.retained_bytes > LINEAR_CACHE_BYTES and self._adjusting_pixels is not None:
+                self._adjusting_pixels = None
+                self._adjusting_key = None
+                self.cache.trim_to(max(0, LINEAR_CACHE_BYTES - small_bytes - self._geometry.retained_bytes))
+        pixels = render_region(
+            photo.linear_rgb, values, request,
+            composed_region=region,
+            composed_rect=geom_rect if region is not None else None,
+            cancel=self.cancel, timer=self.timer,
+        )
+        is_full_frame = request.rect == (0, 0, *request.full_size)
+        if is_full_frame and not state.compare_baseline and state.compare_snapshot is None:
+            self._remember_preview(photo, values, pixels)
+        usable_for_hist = (
+            is_full_frame
+            and max(pixels.shape[0], pixels.shape[1]) >= min(512, max(request.full_size))
+        )
+        metadata = (
+            self._display_metadata(photo, values, full_pixels=pixels if usable_for_hist else None)
+            if include_metadata else {}
+        )
         if self.overlay_spec is not None:
             self._overlay(metadata,pixels,RenderGeometry((photo.linear_rgb.shape[1],photo.linear_rgb.shape[0]),values.composition,request.rect,(pixels.shape[1],pixels.shape[0]),values.lens_corrections.distortion))
         return pixels, time.perf_counter() - started, metadata
 
     def adjusting(self, state, request):
         """Fast tonal approximation; native spatial filters before reduction."""
+        self._check_cancel()
         started = time.perf_counter()
         options, values = display_render_spec(state)
         edge = ADJUSTING_MAX_EDGE if request.adjusting_edge is None else request.adjusting_edge
@@ -287,12 +542,13 @@ class PreviewEngine:
             native_request = replace(request, step=max(request.step, int(np.ceil(max(r-l, b-t) / edge))))
             return self.detail(state, native_request, include_metadata=False)
         warm = self.cache.full_identity == (state.photo_id, options)
-        photo = self.cache.get(state.source_path, options, half_size=not warm,
-                               before_decode=self._clear_derived)
+        photo = self._cache_get(state.source_path, options, half_size=not warm,
+                                before_decode=self._clear_derived)
         if photo.metadata["sha256"] != state.photo_id:
             raise RuntimeError("The source file has changed. Reopen the photo.")
         key = (state.photo_id, options, photo.half_size, id(photo.linear_rgb),
                values.composition, request.full_size, request.rect, edge, values.lens_corrections.distortion)
+        adj_scratch = Scratch()
         if self._adjusting_key != key:
             self._adjusting_pixels = None
             self._adjusting_key = None
@@ -311,20 +567,21 @@ class PreviewEngine:
             # Sample directly into a bounded ROI; never form a full-size temporary.
             with timed(self.timer, "geometry"):
                 for top in range(0, height, 128):
+                    self._check_cancel()
                     bottom = min(top+128, height)
                     rect = ((l, t+top, r, t+bottom) if factor == 1 else
                             (l, t+(b-t)*top/height, r, t+(b-t)*bottom/height))
                     pixels[top:bottom] = sample_composition(photo.linear_rgb, state.composition,
                         source_size=request.source_size, rect=rect,
-                        target_size=(width, bottom-top), distortion=values.lens_corrections.distortion)
+                        target_size=(width, bottom-top), scratch=adj_scratch, distortion=values.lens_corrections.distortion)
             pixels.setflags(write=False)
             self._adjusting_pixels, self._adjusting_key = pixels, key
         geometry=RenderGeometry(tuple(request.source_size or request.full_size),values.composition,
                                 request.rect,(self._adjusting_pixels.shape[1],self._adjusting_pixels.shape[0]),values.lens_corrections.distortion)
-        rendered = render_edit(self._adjusting_pixels, values, cancel=self.cancel, timer=self.timer,geometry=geometry,
-                               source_linear=photo.linear_rgb)
+        rendered = render_edit(self._adjusting_pixels, values, cancel=self.cancel, timer=self.timer,
+                               scratch=adj_scratch, geometry=geometry, source_linear=photo.linear_rgb)
         with timed(self.timer, "quantize"):
-            pixels = quantize_srgb(rendered)
+            pixels = quantize_srgb(rendered, scratch=adj_scratch)
         metadata={}
         self._overlay(metadata,pixels,geometry)
         return pixels, time.perf_counter()-started, metadata
@@ -337,20 +594,71 @@ class PreviewEngine:
                 metadata["overlay_error"]=str(error)
 
     def load_project(self, path: Path, source_override: Path | None = None):
+        self._check_cancel()
         store = read_project(path, source_override=source_override)
+        self._check_cancel()
         self.clear()
         pixels, _, metadata = self.render(store.current)
         return store, pixels, metadata
 
-    def coach_request(self, state, before, events, question, *, follow_up=None):
+    def _coach_target_size(self, photo, small: np.ndarray, values: EditValues, max_edge: int = 768) -> tuple[int, int]:
+        if values.composition == Composition() and not values.lens_corrections.distortion:
+            h, w = small.shape[:2]
+            factor = min(1.0, max_edge / max(h, w))
+            if factor == 1.0:
+                return int(w), int(h)
+            return max(1, round(w * factor)), max(1, round(h * factor))
+        src_sz = self._photo_source_size(photo)
+        out_sz = output_size(src_sz, values.composition)
+        factor = min(
+            1.0,
+            max_edge / max(out_sz),
+            small.shape[1] / src_sz[0],
+            small.shape[0] / src_sz[1],
+        )
+        return max(1, round(out_sz[0] * factor)), max(1, round(out_sz[1] * factor))
+
+    def _coach_preview(self, photo, small: np.ndarray, values: EditValues) -> np.ndarray:
+        self._check_cancel()
+        key = self._preview_cache_key(photo, values)
+        cached = self._preview_cache.get(key)
+        if cached is not None:
+            target_w, target_h = self._coach_target_size(photo, small, values, 768)
+            cw, ch = cached.shape[1], cached.shape[0]
+            if (cw, ch) == (target_w, target_h):
+                self._preview_cache.move_to_end(key)
+                self.preview_cache_hits += 1
+                return cached
+            if (
+                cw >= target_w
+                and ch >= target_h
+                and abs(cw * target_h - target_w * ch) <= 0.02 * ch * target_h
+            ):
+                from PIL import Image
+
+                self._preview_cache.move_to_end(key)
+                self.preview_cache_hits += 1
+                resized = np.asarray(Image.fromarray(cached).resize((target_w, target_h), Image.Resampling.BOX))
+                resized.setflags(write=False)
+                return resized
+        rendered = self._render_small(photo, small, values, 768, cancel=self.cancel)
+        rendered.setflags(write=False)
+        self._remember_preview(photo, values, rendered, prefer_larger=True)
+        return rendered
+
+    def coach_request(self, state, before, events, question, *, follow_up=None, roi=None,
+                      candidate_refinement=None):
+        self._check_cancel()
         images = []
         for snapshot in (before, state):
+            self._check_cancel()
             photo, small = self.photo(snapshot.source_path, snapshot.raw_options)
             if photo.metadata["sha256"] != state.photo_id:
                 raise RuntimeError("The source changed. Reopen it before analysis.")
-            images.append(self._render_small(photo, small, snapshot.values, 768))
+            images.append(self._coach_preview(photo, small, snapshot.values))
         return build_request(state, before, events, *images, question,
-                             source_size=oriented_size(photo.metadata), follow_up=follow_up)
+                             source_size=oriented_size(photo.metadata), follow_up=follow_up, roi=roi,
+                             candidate_refinement=candidate_refinement)
 
     def render_trial_values(self, state, values: EditValues, *, source_size=None, cancel=None) -> np.ndarray:
         """Render one immutable EditValues candidate at <=768px using the formal Detail path."""
@@ -358,10 +666,16 @@ class PreviewEngine:
             raise CancelledError()
         from .composition import output_size
         snapshot = replace(state.with_values(values), compare_baseline=False, compare_snapshot=None)
-        size = source_size or self._source_size(snapshot)
-        full = output_size(size, values.composition)
-        detail = DetailRequest(0, full, (0, 0, *full), max(1, int(np.ceil(max(full) / 768))), size)
-        pixels = self.detail(snapshot, detail, include_metadata=False)[0]
+        prev_cancel = self.cancel
+        if cancel is not None:
+            self.cancel = cancel
+        try:
+            size = source_size or self._source_size(snapshot)
+            full = output_size(size, values.composition)
+            detail = DetailRequest(0, full, (0, 0, *full), max(1, int(np.ceil(max(full) / 768))), size)
+            pixels = self.detail(snapshot, detail, include_metadata=False)[0]
+        finally:
+            self.cancel = prev_cancel
         if cancel is not None and cancel.is_set():
             raise CancelledError()
         return pixels
@@ -384,21 +698,32 @@ class PreviewEngine:
         """Render a bounded 1:1 native-resolution crop and compute objective sharpness/noise metrics."""
         if cancel is not None and cancel.is_set():
             raise CancelledError()
-        if not (0.0 <= float(x_norm) <= 1.0 and 0.0 <= float(y_norm) <= 1.0):
+        if (isinstance(x_norm, bool) or isinstance(y_norm, bool) or isinstance(size_px, bool)
+                or not isinstance(x_norm, (int, float)) or not isinstance(y_norm, (int, float))
+                or not isinstance(size_px, (int, np.integer))):
+            raise ValueError("Crop coordinates must be finite numbers and size_px an integer.")
+        xf, yf = float(x_norm), float(y_norm)
+        if not (math.isfinite(xf) and math.isfinite(yf) and 0.0 <= xf <= 1.0 and 0.0 <= yf <= 1.0):
             raise ValueError("Crop coordinates must lie within [0, 1].")
         from .composition import output_size
         from .coach_agent import measure_preview
         snapshot = replace(state, compare_baseline=not apply_current_edits, compare_snapshot=None)
-        size = self._source_size(snapshot)
-        full = output_size(size, snapshot.composition)
-        edge = max(128, min(512, int(size_px)))
-        cw, ch = min(full[0], edge), min(full[1], edge)
-        cx, cy = round(float(x_norm) * full[0]), round(float(y_norm) * full[1])
-        left = max(0, min(full[0] - cw, cx - cw // 2))
-        top = max(0, min(full[1] - ch, cy - ch // 2))
-        rect = (left, top, left + cw, top + ch)
-        detail = DetailRequest(0, full, rect, 1, size, native_detail=True)
-        patch = np.array(self.detail(snapshot, detail, include_metadata=False)[0], copy=True)
+        prev_cancel = self.cancel
+        if cancel is not None:
+            self.cancel = cancel
+        try:
+            size = self._source_size(snapshot)
+            full = output_size(size, snapshot.composition)
+            edge = max(128, min(512, int(size_px)))
+            cw, ch = min(full[0], edge), min(full[1], edge)
+            cx, cy = round(float(x_norm) * full[0]), round(float(y_norm) * full[1])
+            left = max(0, min(full[0] - cw, cx - cw // 2))
+            top = max(0, min(full[1] - ch, cy - ch // 2))
+            rect = (left, top, left + cw, top + ch)
+            detail = DetailRequest(0, full, rect, 1, size, native_detail=True)
+            patch = np.array(self.detail(snapshot, detail, include_metadata=False)[0], copy=True)
+        finally:
+            self.cancel = prev_cancel
         if cancel is not None and cancel.is_set():
             raise CancelledError()
         patch.setflags(write=False)
@@ -435,17 +760,18 @@ class PreviewEngine:
 
     @staticmethod
     def _render_small(photo, small, values, max_edge=1600, *, cancel=None, timer=None):
+        scratch = Scratch()
         if values.composition == Composition() and not values.lens_corrections.distortion:
             with timed(timer, "reduction"):
                 reduced = reduce_linear(small, max_edge)
-            rendered = render_edit(reduced, values, cancel=cancel, timer=timer,
+            rendered = render_edit(reduced, values, cancel=cancel, timer=timer, scratch=scratch,
                 geometry=RenderGeometry.full(oriented_size(photo.metadata),values.composition,(reduced.shape[1],reduced.shape[0])),
                 source_linear=reduced)
         else:
             rendered = render_photo(small, values, source_size=oriented_size(photo.metadata), max_edge=max_edge,
-                                    cancel=cancel, timer=timer)
+                                    cancel=cancel, timer=timer, scratch=scratch)
         with timed(timer, "quantize"):
-            return quantize_srgb(rendered)
+            return quantize_srgb(rendered, scratch=scratch)
 
     def composition_input(self, state):
         photo, small = self.photo(state.source_path, state.raw_options)
@@ -473,13 +799,23 @@ class MainWindow(QMainWindow):
         self._pending: Job | None = None
         self._pending_detail: Job | None = None
         self._pending_backdrop: Job | None = None
+        self._pending_compare: Job | None = None
+        self._pending_trial_subset: Job | None = None
+        self._trial_subset_token = 0
         self._protected_jobs: list[Job] = []
         self._generation = 0
         self._exporting = False
         self._closing = False
+        self._split_compare = False
+        self._hold_before = False
+        self._compare_ref_snapshot_id: str | None = None
+        self._compare_ref_spec_key = None
+        self._compare_ref_quick_ready = False
+        self._compare_ref_detail_gen: int | None = None
         self._metadata = {}
         self._metadata_binding = None
         self._render_diagnostics = {}
+        self._last_render_details_info = None
         self._interactive_preview = False
         self._wb_sampling = False
         self._wb_draft_error = False
@@ -509,15 +845,24 @@ class MainWindow(QMainWindow):
         self.local_budget = SessionBudget(call_limit=100, input_usd_per_million=0, output_usd_per_million=0)
         self._network_budget = None
         self._local_dialog = None
+        self._composition_dialog = None
         self.credentials = credentials if credentials is not None else WindowsCredentialStore()
         self.connection_store = None
         self.settings_store = settings_store
+        self.ui_settings_store = None
+        self.preset_store = None
         self.model_catalog_store = None
         self.connection_book = None
+        self._presets: tuple[EditPreset, ...] = ()
+        self._presets_load_error = False
+        self._preset_status_pair: tuple[str, str] | None = None
+        self._preset_feedback_pair: tuple[str, str, bool] | None = None
         startup_notice = ""
         try:
             self.connection_store = ConnectionStore(settings_store.path if settings_store is not None else None)
             self.settings_store = self.connection_store
+            self.ui_settings_store = SettingsStore(self.connection_store.path)
+            self.preset_store = PresetStore(self.connection_store.path.with_name("presets.json"))
             self.model_catalog_store = ModelCatalogStore(self.connection_store.path.with_name('model_catalog.json'))
             self.connection_book = self.connection_store.load()
             if self.connection_book is not None and self.connection_book.active_connection is not None:
@@ -564,6 +909,8 @@ class MainWindow(QMainWindow):
         self._reviewing = False
         self._coach_generation = 0
         self._pending_follow_up = False
+        self._pending_candidate_refinement = None
+        self._prefilling_refine = False
         self._expanded_coach_height = 280
         self._coach_cancel_requested = False
         self._highlighted_label = None
@@ -588,7 +935,22 @@ class MainWindow(QMainWindow):
         self._notice_timer.setInterval(3000)
         from .i18n import set_global_language
         set_global_language('en')
+        self._restoring_panel_states = False
+        self._last_saved_panel_states: dict[str, bool] | None = None
+        self._last_export_options = ExportOptions()
+        self._last_export_format = "jpeg"
+        self._last_export_dir: Path | None = None
+        self._last_preset_dir: Path | None = None
+        self._loupe_sample = None
+        self._coach_roi: tuple[float, float, float, float] | None = None
+        self._roi_status_pair: tuple[str, str] | None = None
         self._build_ui()
+        self.coach_response.set_diagnostics_provider(lambda: self.trace_store.load_recent_diagnostics(limit=8))
+        self._load_presets()
+        self._restore_panel_states()
+        self._connect_panel_state_persistence()
+        self.preview.holdBeforeChanged.connect(self._set_hold_before)
+        self._sync_compare_labels()
         self.style_memory_enabled.blockSignals(True)
         self.style_memory_enabled.setChecked(self.style_memory.enabled)
         self.style_memory_enabled.blockSignals(False)
@@ -600,6 +962,7 @@ class MainWindow(QMainWindow):
         for slider in (self.exposure_slider, *self.adjustment_sliders.values(), *self.color_mixer.sliders,
                        *self.color_grading.sliders.values(),
                        *self.local_gradients.sliders.values(), self.local_gradients.feather, self.local_gradients.angle,
+                       self.local_gradients.luma_min, self.local_gradients.luma_max, self.local_gradients.luma_feather,
                        *self.spots_editor.sliders.values(),
                        *self.lens_editor.sliders.values(), *self.detail_editor.sliders.values()):
             slider.installEventFilter(self)
@@ -614,9 +977,415 @@ class MainWindow(QMainWindow):
             self.coach_text.setPlainText(startup_notice)
         for keys, callback in (("Ctrl+Z", self.undo), ("Ctrl+Shift+Z", self.redo),
                                ("Ctrl+Y", self.redo), ("Ctrl+S", self.save_project),
-                               ("Ctrl+O", self.choose_raw)):
+                               ("Ctrl+O", self.choose_raw), ("F1", self._show_shortcuts_help)):
             shortcut = QShortcut(QKeySequence(keys), self)
             shortcut.activated.connect(callback)
+
+    def _panel_state_controls(self) -> dict[str, object]:
+        return {
+            "light": self.light_section,
+            "crop": self.crop_section,
+            "lens": self.lens_section,
+            "detail": self.detail_section,
+            "local": self.local_section,
+            "spots": self.spots_section,
+            "color": self.color_section,
+            "curve": self.curve_section,
+            "color_mixer": self.color_mixer,
+            "color_grading": self.color_grading,
+        }
+
+    def _current_panel_states(self) -> dict[str, bool]:
+        return {key: bool(widget.toggle.isChecked()) for key, widget in self._panel_state_controls().items()}
+
+    def _restore_panel_states(self) -> None:
+        states = dict(DEFAULT_PANEL_STATES)
+        loaded_cleanly = False
+        if self.ui_settings_store is not None:
+            try:
+                states = self.ui_settings_store.load_panel_states()
+                loaded_cleanly = True
+            except SettingsError:
+                states = dict(DEFAULT_PANEL_STATES)
+        self._restoring_panel_states = True
+        try:
+            for key, control in self._panel_state_controls().items():
+                expanded = bool(states.get(key, DEFAULT_PANEL_STATES[key]))
+                if hasattr(control, "set_expanded"):
+                    control.set_expanded(expanded)
+                else:
+                    control.toggle.setChecked(expanded)
+        finally:
+            self._restoring_panel_states = False
+        self._last_saved_panel_states = dict(states) if loaded_cleanly else None
+
+    def _connect_panel_state_persistence(self) -> None:
+        for control in self._panel_state_controls().values():
+            control.toggle.toggled.connect(self._on_panel_state_toggled)
+
+    def _on_panel_state_toggled(self, _checked: bool = False) -> None:
+        if self._restoring_panel_states or self._closing or self.ui_settings_store is None:
+            return
+        states = self._current_panel_states()
+        if states == self._last_saved_panel_states:
+            return
+        try:
+            self.ui_settings_store.save_panel_states(states)
+            self._last_saved_panel_states = dict(states)
+        except SettingsError:
+            pass
+
+    def _show_shortcuts_help(self) -> None:
+        from .i18n import get_language
+        self.shortcuts_dialog.set_language(get_language())
+        self.shortcuts_dialog.show()
+        self.shortcuts_dialog.raise_()
+        self.shortcuts_dialog.activateWindow()
+
+    def _presets_load_error_text(self, zh: bool) -> str:
+        return (
+            "已保存预设文件格式无效，已以空列表打开（原文件未改动，保存新预设前会先备份损坏文件）。"
+            if zh
+            else "Saved presets file is invalid; loaded an empty list without overwriting it."
+        )
+
+    def _set_preset_feedback(self, en_text: str, zh_text: str, *, error: bool = False) -> None:
+        from .i18n import get_language
+        zh = get_language() == "zh"
+        if not en_text and not zh_text:
+            self._preset_feedback_pair = None
+            self.presets_panel.set_feedback("")
+            return
+        self._preset_feedback_pair = (en_text, zh_text, error)
+        self.presets_panel.set_feedback(zh_text if zh else en_text, error=error)
+
+    def _set_preset_status(self, en_text: str, zh_text: str) -> None:
+        from .i18n import get_language
+        zh = get_language() == "zh"
+        self._preset_status_pair = (en_text, zh_text)
+        self.status.setText(zh_text if zh else en_text)
+
+    def _load_presets(self) -> None:
+        if not hasattr(self, "presets_panel"):
+            return
+        if self.preset_store is None:
+            self._presets = ()
+            self._presets_load_error = False
+            self.presets_panel.set_presets(())
+            self._set_preset_feedback("", "")
+            return
+        try:
+            loaded = self.preset_store.load()
+        except PresetError:
+            self._presets = ()
+            self._presets_load_error = True
+            self.presets_panel.set_presets(())
+            self._set_preset_feedback(self._presets_load_error_text(False), self._presets_load_error_text(True), error=True)
+            return
+        self._presets = loaded
+        self._presets_load_error = False
+        self.presets_panel.set_presets(loaded)
+        self._set_preset_feedback("", "")
+
+    def _commit_preset_change(
+        self,
+        mutate_fn,
+        en_status_fn,
+        zh_status_fn,
+        *,
+        select_item: bool = False,
+        clear_input: bool = False,
+    ) -> EditPreset | None:
+        try:
+            item, updated = mutate_fn()
+        except ValueError as error:
+            en_msg = format_preset_error(error, lang="en")
+            zh_msg = format_preset_error(error, lang="zh")
+            self._set_preset_feedback(en_msg, zh_msg, error=True)
+            self._set_preset_status(en_msg, zh_msg)
+            return None
+        if self.preset_store is not None:
+            try:
+                self.preset_store.save(updated)
+            except PresetError as error:
+                en_msg = format_preset_error(error, lang="en")
+                zh_msg = format_preset_error(error, lang="zh")
+                self._set_preset_feedback(en_msg, zh_msg, error=True)
+                self._set_preset_status(en_msg, zh_msg)
+                return None
+        self._presets = updated
+        self._presets_load_error = False
+        if clear_input:
+            self.presets_panel.clear_name_input()
+        self._set_preset_feedback("", "")
+        self.presets_panel.set_presets(
+            self._presets,
+            selected_id=item.id if select_item else None,
+        )
+        self._set_preset_status(en_status_fn(item), zh_status_fn(item))
+        return item
+
+    def save_look_preset(self, name: str) -> EditPreset | None:
+        if not self.store.current or self._exporting or not self.exposure_slider.isEnabled():
+            return None
+        self._finish_gesture()
+        return self._commit_preset_change(
+            lambda: create_preset(self._presets, name, self.store.current.values),
+            lambda p: f"Saved preset: {p.name}",
+            lambda p: f"已保存预设：{p.name}",
+            select_item=True,
+            clear_input=True,
+        )
+
+    def apply_look_preset(
+        self,
+        preset_id: str,
+        include_white_balance: bool = False,
+        include_local_masks: bool = False,
+    ) -> bool:
+        if not self.store.current or self._exporting or not self.exposure_slider.isEnabled():
+            return False
+        self._finish_gesture()
+        preset = find_preset(self._presets, preset_id, include_builtin=True)
+        if preset is None:
+            self._set_preset_feedback("Preset not found.", "未找到该预设。", error=True)
+            return False
+        en_name = preset_display_name(preset, lang="en")
+        zh_name = preset_display_name(preset, lang="zh")
+        state = self.store.current
+        was_comparing = state.compare_baseline or state.compare_snapshot is not None
+        merged = apply_preset_values(
+            state.values,
+            preset,
+            include_white_balance=bool(include_white_balance),
+            include_local_masks=bool(include_local_masks),
+        )
+        if merged == state.values:
+            if was_comparing:
+                self._ensure_edited_view()
+                self._sync_compare_labels()
+                self._after_edit()
+            self._set_preset_feedback("", "")
+            self._set_preset_status(
+                f"Current edits already match preset: {en_name}",
+                f"当前已与预设“{zh_name}”一致",
+            )
+            return False
+        self._ensure_edited_view()
+        changed = self.store.apply_preset(preset.name, merged, starter=preset.is_builtin)
+        self._set_preset_feedback("", "")
+        self._sync_controls()
+        self._sync_compare_labels()
+        if not was_comparing and not self._notice_timer.isActive():
+            self._refresh_view_notice()
+        if changed or was_comparing:
+            self._after_edit()
+            if self._split_compare and changed:
+                self._request_compare_reference()
+        if preset.is_builtin:
+            self._set_preset_status(
+                f"Applied starter preset: {en_name} · Undo (Ctrl+Z) reverts",
+                f"已应用内置预设：{zh_name}（Ctrl+Z 可撤销）",
+            )
+        else:
+            self._set_preset_status(
+                f"Applied preset: {preset.name} · Undo (Ctrl+Z) reverts",
+                f"已应用预设：{preset.name}（Ctrl+Z 可撤销）",
+            )
+        return changed
+
+    def rename_look_preset(self, preset_id: str, new_name: str) -> EditPreset | None:
+        if self._exporting:
+            return None
+        return self._commit_preset_change(
+            lambda: rename_preset(self._presets, preset_id, new_name),
+            lambda p: f"Renamed preset: {p.name}",
+            lambda p: f"已重命名预设：{p.name}",
+            select_item=True,
+        )
+
+    def _prompt_rename_look_preset(self, preset_id: str) -> None:
+        if self._exporting or is_builtin_preset_id(preset_id):
+            return
+        preset = find_preset(self._presets, preset_id, include_builtin=False)
+        if preset is None:
+            return
+        from .i18n import get_language
+        from .presets_ui import PresetRenameDialog
+
+        dialog = PresetRenameDialog(self, preset.name, lang=get_language())
+        try:
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                self.rename_look_preset(preset_id, dialog.new_name())
+        finally:
+            dialog.deleteLater()
+
+    def delete_look_preset(self, preset_id: str) -> EditPreset | None:
+        if self._exporting:
+            return None
+        return self._commit_preset_change(
+            lambda: delete_preset(self._presets, preset_id),
+            lambda p: f"Deleted preset: {p.name}",
+            lambda p: f"已删除预设：{p.name}",
+        )
+
+    def _preset_forbidden_paths(self) -> tuple[Path, ...]:
+        forbidden: list[Path] = []
+        if self.store.current is not None:
+            forbidden.append(self.store.current.source_path)
+        if self.preset_store is not None:
+            forbidden.append(self.preset_store.path)
+        return tuple(forbidden)
+
+    def export_look_preset_bundle(self, path: Path | str, *, overwrite: bool = False) -> Path | None:
+        if self._closing or self._exporting:
+            return None
+        if not self._presets:
+            en_msg = "Save or import at least one user preset before exporting."
+            zh_msg = "请先保存或导入至少一个自定义调色预设后再导出。"
+            self._set_preset_feedback(en_msg, zh_msg, error=True)
+            self._set_preset_status(en_msg, zh_msg)
+            return None
+        try:
+            written = export_preset_bundle(
+                path,
+                self._presets,
+                overwrite=overwrite,
+                forbidden_paths=self._preset_forbidden_paths(),
+            )
+        except (PresetError, ValueError) as error:
+            en_msg = format_preset_error(error, lang="en")
+            zh_msg = format_preset_error(error, lang="zh")
+            self._set_preset_feedback(en_msg, zh_msg, error=True)
+            self._set_preset_status(en_msg, zh_msg)
+            return None
+        if written.parent.is_dir():
+            self._last_preset_dir = written.parent
+        count = len(self._presets)
+        en_msg = f"Exported {count} user preset" + ("s" if count != 1 else "") + f" to {written.name}"
+        zh_msg = f"已导出 {count} 个用户预设至 {written.name}"
+        self._set_preset_feedback(en_msg, zh_msg, error=False)
+        self._set_preset_status(en_msg, zh_msg)
+        return written
+
+    def choose_export_preset_bundle(self) -> Path | None:
+        if self._closing or self._exporting:
+            return None
+        if not self._presets:
+            return self.export_look_preset_bundle("photocoach-presets.json")
+        from .i18n import get_language, tr
+
+        lang = get_language()
+        suggested_name = "photocoach-presets.json"
+        if self._last_preset_dir is not None and self._last_preset_dir.is_dir():
+            suggested = str(self._last_preset_dir / suggested_name)
+        else:
+            suggested = suggested_name
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            tr("Export look presets bundle", "导出调色预设包", lang),
+            suggested,
+            tr("PhotoCoach preset bundle (*.json)", "PhotoCoach 预设包 (*.json)", lang),
+            "",
+            QFileDialog.Option.DontConfirmOverwrite,
+        )
+        if not path or self._closing or self._exporting:
+            return None
+        destination = Path(path)
+        if not destination.suffix:
+            destination = destination.with_suffix(".json")
+        resolved_dest = destination.expanduser().resolve(strict=False)
+        forbidden = self._preset_forbidden_paths()
+        is_protected = (
+            is_supported_raw_suffix(destination)
+            or ":" in destination.name
+            or destination.name.endswith((".", " "))
+            or destination.is_symlink()
+            or destination.is_dir()
+            or any(
+                resolved_dest == item.expanduser().resolve(strict=False)
+                or (destination.exists() and item.exists() and os.path.samefile(destination, item))
+                for item in forbidden
+            )
+        )
+        if is_protected:
+            return self.export_look_preset_bundle(destination, overwrite=False)
+        overwrite = os.path.lexists(destination)
+        if overwrite and QMessageBox.question(
+            self,
+            tr("Replace preset bundle?", "覆盖预设包文件？", lang),
+            tr(f"Replace the existing file {destination.name}?", f"是否覆盖已存在的文件 {destination.name}？", lang),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        ) != QMessageBox.StandardButton.Yes:
+            return None
+        if self._closing or self._exporting:
+            return None
+        return self.export_look_preset_bundle(destination, overwrite=overwrite)
+
+    def import_look_preset_bundle(self, path: Path | str) -> PresetImportResult | None:
+        if self._closing or self._exporting:
+            return None
+        try:
+            incoming = read_preset_bundle(path)
+            result = merge_imported_presets(self._presets, incoming)
+        except (PresetError, ValueError) as error:
+            en_msg = format_preset_error(error, lang="en")
+            zh_msg = format_preset_error(error, lang="zh")
+            self._set_preset_feedback(en_msg, zh_msg, error=True)
+            self._set_preset_status(en_msg, zh_msg)
+            return None
+        if self.preset_store is not None:
+            try:
+                self.preset_store.save(result.updated)
+            except PresetError as error:
+                en_msg = format_preset_error(error, lang="en")
+                zh_msg = format_preset_error(error, lang="zh")
+                self._set_preset_feedback(en_msg, zh_msg, error=True)
+                self._set_preset_status(en_msg, zh_msg)
+                return None
+        self._presets = result.updated
+        self._presets_load_error = False
+        parent = Path(path).expanduser().resolve(strict=False).parent
+        if parent.is_dir():
+            self._last_preset_dir = parent
+        self.presets_panel.set_presets(self._presets, selected_id=result.imported[-1].id)
+        count = len(result.imported)
+        renamed_count = len(result.renamed)
+        if renamed_count:
+            en_msg = (
+                f"Imported {count} preset"
+                + ("s" if count != 1 else "")
+                + f" ({renamed_count} auto-renamed to avoid duplicates)"
+            )
+            zh_msg = f"已导入 {count} 个预设（{renamed_count} 个同名已自动编号保留原预设）"
+        else:
+            en_msg = f"Imported {count} preset" + ("s" if count != 1 else "")
+            zh_msg = f"已导入 {count} 个预设"
+        self._set_preset_feedback(en_msg, zh_msg, error=False)
+        self._set_preset_status(en_msg, zh_msg)
+        return result
+
+    def choose_import_preset_bundle(self) -> PresetImportResult | None:
+        if self._closing or self._exporting:
+            return None
+        from .i18n import get_language, tr
+
+        lang = get_language()
+        start_dir = (
+            str(self._last_preset_dir)
+            if self._last_preset_dir is not None and self._last_preset_dir.is_dir()
+            else ""
+        )
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            tr("Import look presets bundle", "导入调色预设包", lang),
+            start_dir,
+            tr("PhotoCoach preset bundle (*.json)", "PhotoCoach 预设包 (*.json)", lang),
+        )
+        if not path or self._closing or self._exporting:
+            return None
+        return self.import_look_preset_bundle(Path(path))
 
     def _build_ui(self) -> None:
         from .workspace_ui import build_workspace
@@ -629,13 +1398,20 @@ class MainWindow(QMainWindow):
     def _set_controls(self, enabled: bool) -> None:
         if not enabled:
             self.pick_wb.setChecked(False)
+            if hasattr(self, "coach_roi_button"):
+                self.coach_roi_button.setChecked(False)
+            self._set_hold_before(False)
+            self._update_loupe_readout(None)
         for widget in (self.exposure_slider, self.base_rendering, self.wb_mode, self.apply_wb, self.compare, self.edited_button,
-                       self.fit_button, self.actual_size_button, self.composition_button, self.crop_open_button,
+                       self.split_compare_button, self.hold_before_button,
+                       self.fit_button, self.actual_size_button, self.zoom_preset_button, self.composition_button, self.crop_open_button,
                        self.export_button, self.report_button, self.save_project_button,
-                       self.reset_button, self.curve, self.reset_curve_button, self.lens_editor, self.detail_editor, self.color_mixer, self.color_grading, self.local_gradients, self.spots_editor, self.snapshots_panel, self.clipping, self.goal, self.question, self.coach_light_menu_button,
+                       self.reset_button, self.curve, self.reset_curve_button, self.lens_editor, self.detail_editor, self.color_mixer, self.color_grading, self.local_gradients, self.spots_editor, self.snapshots_panel, self.clipping, self.histogram.channel_clip_button, self.goal, self.question, self.coach_light_menu_button,
                        *self.adjustment_sliders.values()):
             widget.setEnabled(enabled)
         self.pick_wb.setEnabled(enabled and not self._wb_sampling)
+        if hasattr(self, "_sync_coach_roi_ui"):
+            self._sync_coach_roi_ui()
         self.advanced_wb.setEnabled(enabled)
         for slider in self.balance_sliders:
             slider.setEnabled(enabled)
@@ -644,6 +1420,9 @@ class MainWindow(QMainWindow):
             spin.setEnabled(enabled and self.wb_mode.currentIndex() == 1)
         self.undo_button.setEnabled(enabled and bool(self.store.undo_stack))
         self.redo_button.setEnabled(enabled and bool(self.store.redo_stack))
+        if hasattr(self, "presets_panel"):
+            self.presets_panel.setEnabled(not self._exporting)
+            self.presets_panel.set_photo_open(enabled and self.store.current is not None)
         self.coach_text.set_edit_values(self.store.current.values if (enabled and self.store.current) else None)
         self._sync_snapshots()
         self._update_crop_summary()
@@ -658,13 +1437,17 @@ class MainWindow(QMainWindow):
             self.apply_wb.setEnabled(self.wb_mode.isEnabled())
 
     def _wb_mode_changed(self):
+        from .i18n import tr
         if self.wb_mode.currentIndex() == 0:
             for spin in self.gains:
                 spin.blockSignals(True)
                 spin.setValue(1.)
                 spin.blockSignals(False)
             self._gain_draft_changed()
-            self.wb_hint.setText("Camera WB draft · Apply to restore the camera balance.")
+            self.wb_hint.setText(tr(
+                "Camera WB draft · Apply to restore the camera balance.",
+                "相机白平衡草稿 · 点击“应用白平衡”即可恢复相机白平衡。",
+            ))
         self._wb_form_enabled()
 
     def _balance_labels(self):
@@ -673,6 +1456,7 @@ class MainWindow(QMainWindow):
         self.balance_labels[1].setText(f"Tint {tint:+.2f}")
 
     def _balance_draft_changed(self):
+        from .i18n import tr
         self._balance_labels()
         self.wb_mode.setCurrentIndex(1)
         try:
@@ -688,7 +1472,10 @@ class MainWindow(QMainWindow):
             spin.blockSignals(False)
         self._wb_draft_error = False
         self.apply_wb.setEnabled(self.wb_mode.isEnabled())
-        self.wb_hint.setText("Draft · Apply to process RAW. Warmer (+) / cooler (−); magenta (+) / green (−). Relative balance, not Kelvin.")
+        self.wb_hint.setText(tr(
+            "Draft · Apply to process RAW. Warmer (+) / cooler (−); magenta (+) / green (−). Relative balance, not Kelvin.",
+            "草稿 · 点击“应用白平衡”重解 RAW。色温正值偏暖/负值偏冷；色调正值偏品红/负值偏绿。仅为相对传感平衡，非开尔文色温。",
+        ))
 
     def _gain_draft_changed(self):
         warmth, tint = balance_coordinates(tuple(spin.value() for spin in self.gains))
@@ -701,14 +1488,26 @@ class MainWindow(QMainWindow):
         self.apply_wb.setEnabled(self.wb_mode.isEnabled())
 
     def _pick_wb_toggled(self, enabled):
+        from .i18n import tr
         if enabled:
+            if self._split_compare:
+                self.set_split_compare(False)
+            if hasattr(self, "coach_roi_button"):
+                self.coach_roi_button.setChecked(False)
             self.local_gradients.edit_on_photo.setChecked(False)
             self.spots_editor.edit_on_photo.setChecked(False)
         self.preview.set_neutral_picker(enabled)
-        self.pick_wb.setText("Cancel white balance picker" if enabled else "Pick neutral white balance")
+        self.pick_wb.setText(
+            tr("Cancel white balance picker", "取消白平衡吸管")
+            if enabled
+            else tr("Pick neutral white balance", "吸取中性灰白平衡")
+        )
         if enabled:
             self.preview.setFocus()
-            self.status.setText("Click an evenly lit neutral gray/white patch. Avoid colored, dark or clipped areas. Esc cancels.")
+            self.status.setText(tr(
+                "Click an evenly lit neutral gray/white patch. Avoid colored, dark or clipped areas. Esc cancels.",
+                "点击画面中受光均匀的中性灰或白色区域；请避开彩色、过暗或溢出部位，按 Esc 取消。",
+            ))
         else:
             self.status.clear()
 
@@ -736,47 +1535,91 @@ class MainWindow(QMainWindow):
         self.local_gradients.edit_on_photo.setChecked(False)
         self.spots_controller.layer.finish()
         self.spots_editor.edit_on_photo.setChecked(False)
-        self._cancel_obsolete_render()
+        self.preview.clear_coach_roi()
+        self._cancel_obsolete_render(force_all=True)
         self._interactive_preview = False
         self._gesture_preview_edge = None
         self._native_detail_preview = False
         self._refining_preview = False
+        self._wb_sampling = False
+        self._coach_cancel_requested = False
         self._settle_timer.stop()
+        self.curve.finish()
+        self.curve.clear_selection()
         self.store.end_drag()
         self._opening_project = None
         self._pending_follow_up = False
+        self._clear_pending_candidate_refinement()
         self._invalidate_coach("A new photo is opening.")
         self._generation += 1
+        self._prune_stale_protected_jobs()
         self._render_timer.stop()
         self._stop_detail()
         self._pending = None
         self._pending_backdrop = None
+        self._pending_compare = None
+        self._reset_comparison_ui()
         self._notice_timer.stop()
         self.view_notice.clear()
         self._render_diagnostics = {}
-        self.render_details.setText("Waiting for the new photo.")
+        self._last_render_details_info = None
+        from .i18n import tr
+        self.render_details.setText(tr("Waiting for the new photo.", "等待新照片渲染…"))
         self._set_controls(False)
         self.open_button.setEnabled(False)
         self.open_project_button.setEnabled(False)
         self.preview.clear_photo()
-        self.histogram.clear("Opening photo…")
+        self.histogram.clear(tr("Opening photo…", "正在打开照片…"))
         self.output_status.hide()
         self.filename.setText(path.name)
-        self.metadata_label.setText("Reading and verifying the source file…")
+        self.metadata_label.setText(tr("Reading and verifying the source file…", "正在读取并校验原始照片文件…"))
         self.status.setText("Decoding RAW and reading camera white balance in the background…")
         self._queue(Job("load", self._generation, lambda: self.engine.load(path)))
+
+    def _prune_stale_protected_jobs(self) -> None:
+        kept: list[Job] = []
+        for pending in self._protected_jobs:
+            if pending.generation != self._generation:
+                if pending.cancel is not None:
+                    pending.cancel.set()
+                if pending.kind == "wb_pick":
+                    self._wb_sampling = False
+            else:
+                kept.append(pending)
+        self._protected_jobs = kept
 
     def _queue(self, job: Job) -> None:
         if job.kind in ("detail", "preview", "adjusting"):
             job.overlay=self.local_controller.overlay_spec()
             job.overlay_generation=self.preview.overlay_generation
-            job.cancel = threading.Event()
+            if job.cancel is None:
+                job.cancel = threading.Event()
             if job.kind in ("preview", "adjusting"):
                 self._pending_backdrop = None
             self._cancel_obsolete_render()
-        elif job.kind == "backdrop":
+        elif job.kind in ("backdrop", "load", "project_load", "api_prepare", "coach"):
             if job.cancel is None:
                 job.cancel = threading.Event()
+        elif job.kind == "trial_subset":
+            if job.cancel is None:
+                job.cancel = threading.Event()
+            if (
+                self._active is not None
+                and self._active[1].kind == "trial_subset"
+                and self._active[1].trial_subset_key != job.trial_subset_key
+                and self._active[1].cancel is not None
+            ):
+                self._active[1].cancel.set()
+        elif job.kind == "compare_ref":
+            if job.cancel is None:
+                job.cancel = threading.Event()
+            if (
+                self._active is not None
+                and self._active[1].kind == "compare_ref"
+                and self._active[1].compare_key != job.compare_key
+                and self._active[1].cancel is not None
+            ):
+                self._active[1].cancel.set()
         if self._active is not None:
             if job.kind in ("detail", "preview", "adjusting"):
                 # All render intents share one latest slot, not a per-quality backlog.
@@ -786,6 +1629,12 @@ class MainWindow(QMainWindow):
                 self._pending_detail = job
             elif job.kind in ("preview", "adjusting"):
                 self._pending = job
+            elif job.kind == "compare_ref":
+                self._pending_compare = job
+            elif job.kind == "trial_subset":
+                if self._pending_trial_subset is not None and self._pending_trial_subset.cancel is not None:
+                    self._pending_trial_subset.cancel.set()
+                self._pending_trial_subset = job
             elif job.kind == "backdrop":
                 self._pending_backdrop = job
             else:
@@ -827,9 +1676,28 @@ class MainWindow(QMainWindow):
             # A save/export/crop preparation freezes a captured state. A pick
             # finishing meanwhile must not edit behind those disabled controls.
             valid = valid and not self._exporting
-        if job.kind in ("preview", "detail", "adjusting", "backdrop", "coach", "coach_check", "api_prepare", "composition_prepare", "wb_pick"):
+        if job.kind in ("preview", "detail", "adjusting", "backdrop", "coach", "coach_check", "api_prepare", "composition_prepare", "wb_pick", "trial_subset"):
             valid = valid and self.store.accepts(job.snapshot)
-        if job.kind in ("detail", "adjusting"):
+        if job.kind == "trial_subset":
+            feedback = self.coach_text._feedback
+            valid = (
+                valid
+                and job.coach_token == self._coach_generation
+                and feedback is not None
+                and job.trial_subset_key is not None
+                and job.trial_subset_key[0]() is feedback
+                and job.trial_subset_key[2] == self._trial_subset_token
+                and not self._exporting
+            )
+        if job.kind == "compare_ref":
+            cur = self.store.current
+            valid = (
+                valid
+                and cur is not None
+                and (job.snapshot.session_id, job.snapshot.photo_id) == (cur.session_id, cur.photo_id)
+                and job.compare_key == self._current_compare_spec_key()
+            )
+        if job.kind in ("detail", "adjusting") or (job.kind == "compare_ref" and job.view_request is not None):
             valid = valid and job.view_request.generation == self.preview.view_generation
         if job.kind == "adjusting":
             valid = (valid and self._interactive_preview and
@@ -850,6 +1718,16 @@ class MainWindow(QMainWindow):
         if valid and not self._closing:
             if job.kind == "agent_tool":
                 pass
+            elif job.kind == "trial_subset":
+                sub_idx = job.trial_subset_key[3] if len(job.trial_subset_key) > 3 else None
+                if error is not None:
+                    self.coach_response.set_trial_subset_preview_error(
+                        job.trial_subset_key[1], str(error), trial_index=sub_idx
+                    )
+                else:
+                    self.coach_response.set_trial_subset_preview(
+                        self.coach_text._feedback, job.trial_subset_key[1], result, trial_index=sub_idx
+                    )
             elif error is not None:
                 self.status.setText(f"Operation failed: {error}")
                 if job.kind in ("load", "project_load", "preview"):
@@ -861,6 +1739,10 @@ class MainWindow(QMainWindow):
                 if job.kind == "adjusting":
                     self.preview.set_quality("Adjustment preview unavailable")
                     self.detail_label.setToolTip(str(error))
+                if job.kind == "compare_ref":
+                    self._compare_ref_quick_ready = False
+                    self._compare_ref_detail_gen = None
+                    self._sync_compare_labels(failed=True)
                 if job.kind in ("export", "diagnostics", "project_save", "composition_prepare"):
                     self.output_status.setText(f"Output failed: {error}")
                     self.output_status.show()
@@ -893,9 +1775,13 @@ class MainWindow(QMainWindow):
                 state = self.store.activate(photo.source_path, photo.metadata["photo_id"], base_rendering="natural_v1")
                 self.agent_memory.clear()
                 self._pending_follow_up = False
+                self._clear_pending_candidate_refinement()
                 self._project_path = None
                 self.snapshots_panel.clear_name_input()
                 self.snapshots_panel.set_feedback("")
+                self.presets_panel.clear_name_input()
+                if not self._presets_load_error:
+                    self._set_preset_feedback("", "")
                 for widget in (self.exposure_slider, self.compare, self.wb_mode):
                     widget.blockSignals(True)
                 self.exposure_slider.setValue(0)
@@ -915,6 +1801,8 @@ class MainWindow(QMainWindow):
                 self.open_button.setEnabled(True)
                 self.open_project_button.setEnabled(True)
                 self._sync_controls()
+                self._sync_compare_labels()
+                self._refresh_view_notice()
                 self.coach_text.setPlainText("Photo ready. Set a goal or ask about your edit.")
                 self._auto_observed = self._auto_edit_key()
                 self.status.clear()
@@ -933,6 +1821,8 @@ class MainWindow(QMainWindow):
                 self._record_render_details(job, elapsed, presentation=time.perf_counter() - presented)
                 self.status.clear()
                 self._view_changed()
+                if self._compare_needs_reference():
+                    self._request_compare_reference(defer=True)
             elif job.kind == "detail":
                 pixels, elapsed, metadata = result
                 presented = time.perf_counter()
@@ -946,6 +1836,8 @@ class MainWindow(QMainWindow):
                 self._show_metadata(metadata)
                 self._record_render_details(job, elapsed, presentation=time.perf_counter() - presented)
                 self.status.clear()
+                if self._compare_needs_reference():
+                    self._request_compare_reference(defer=True)
                 options, _ = display_render_spec(job.snapshot)
                 if (
                     not self.preview.has_current_full_frame()
@@ -961,6 +1853,21 @@ class MainWindow(QMainWindow):
                         lambda s=snap: self.engine.backdrop(s),
                         snap,
                     )
+            elif job.kind == "compare_ref":
+                pixels, _, _ = result
+                if job.view_request is not None:
+                    if self.preview.display_comparison_detail(pixels, job.view_request):
+                        self._compare_ref_spec_key = job.compare_key
+                        self._compare_ref_detail_gen = job.view_request.generation
+                        if job.view_request.rect == (0, 0, *self.preview.full_size):
+                            self._compare_ref_quick_ready = True
+                        elif self.preview._compare_quick.isNull() and self._compare_needs_reference():
+                            self._request_compare_reference(defer=True, force_quick=True)
+                else:
+                    keep = not self.preview._compare_layers_stale and bool(self.preview._compare_detail_layers)
+                    self.preview.display_comparison(pixels, keep_detail=keep)
+                    self._compare_ref_spec_key = job.compare_key
+                    self._compare_ref_quick_ready = True
             elif job.kind == "backdrop":
                 if result is not None:
                     pixels, full_size = result
@@ -975,9 +1882,13 @@ class MainWindow(QMainWindow):
                 self.store, pixels, metadata = result
                 self.agent_memory.clear()
                 self._pending_follow_up = False
+                self._clear_pending_candidate_refinement()
                 self._project_path = self._opening_project
                 self.snapshots_panel.clear_name_input()
                 self.snapshots_panel.set_feedback("")
+                self.presets_panel.clear_name_input()
+                if not self._presets_load_error:
+                    self._set_preset_feedback("", "")
                 self.store.mark_preview(self.store.current)
                 self.filename.setText(self.store.current.source_path.name)
                 self.preview.configure_photo(oriented_size(metadata))
@@ -986,6 +1897,7 @@ class MainWindow(QMainWindow):
                 self.coach_text.set_preview_pixels(pixels)
                 self._show_metadata(metadata)
                 self._sync_controls()
+                self._sync_compare_labels()
                 self.open_button.setEnabled(True)
                 self.open_project_button.setEnabled(True)
                 self._set_controls(True)
@@ -999,8 +1911,12 @@ class MainWindow(QMainWindow):
                     self.output_status.setText(" ".join(self.store.load_warnings))
                     self.output_status.show()
             elif job.kind == "wb_pick":
+                from .i18n import tr
                 self._apply_white_balance(result)
-                self.wb_hint.setText("Sample applied · One undo step. Assumes a neutral patch; compare with Camera WB if colors look wrong.")
+                self.wb_hint.setText(tr(
+                    "Sample applied · One undo step. Assumes a neutral patch; compare with Camera WB if colors look wrong.",
+                    "采样已应用 · 记为 1 步可撤销。假设采样区为中性灰白；若偏色可与相机白平衡对比。",
+                ))
             elif job.kind == "composition_prepare":
                 self.status.clear()
                 self.output_status.hide()
@@ -1012,13 +1928,29 @@ class MainWindow(QMainWindow):
                 self.output_status.show()
                 self.status.clear()
             elif job.kind in ("coach", "coach_check"):
+                self._pending_candidate_refinement = None
                 self._record_coach_advice(result, job.snapshot.values, spans=getattr(result, "agent_trace", ()))
                 self.coach_text.show_feedback(result)
             elif job.kind == "api_prepare":
                 # Finish the serial render queue before entering a modal review.
                 QTimer.singleShot(0, lambda result=result, job=job: self.review_api_request(result, job))
             elif job.kind == "export":
-                self.output_status.setText(f"Export saved: {result}")
+                from .i18n import get_language
+                zh = get_language() == "zh"
+                if isinstance(result, tuple) and len(result) == 3:
+                    saved_path, (out_w, out_h), used_options = result
+                    is_jpeg = Path(saved_path).suffix.lower() in (".jpg", ".jpeg")
+                    sharp_zh = {"none": "", "screen": "屏幕", "print": "打印"}[used_options.output_sharpening]
+                    if zh:
+                        fmt = f"JPEG 质量 {used_options.jpeg_quality}" if is_jpeg else "16 位 TIFF"
+                        sharp = f" · 输出锐化：{sharp_zh}" if sharp_zh else ""
+                        self.output_status.setText(f"已导出：{saved_path}（{out_w} × {out_h} px · {fmt}{sharp}）")
+                    else:
+                        fmt = f"JPEG Q{used_options.jpeg_quality}" if is_jpeg else "16-bit TIFF"
+                        sharp = f" · Sharpen: {used_options.output_sharpening}" if used_options.output_sharpening != "none" else ""
+                        self.output_status.setText(f"Export saved: {saved_path} ({out_w} × {out_h} px · {fmt}{sharp})")
+                else:
+                    self.output_status.setText(f"已导出：{result}" if zh else f"Export saved: {result}")
                 self.status.clear()
                 self.output_status.show()
             elif job.kind == "diagnostics":
@@ -1054,14 +1986,52 @@ class MainWindow(QMainWindow):
                 pending, self._pending = self._pending, None
             elif self._pending_detail:
                 pending, self._pending_detail = self._pending_detail, None
+            elif self._pending_compare:
+                pending, self._pending_compare = self._pending_compare, None
+            elif self._pending_trial_subset:
+                pending, self._pending_trial_subset = self._pending_trial_subset, None
             else:
                 pending, self._pending_backdrop = self._pending_backdrop, None
             if pending is None:
                 break
             if pending.generation != self._generation:
+                if pending.cancel is not None:
+                    pending.cancel.set()
+                if pending.kind == "wb_pick":
+                    self._wb_sampling = False
+                    self.pick_wb.setEnabled(self.exposure_slider.isEnabled() and not self._exporting)
                 continue
-            if pending.kind in ("preview", "detail", "adjusting", "backdrop", "coach", "coach_check", "api_prepare", "composition_prepare") and not self.store.accepts(pending.snapshot):
+            if pending.kind in ("preview", "detail", "adjusting", "backdrop", "coach", "coach_check", "api_prepare", "composition_prepare", "wb_pick", "trial_subset") and not self.store.accepts(pending.snapshot):
+                if pending.cancel is not None:
+                    pending.cancel.set()
+                if pending.kind == "wb_pick":
+                    self._wb_sampling = False
+                    self.pick_wb.setEnabled(self.exposure_slider.isEnabled() and not self._exporting)
                 continue
+            if pending.kind == "trial_subset":
+                feedback = self.coach_text._feedback
+                if (
+                    pending.coach_token != self._coach_generation
+                    or feedback is None
+                    or pending.trial_subset_key is None
+                    or pending.trial_subset_key[0]() is not feedback
+                    or pending.trial_subset_key[2] != self._trial_subset_token
+                    or not self.coach_response.trial.isVisible()
+                    or self._exporting
+                ):
+                    if pending.cancel is not None:
+                        pending.cancel.set()
+                    continue
+            if pending.kind == "compare_ref":
+                cur = self.store.current
+                if (
+                    cur is None
+                    or not self._compare_needs_reference()
+                    or (pending.snapshot.session_id, pending.snapshot.photo_id) != (cur.session_id, cur.photo_id)
+                    or pending.compare_key != self._current_compare_spec_key()
+                    or (pending.view_request is not None and pending.view_request.generation != self.preview.view_generation)
+                ):
+                    continue
             if pending.kind in ("coach", "coach_check", "api_prepare") and pending.coach_token != self._coach_generation:
                 continue
             if pending.kind in ("detail", "adjusting") and pending.view_request.generation != self.preview.view_generation:
@@ -1073,6 +2043,69 @@ class MainWindow(QMainWindow):
         self._update_coach_status()
         if self._closing:
             QTimer.singleShot(0, self.close)
+
+    def _render_metadata_label(self) -> None:
+        from .i18n import tr
+        metadata = self._metadata
+        if not metadata or "visible_size" not in metadata:
+            en_default = "Dimensions and shooting information appear after decoding."
+            zh_default = "RAW 解码完成后将显示分辨率与拍摄参数。"
+            en_loading = "Reading and verifying the source file…"
+            zh_loading = "正在读取并校验原始照片文件…"
+            cur = self.metadata_label.text()
+            if cur in (en_loading, zh_loading):
+                self.metadata_label.setText(tr(en_loading, zh_loading))
+            else:
+                self.metadata_label.setText(tr(en_default, zh_default))
+            return
+        self.metadata_label.setText(
+            f"{metadata.get('make', '—')} {metadata.get('model', '—')}\n"
+            + tr(
+                f"RAW visible area {metadata['visible_size'][0]} × {metadata['visible_size'][1]}\n"
+                f"Orientation code {metadata.get('orientation_flip', '—')}\n"
+                f"ISO {metadata.get('iso', '—')}  ·  f/{metadata.get('aperture', '—')}\n"
+                f"Shutter {metadata.get('exposure_seconds', '—')} s  ·  {metadata.get('focal_length_mm', '—')} mm\n"
+                f"{metadata.get('lens', '')}",
+                f"RAW 可见区域 {metadata['visible_size'][0]} × {metadata['visible_size'][1]}\n"
+                f"方向代码 {metadata.get('orientation_flip', '—')}\n"
+                f"ISO {metadata.get('iso', '—')}  ·  f/{metadata.get('aperture', '—')}\n"
+                f"快门 {metadata.get('exposure_seconds', '—')} 秒  ·  {metadata.get('focal_length_mm', '—')} mm\n"
+                f"{metadata.get('lens', '')}",
+            )
+        )
+
+    def _render_preview_details_labels(self) -> None:
+        from .i18n import tr
+        if self.store.current:
+            self.version_label.setText(tr(
+                f"State v{self.store.current.revision} / Preview v{self.store.preview_revision}",
+                f"状态 v{self.store.current.revision} / 预览 v{self.store.preview_revision}",
+            ))
+        else:
+            self.version_label.setText(tr("State — / Preview —", "状态 — / 预览 —"))
+        info = self._last_render_details_info
+        if info is None:
+            cur = self.render_details.text()
+            if cur in ("Waiting for the new photo.", "等待新照片渲染…"):
+                self.render_details.setText(tr("Waiting for the new photo.", "等待新照片渲染…"))
+            else:
+                self.render_details.setText(tr("No preview rendered yet.", "尚未渲染预览。"))
+            return
+        job_kind, revision, elapsed, is_baseline, snap_name = info
+        mode_label = (
+            tr("Baseline", "原片基准")
+            if is_baseline
+            else tr(f"Snapshot ({snap_name})", f"快照 ({snap_name})") if snap_name
+            else tr("Edited", "编辑效果")
+        )
+        kind_label = (
+            tr("Full detail", "完整细节") if job_kind == "detail" else tr("Quick preview", "快速预览")
+        )
+        self.render_details.setText(
+            f"{kind_label} · v{revision}\n"
+            + tr(f"Worker time: {elapsed * 1000:.0f} ms\n", f"工作线程耗时：{elapsed * 1000:.0f} ms\n")
+            + f"{mode_label} · {self.preview.zoom * 100:.0f}% · DPR {self.preview.devicePixelRatioF():g}"
+        )
 
     def _show_metadata(self, metadata: dict) -> None:
         self._metadata = metadata
@@ -1089,18 +2122,10 @@ class MainWindow(QMainWindow):
             "is_baseline": state.compare_baseline,
             "compare_snapshot_id": state.compare_snapshot_id,
         }
-        self.metadata_label.setText(
-            f"{metadata.get('make', '—')} {metadata.get('model', '—')}\n"
-            f"RAW visible area {metadata['visible_size'][0]} × {metadata['visible_size'][1]}\n"
-            f"Orientation code {metadata.get('orientation_flip', '—')}\n"
-            f"ISO {metadata.get('iso', '—')}  ·  f/{metadata.get('aperture', '—')}\n"
-            f"Shutter {metadata.get('exposure_seconds', '—')} s  ·  {metadata.get('focal_length_mm', '—')} mm\n"
-            f"{metadata.get('lens', '')}"
-        )
+        self._render_metadata_label()
 
     def _show_version(self) -> None:
-        if self.store.current:
-            self.version_label.setText(f"State v{self.store.current.revision} / Preview v{self.store.preview_revision}")
+        self._render_preview_details_labels()
         self._refresh_history()
 
     def _record_render_details(self, job, elapsed, presentation=None):
@@ -1116,16 +2141,10 @@ class MainWindow(QMainWindow):
             self._render_diagnostics.update(job.timing)
         if presentation is not None:
             self._render_diagnostics["presentation_ms"] = round(presentation * 1000, 1)
-        mode_label = (
-            "Baseline"
-            if job.snapshot.compare_baseline
-            else f"Snapshot ({snap_name})" if snap_name else "Edited"
+        self._last_render_details_info = (
+            job.kind, job.snapshot.revision, elapsed, bool(job.snapshot.compare_baseline), snap_name
         )
-        self.render_details.setText(
-            f"{'Full detail' if job.kind == 'detail' else 'Quick preview'} · v{job.snapshot.revision}\n"
-            f"Worker time: {elapsed * 1000:.0f} ms\n"
-            f"{mode_label} · "
-            f"{self.preview.zoom * 100:.0f}% · DPR {self.preview.devicePixelRatioF():g}")
+        self._render_preview_details_labels()
 
     def _show_preview_details(self):
         self.preview_details.show()
@@ -1134,41 +2153,383 @@ class MainWindow(QMainWindow):
     def _sync_comparison_buttons(self):
         baseline = bool(self.store.current and self.store.current.compare_baseline)
         comparing_snapshot = bool(self.store.current and self.store.current.compare_snapshot is not None)
+        split = bool(self.store.current and self._split_compare)
         self.compare.blockSignals(True)
-        self.compare.setChecked(baseline)
+        self.compare.setChecked(baseline and not split)
         self.compare.blockSignals(False)
-        self.edited_button.setChecked(not baseline and not comparing_snapshot)
+        self.split_compare_button.blockSignals(True)
+        self.split_compare_button.setChecked(split)
+        self.split_compare_button.blockSignals(False)
+        self.edited_button.setChecked(not baseline and not comparing_snapshot and not split)
 
     def _sync_snapshots(self, *, selected_id: str | None = None) -> None:
         if not hasattr(self, "snapshots_panel"):
             return
         state = self.store.current
+        active_snap_id = None
+        if state is not None:
+            active_snap_id = state.compare_snapshot_id or (self._compare_ref_snapshot_id if self._split_compare else None)
         self.snapshots_panel.set_snapshots(
             self.store.snapshots if state else (),
-            compare_snapshot_id=state.compare_snapshot_id if state else None,
+            compare_snapshot_id=active_snap_id,
             selected_id=selected_id,
         )
 
+    def _compare_ref_target(self):
+        state = self.store.current
+        if state is None:
+            return None
+        snap_id = self._compare_ref_snapshot_id or state.compare_snapshot_id
+        if snap_id:
+            snap = next((s for s in self.store.snapshots if s.id == snap_id), None)
+            if snap is not None:
+                return snap
+            if self._compare_ref_snapshot_id == snap_id:
+                self._compare_ref_snapshot_id = None
+        return None
+
+    def _current_compare_spec_key(self):
+        state = self.store.current
+        if state is None:
+            return None
+        ref_snap = self._compare_ref_target()
+        options, values = comparison_reference_spec(state, ref_snap)
+        target_id = f"snap:{ref_snap.id}" if ref_snap is not None else "baseline"
+        return (state.photo_id, state.session_id, target_id, options, values)
+
+    def _compare_needs_reference(self) -> bool:
+        return bool(
+            self.store.current
+            and not self._closing
+            and not self._exporting
+            and (self._split_compare or self._hold_before)
+        )
+
+    def _sync_compare_labels(self, *, failed: bool = False) -> None:
+        from .i18n import get_language
+        zh = get_language() == "zh"
+        snap = self._compare_ref_target()
+        if snap is not None:
+            short = snap.name if len(snap.name) <= 18 else snap.name[:17] + "…"
+            before = f"快照: {short}" if zh else f"A/B: {short}"
+            if failed:
+                loading = f"无法加载快照: {short}" if zh else f"Reference unavailable: {short}"
+            else:
+                loading = f"正在加载快照: {short}…" if zh else f"Loading {short}…"
+        else:
+            before = "原片基准" if zh else "Baseline"
+            if failed:
+                loading = "原片基准不可用" if zh else "Baseline unavailable"
+            else:
+                loading = "正在加载原片基准…" if zh else "Loading Baseline…"
+        after = "编辑效果" if zh else "Edited"
+        self.preview.set_comparison_labels(before, after, loading)
+
+    def _stop_preview_gestures(self) -> None:
+        self._finish_gesture()
+        self._interactive_preview = False
+        self._gesture_preview_edge = None
+        self._native_detail_preview = False
+        self._settle_timer.stop()
+        self._pending_backdrop = None
+        if hasattr(self, "preview") and hasattr(self.preview, "_cancel_coach_roi_drag"):
+            self.preview._cancel_coach_roi_drag()
+
+    def _teardown_split_compare(self) -> None:
+        self._split_compare = False
+        self._compare_ref_snapshot_id = None
+        self._pending_compare = None
+        if (
+            self._active is not None
+            and self._active[1].kind == "compare_ref"
+            and self._active[1].cancel is not None
+        ):
+            self._active[1].cancel.set()
+        self.preview.set_compare_mode("single")
+
+    def _reset_comparison_ui(self) -> None:
+        self._split_compare = False
+        self._hold_before = False
+        self._compare_ref_snapshot_id = None
+        self._compare_ref_spec_key = None
+        self._compare_ref_quick_ready = False
+        self._compare_ref_detail_gen = None
+        self._pending_compare = None
+        if hasattr(self, "hold_before_button"):
+            self._set_hold_button_visual(False)
+        self.preview.set_hold_before(False)
+        self.preview.set_compare_mode("single")
+        self.preview.clear_comparison_buffers()
+        self._sync_compare_labels()
+        if hasattr(self, "split_compare_button"):
+            self._sync_comparison_buttons()
+
+    def _set_hold_button_visual(self, holding: bool) -> None:
+        self.hold_before_button.setDown(holding)
+        if bool(self.hold_before_button.property("holding")) != holding:
+            self.hold_before_button.setProperty("holding", holding)
+            self.hold_before_button.style().unpolish(self.hold_before_button)
+            self.hold_before_button.style().polish(self.hold_before_button)
+            self.hold_before_button.update()
+
+    def _sync_compare_buffer_for_spec(self, spec_key) -> None:
+        old_key = self._compare_ref_spec_key
+        if old_key == spec_key:
+            return
+        if old_key is not None and spec_key is not None:
+            only_distortion = (
+                old_key[:4] == spec_key[:4]
+                and old_key[4].composition == spec_key[4].composition
+                and old_key[4].base_rendering == spec_key[4].base_rendering
+                and old_key[4].lens_corrections.distortion != spec_key[4].lens_corrections.distortion
+            )
+            if only_distortion:
+                self.preview.invalidate_comparison_buffers()
+            else:
+                self.preview.clear_comparison_buffers()
+        else:
+            self.preview.clear_comparison_buffers()
+        self._compare_ref_spec_key = spec_key
+        self._compare_ref_quick_ready = False
+        self._compare_ref_detail_gen = None
+
+    def _build_compare_reference_job(self, *, force_detail: bool = False, force_quick: bool = False) -> Job | None:
+        if not self._compare_needs_reference():
+            return None
+        state = self.store.current
+        assert state is not None
+        ref_snap = self._compare_ref_target()
+        spec_key = self._current_compare_spec_key()
+        self._sync_compare_buffer_for_spec(spec_key)
+        want_detail = (not force_quick) and (
+            force_detail
+            or self.preview.needs_detail()
+            or self._refining_preview
+            or self._has_formal_preview(state)
+        )
+        active_is_live_compare = (
+            self._active is not None
+            and self._active[1].kind == "compare_ref"
+            and not (self._active[1].cancel is not None and self._active[1].cancel.is_set())
+            and self._active[1].compare_key == spec_key
+        )
+        if want_detail:
+            gen = self.preview.view_generation
+            if self.preview.has_comparison_detail(gen):
+                if (
+                    self.preview._compare_quick.isNull()
+                    and not self.preview.has_comparison_full_frame()
+                    and not self._compare_ref_quick_ready
+                ):
+                    want_detail = False
+                else:
+                    return None
+        if want_detail:
+            req = self.preview.detail_request()
+            if (
+                active_is_live_compare
+                and self._active[1].view_request is not None
+                and self._active[1].view_request.generation == req.generation
+            ):
+                return None
+            if (
+                self._pending_compare is not None
+                and self._pending_compare.compare_key == spec_key
+                and self._pending_compare.view_request is not None
+                and self._pending_compare.view_request.generation == req.generation
+            ):
+                return None
+            return Job(
+                "compare_ref",
+                self._generation,
+                lambda s=state, rs=ref_snap, r=req: self.engine.render_reference(s, rs, r),
+                state,
+                view_request=req,
+                compare_key=spec_key,
+            )
+        if self._compare_ref_quick_ready and not self.preview._compare_quick.isNull():
+            return None
+        if active_is_live_compare and self._active[1].view_request is None:
+            return None
+        if (
+            self._pending_compare is not None
+            and self._pending_compare.compare_key == spec_key
+            and self._pending_compare.view_request is None
+        ):
+            return None
+        return Job(
+            "compare_ref",
+            self._generation,
+            lambda s=state, rs=ref_snap: self.engine.render_reference(s, rs),
+            state,
+            compare_key=spec_key,
+        )
+
+    def _request_compare_reference(
+        self, *, force_detail: bool = False, force_quick: bool = False, defer: bool = False
+    ) -> None:
+        job = self._build_compare_reference_job(force_detail=force_detail, force_quick=force_quick)
+        if job is None:
+            return
+        if defer:
+            if job.cancel is None:
+                job.cancel = threading.Event()
+            self._pending_compare = job
+            return
+        self._queue(job)
+
+    def set_split_compare(self, checked: bool) -> None:
+        checked = bool(checked)
+        if not self.store.current or self._exporting:
+            self._sync_comparison_buttons()
+            return
+        if checked == self._split_compare:
+            return
+        self._stop_preview_gestures()
+        if not checked:
+            self._teardown_split_compare()
+            self._sync_comparison_buttons()
+            self._sync_snapshots()
+            self._sync_compare_labels()
+            self._refresh_view_notice()
+            return
+
+        had_full_compare = (
+            self.store.current.compare_baseline
+            or self.store.current.compare_snapshot is not None
+        )
+        if self.store.current.compare_snapshot is not None:
+            self._compare_ref_snapshot_id = self.store.current.compare_snapshot_id
+            self.store.set_compare_snapshot(None)
+        if self.store.current and self.store.current.compare_baseline:
+            self.store.set_compare(False)
+        if self.pick_wb.isChecked():
+            self.pick_wb.setChecked(False)
+        if hasattr(self, "coach_roi_button") and self.coach_roi_button.isChecked():
+            self.coach_roi_button.setChecked(False)
+        if self.local_gradients.edit_on_photo.isChecked():
+            self.local_gradients.edit_on_photo.setChecked(False)
+        if self.spots_editor.edit_on_photo.isChecked():
+            self.spots_editor.edit_on_photo.setChecked(False)
+        self._split_compare = True
+        self._sync_comparison_buttons()
+        self._sync_snapshots()
+        self._sync_compare_labels()
+        self._refresh_view_notice()
+        self._invalidate_coach(keep_reference=True)
+        self.preview.set_compare_mode("split")
+        if had_full_compare:
+            self.request_preview()
+        else:
+            self._request_compare_reference()
+
+    def _set_hold_before(self, active: bool) -> None:
+        active = bool(active)
+        if active and (
+            not self.store.current
+            or self._exporting
+            or not self.hold_before_button.isEnabled()
+        ):
+            self._set_hold_button_visual(False)
+            self.preview.set_hold_before(False)
+            return
+        if active == self._hold_before and self.preview.hold_before == active:
+            return
+        self._hold_before = active
+        self._set_hold_button_visual(active)
+        self._sync_compare_labels()
+        self.preview.set_hold_before(active)
+        self._refresh_view_notice()
+        if active:
+            self._request_compare_reference()
+
     def _refresh_view_notice(self) -> None:
         state = self.store.current
+        from .i18n import get_language, tr
+        zh = get_language() == "zh"
+        if state and self._hold_before:
+            snap = self._compare_ref_target()
+            if snap is not None:
+                short_name = snap.name if len(snap.name) <= 18 else snap.name[:17] + "…"
+                text = f"按住查看快照：{short_name}" if zh else f"Peeking snapshot: {short_name}"
+            else:
+                text = "按住查看原片基准" if zh else "Peeking: Baseline"
+            self.view_notice.setText(text)
+            return
         if state and state.compare_snapshot is not None:
-            from .i18n import get_language
-            zh = get_language() == "zh"
             snap = state.compare_snapshot
+            short_name = snap.name if len(snap.name) <= 18 else snap.name[:17] + "…"
             geom_aligned = (
                 snap.values.composition != state.composition
                 or snap.values.lens_corrections.distortion != state.lens_corrections.distortion
             )
             if zh:
-                text = f"A/B 对比：{snap.name}" + ("（已对齐当前构图）" if geom_aligned else "")
+                text = f"A/B 对比：{short_name}" + ("（已对齐当前构图）" if geom_aligned else "")
             else:
-                text = f"Comparing A/B: {snap.name}" + (" (aligned crop)" if geom_aligned else "")
+                text = f"Comparing A/B: {short_name}" + (" (aligned crop)" if geom_aligned else "")
+            self.view_notice.setText(text)
+            return
+        if state and self._split_compare:
+            snap = self._compare_ref_target()
+            if snap is not None:
+                short_name = snap.name if len(snap.name) <= 18 else snap.name[:17] + "…"
+                text = f"分屏对比：{short_name} | 编辑效果" if zh else f"Split wipe: {short_name} | Edited"
+            else:
+                text = "分屏对比：原片基准 | 编辑效果" if zh else "Split wipe: Baseline | Edited"
             self.view_notice.setText(text)
             return
         self.local_controller.show_notice()
+        if not self.view_notice.text() and self.preview.channel_clipping_mode == "rgb":
+            self.view_notice.setText(
+                tr(
+                    "RGB clip · R/G/B highs · Slate: all 255 · Blue: 0",
+                    "分通道溢出 · R/G/B高光 · 灰:全255 · 蓝:0",
+                )
+            )
         if not self.view_notice.text() and self.spots_editor.edit_on_photo.isChecked():
-            from .i18n import tr
             self.view_notice.setText(tr("Spot removal overlay · display only", "污点修复标记 · 仅用于显示"))
+
+    def _on_channel_clipping_toggled(self, enabled: bool) -> None:
+        if enabled:
+            had_worker_overlay = (
+                self.clipping.isChecked()
+                or self.local_gradients.show_mask.isChecked()
+                or not self.preview._overlay.isNull()
+            )
+            if self.local_gradients.show_mask.isChecked():
+                self.local_gradients.show_mask.blockSignals(True)
+                self.local_gradients.show_mask.setChecked(False)
+                self.local_gradients.show_mask.blockSignals(False)
+            if self.clipping.isChecked():
+                self.clipping.blockSignals(True)
+                self.clipping.setChecked(False)
+                self.clipping.blockSignals(False)
+            if had_worker_overlay:
+                self.preview.overlay_generation += 1
+                self.preview.clear_overlay()
+                if self.store.current is not None and not self._exporting:
+                    stale_jobs = [
+                        j
+                        for j in (
+                            self._active[1] if self._active is not None else None,
+                            self._pending,
+                            self._pending_detail,
+                        )
+                        if j is not None
+                        and j.kind in TIMED_JOB_KINDS
+                        and j.overlay_generation != self.preview.overlay_generation
+                    ]
+                    if (
+                        self.store.preview_revision != self.store.current.revision
+                        or any(j.kind in ("preview", "adjusting") for j in stale_jobs)
+                    ):
+                        self.request_preview(interactive=self.store.gesture_active)
+                    elif any(j.kind == "detail" for j in stale_jobs):
+                        self.request_detail()
+            self.preview.set_channel_clipping_mode("rgb")
+        else:
+            self.preview.set_channel_clipping_mode("off")
+        self._refresh_view_notice()
 
     def _ensure_edited_view(self):
         state = self.store.current
@@ -1201,6 +2562,27 @@ class MainWindow(QMainWindow):
         self.exposure_label.setText(f"Exposure  {value / 100:+.2f} EV")
         self._after_edit(interactive=True)
 
+    def _reset_slider_parameter(self, name: str, default: float) -> None:
+        if not self.store.current or self._exporting:
+            return
+        slider = self.exposure_slider if name == "exposure_ev" else self.adjustment_sliders.get(name)
+        if slider is not None and slider.isSliderDown():
+            slider.setSliderDown(False)
+            self._finish_gesture()
+        elif self.store.gesture_active and getattr(self.store, "_transaction_parameter", None) == name:
+            self._finish_gesture()
+        if getattr(self.store.current.values, name) != default:
+            self.change_parameter(name, default, sync=True)
+
+    def _reset_balance_draft(self, index: int) -> None:
+        if not 0 <= index < len(self.balance_sliders):
+            return
+        slider = self.balance_sliders[index]
+        if slider.isSliderDown():
+            slider.setSliderDown(False)
+        if slider.value() != 0:
+            slider.setValue(0)
+
     def change_wb(self) -> None:
         if not self.store.current or self._exporting:
             return
@@ -1223,20 +2605,26 @@ class MainWindow(QMainWindow):
 
     def change_compare(self, checked: bool) -> None:
         if self.store.current:
-            self._finish_gesture()
-            self._interactive_preview = False
-            self._gesture_preview_edge = None
-            self._native_detail_preview = False
-            self._settle_timer.stop()
-            self._pending_backdrop = None
+            self._stop_preview_gestures()
+            if hasattr(self, "coach_roi_button") and self.coach_roi_button.isChecked():
+                self.coach_roi_button.setChecked(False)
+            was_split = self._split_compare
+            had_full_compare = (
+                self.store.current.compare_baseline
+                or self.store.current.compare_snapshot is not None
+            )
+            if was_split:
+                self._teardown_split_compare()
             if not checked and self.store.current.compare_snapshot is not None:
                 self.store.set_compare_snapshot(None)
             self.store.set_compare(checked)
             self._sync_comparison_buttons()
             self._sync_snapshots()
+            self._sync_compare_labels()
             self._refresh_view_notice()
             self._invalidate_coach(keep_reference=True)
-            self.request_preview()
+            if checked or had_full_compare or not was_split:
+                self.request_preview()
 
     def save_named_snapshot(self, name: str) -> None:
         if not self.store.current or self._exporting or not self.snapshots_panel.isEnabled():
@@ -1264,19 +2652,25 @@ class MainWindow(QMainWindow):
             return
         self._finish_gesture()
         was_comparing = self.store.current.compare_snapshot_id == snapshot_id
+        was_split_ref = self._split_compare and self._compare_ref_snapshot_id == snapshot_id
         try:
             removed = self.store.delete_snapshot(snapshot_id)
         except ValueError as error:
             self.snapshots_panel.set_feedback(str(error), error=True)
             return
+        if was_split_ref:
+            self._compare_ref_snapshot_id = None
         self.snapshots_panel.set_feedback("")
         self._sync_comparison_buttons()
         self._sync_snapshots()
+        self._sync_compare_labels()
         self._refresh_view_notice()
         self._refresh_history()
         if was_comparing:
             self._invalidate_coach(keep_reference=True)
             self.request_preview()
+        elif was_split_ref:
+            self._request_compare_reference()
         from .i18n import get_language
         zh = get_language() == "zh"
         self.status.setText(
@@ -1299,9 +2693,12 @@ class MainWindow(QMainWindow):
             return
         self.snapshots_panel.set_feedback("")
         self._sync_controls()
+        self._sync_compare_labels()
         self._refresh_view_notice()
         if changed or was_comparing:
             self._after_edit()
+        elif self._split_compare:
+            self._request_compare_reference()
         from .i18n import get_language
         zh = get_language() == "zh"
         self.status.setText(
@@ -1319,6 +2716,34 @@ class MainWindow(QMainWindow):
         self._native_detail_preview = False
         self._settle_timer.stop()
         self._pending_backdrop = None
+        if hasattr(self, "coach_roi_button") and self.coach_roi_button.isChecked():
+            self.coach_roi_button.setChecked(False)
+        if self._split_compare:
+            if snapshot_id is not None:
+                try:
+                    snap = self.store.get_snapshot(snapshot_id)
+                except ValueError as error:
+                    self.snapshots_panel.set_feedback(str(error), error=True)
+                    self._sync_snapshots()
+                    return
+                self._compare_ref_snapshot_id = snap.id
+            else:
+                self._compare_ref_snapshot_id = None
+            self.snapshots_panel.set_feedback("")
+            self._sync_comparison_buttons()
+            self._sync_snapshots(selected_id=snapshot_id)
+            self._sync_compare_labels()
+            self._refresh_view_notice()
+            self._invalidate_coach(keep_reference=True)
+            self._request_compare_reference()
+            from .i18n import get_language
+            zh = get_language() == "zh"
+            if self._compare_ref_snapshot_id is not None:
+                snap_name = self.store.get_snapshot(self._compare_ref_snapshot_id).name
+                self.status.setText(f"分屏 A/B 对比：{snap_name}" if zh else f"Split A/B: {snap_name}")
+            else:
+                self.status.setText("分屏参考切换为原片基准" if zh else "Split reference: Baseline")
+            return
         try:
             self.store.set_compare_snapshot(snapshot_id)
         except ValueError as error:
@@ -1328,6 +2753,7 @@ class MainWindow(QMainWindow):
         self.snapshots_panel.set_feedback("")
         self._sync_comparison_buttons()
         self._sync_snapshots(selected_id=snapshot_id)
+        self._sync_compare_labels()
         self._refresh_view_notice()
         self._invalidate_coach(keep_reference=True)
         self.request_preview()
@@ -1386,15 +2812,83 @@ class MainWindow(QMainWindow):
         return Job("preview", self._generation, lambda: self.engine.render(state), state)
 
     def _view_status(self) -> None:
-        self.zoom_label.setText(self.preview.zoom_text)
+        from .i18n import get_language
+        zh = get_language() == "zh"
+        if zh:
+            zoom_text = f"适应 · {self.preview.zoom * 100:.0f}%" if self.preview.fit_mode else f"{self.preview.zoom * 100:.0f}%"
+        else:
+            zoom_text = self.preview.zoom_text
+        self.zoom_label.setText(zoom_text)
         quality = self.preview.quality
-        self.detail_label.setText("Loading detail…" if quality == "Loading detail" else quality)
+        if zh:
+            detail_map = {
+                "No photo": "无照片",
+                "Quick preview": "快速预览",
+                "Full detail": "完整细节",
+                "Adjusting": "调节中",
+                "Refining": "精修渲染中",
+                "Loading detail": "加载细节中…",
+                "Opening photo…": "正在打开照片…",
+                "Detail unavailable": "细节不可用",
+                "Adjustment preview unavailable": "调节预览不可用",
+            }
+            self.detail_label.setText(detail_map.get(quality, quality))
+        else:
+            self.detail_label.setText("Loading detail…" if quality == "Loading detail" else quality)
         self.detail_busy.setVisible(quality in ("Loading detail", "Refining", "Opening photo…"))
         self.fit_button.setChecked(self.preview.fit_mode)
-        self.actual_size_button.setChecked(not self.preview.fit_mode and abs(self.preview.zoom - 1) < 1e-9)
+        self.actual_size_button.setChecked(not self.preview.fit_mode and abs(self.preview.zoom - 1.0) < 1e-4)
+        if hasattr(self, "zoom_preset_actions"):
+            for key, ratio in (("fit", None), ("50", 0.5), ("100", 1.0), ("200", 2.0)):
+                action = self.zoom_preset_actions.get(key)
+                if action is not None:
+                    checked = (
+                        self.preview.fit_mode
+                        if ratio is None
+                        else (not self.preview.fit_mode and abs(self.preview.zoom - ratio) < 1e-4)
+                    )
+                    action.blockSignals(True)
+                    action.setChecked(checked)
+                    action.blockSignals(False)
         self.retry_detail_button.setVisible(self.preview.quality == "Detail unavailable")
         if self.preview.quality != "Detail unavailable":
             self.detail_label.setToolTip("")
+
+    def _update_loupe_readout(self, sample=None) -> None:
+        self._loupe_sample = sample
+        if not hasattr(self, "loupe_container"):
+            return
+        if sample is None:
+            self.loupe_label.clear()
+            self.loupe_container.setToolTip("")
+            self.loupe_container.hide()
+            return
+        from .i18n import get_language
+        zh = get_language() == "zh"
+        luma_str = f"{round(sample.luma_pct)}%"
+        core = (
+            f"RGB {sample.r} {sample.g} {sample.b} · 亮度 {luma_str}"
+            if zh
+            else f"RGB {sample.r} {sample.g} {sample.b} · L {luma_str}"
+        )
+        if sample.side == "before":
+            prefix = getattr(self.preview, "_before_label", "原片基准" if zh else "Baseline")
+            text = f"{prefix} · {core}"
+        else:
+            text = core
+        self.loupe_label.setText(text)
+        self.loupe_swatch.setStyleSheet(
+            f"background:rgb({sample.r},{sample.g},{sample.b});border:1px solid #666666;border-radius:2px;"
+        )
+        self.loupe_container.setToolTip(
+            f"显示画布像素 ({sample.x}, {sample.y}) · R={sample.r} G={sample.g} B={sample.b} · Rec.709 亮度 {sample.luma_pct:.1f}%（基于当前已渲染 sRGB 预览，非原始 RAW 传感器读数）"
+            if zh
+            else f"Displayed canvas pixel ({sample.x}, {sample.y}) · R={sample.r} G={sample.g} B={sample.b} · Rec.709 Luma {sample.luma_pct:.1f}% (from rendered sRGB display buffer, not raw sensor data)"
+        )
+        self.loupe_label.adjustSize()
+        self.loupe_container.adjustSize()
+        self.loupe_container.updateGeometry()
+        self.loupe_container.show()
 
     def _stop_detail(self) -> None:
         self._detail_timer.stop()
@@ -1415,6 +2909,8 @@ class MainWindow(QMainWindow):
                 self._detail_timer.start()
             elif self.preview.has_quick and not self.preview.quick_current:
                 self.request_preview()
+            elif self._compare_needs_reference():
+                self._request_compare_reference()
 
     def request_detail(self) -> None:
         if (not self.store.current or self._closing or self._exporting or
@@ -1431,25 +2927,104 @@ class MainWindow(QMainWindow):
         self._queue(Job("detail", self._generation, lambda: self.engine.detail(state, request),
                         state, view_request=request))
 
-    def choose_export(self) -> None:
+    def _export_full_dimensions(self, state: ProbeState) -> tuple[int, int] | None:
+        if (
+            self._metadata
+            and self._metadata.get("photo_id") == state.photo_id
+            and "visible_size" in self._metadata
+        ):
+            return output_size(oriented_size(self._metadata), state.values.composition)
+        full = getattr(self.preview, "full_size", (0, 0))
+        if isinstance(full, (tuple, list)) and len(full) == 2 and full[0] > 0 and full[1] > 0:
+            return int(full[0]), int(full[1])
+        return None
+
+    def choose_export(
+        self,
+        _checked: bool = False,
+        *,
+        options: ExportOptions | None = None,
+        file_format: str | None = None,
+    ) -> None:
         if self._exporting or not self.export_button.isEnabled():
             return
         self._finish_gesture()
         state = self.store.current
         if state is None:
             return
-        path, selected = QFileDialog.getSaveFileName(self, "Full-resolution export: choose a new filename", "", "JPEG (*.jpg);;16-bit RGB TIFF (*.tif)")
-        if not path:
+        from .i18n import get_language, tr
+        from .workspace_ui import ExportDialog
+
+        lang = get_language()
+        selected_format = "tiff" if str(file_format or self._last_export_format).lower() == "tiff" else "jpeg"
+        if options is None:
+            dialog = ExportDialog(
+                self,
+                source_size=self._export_full_dimensions(state),
+                initial_options=self._last_export_options,
+                initial_format=selected_format,
+                lang=lang,
+            )
+            try:
+                if dialog.exec() != QDialog.DialogCode.Accepted:
+                    return
+                export_options = dialog.export_options()
+                selected_format = dialog.export_format()
+            finally:
+                dialog.deleteLater()
+            if self._closing or self._exporting or self.store.current is None:
+                return
+            state = self.store.current
+            self._last_export_options = export_options
+            self._last_export_format = selected_format
+        else:
+            if not isinstance(options, ExportOptions):
+                raise ValueError("Export options must be an ExportOptions instance.")
+            export_options = options
+
+        ext = ".tif" if selected_format == "tiff" else ".jpg"
+        file_filter = "16-bit RGB TIFF (*.tif);;JPEG (*.jpg)" if selected_format == "tiff" else "JPEG (*.jpg);;16-bit RGB TIFF (*.tif)"
+        suggested_name = f"{state.source_path.stem}-export{ext}"
+        if self._last_export_dir is not None and self._last_export_dir.is_dir():
+            suggested = str(self._last_export_dir / suggested_name)
+        else:
+            suggested = suggested_name
+
+        path, selected = QFileDialog.getSaveFileName(
+            self,
+            tr("Full-resolution export: choose a new filename", "导出照片：请选择新文件名", lang),
+            suggested,
+            file_filter,
+        )
+        if not path or self._closing or self._exporting or self.store.current is None:
             return
+        state = self.store.current
         destination = Path(path)
         if not destination.suffix:
-            destination = destination.with_suffix(".tif" if selected.startswith("16") else ".jpg")
+            prefer_tiff = ("16" in selected or "tif" in selected.lower()) if selected else (selected_format == "tiff")
+            destination = destination.with_suffix(".tif" if prefer_tiff else ".jpg")
+        if destination.suffix.lower() not in (".jpg", ".jpeg", ".tif", ".tiff"):
+            QMessageBox.warning(
+                self,
+                tr("Output unavailable", "无法导出", lang),
+                tr(
+                    "Supported export extensions are .jpg, .jpeg, .tif, and .tiff.",
+                    "仅支持导出 .jpg、.jpeg、.tif 或 .tiff 格式。",
+                    lang,
+                ),
+            )
+            return
         try:
             validate_destination(destination, forbidden_paths=(state.source_path,))
         except (OSError, ValueError) as error:
-            QMessageBox.warning(self, "Output unavailable", str(error))
+            QMessageBox.warning(self, tr("Output unavailable", "无法导出", lang), str(error))
             return
-        self._freeze_output("Exporting full resolution using the current parameters. Baseline / A/B view does not change the export.")
+        self._last_export_dir = destination.parent
+        self._freeze_output(tr(
+            "Exporting using the current parameters. Baseline / A/B view does not change the export.",
+            "正在按当前已提交参数导出（原片基准或 A/B 对比视角不影响导出结果）。",
+            lang,
+        ))
 
         def export():
             self.engine.clear()
@@ -1459,7 +3034,9 @@ class MainWindow(QMainWindow):
             rendered = render_photo(photo.linear_rgb, state.values)
             if sha256_file(state.source_path) != state.photo_id:
                 raise RuntimeError("The source file changed during export. Output was not written.")
-            return export_image(destination, rendered, source_path=state.source_path)
+            saved = export_image(destination, rendered, source_path=state.source_path, options=export_options)
+            out_size = export_target_size((rendered.shape[1], rendered.shape[0]), export_options)
+            return saved, out_size, export_options
 
         self._queue(Job("export", self._generation, export, state))
 
@@ -1467,6 +3044,9 @@ class MainWindow(QMainWindow):
         self._render_timer.stop()
         self._stop_detail()
         self._pending = None
+        self._pending_compare = None
+        self._set_hold_before(False)
+        self._cancel_obsolete_render(force_all=True)
         self._exporting = True
         self._set_controls(False)
         self.open_button.setEnabled(False)
@@ -1540,16 +3120,22 @@ class MainWindow(QMainWindow):
         if clear_auto:
             self._cancel_auto_coach()
         self._coach_generation += 1
+        self._cancel_trial_subset_preview()
         if self._network_active is not None:
             self._network_active[2].set()
-        if self._active and self._active[1].kind in ("coach_check", "agent_tool") and self._active[1].cancel is not None:
+        if self._active and self._active[1].kind in ("coach", "coach_check", "api_prepare", "agent_tool") and self._active[1].cancel is not None:
             self._active[1].cancel.set()
+        for pending in self._protected_jobs:
+            if pending.kind in ("coach", "coach_check", "api_prepare", "agent_tool") and pending.cancel is not None:
+                pending.cancel.set()
         state = self.store.current
         retained = (keep_reference and state is not None and
                     self.coach_text.keep_as_reference(state.photo_id, state.session_id, state.revision, coach_changed=coach_changed))
         if not retained:
             self.coach_text.setPlainText(message)
             self._clear_control_highlight()
+        if coach_changed:
+            self._clear_pending_candidate_refinement()
         self.coach.last_request = None
 
     def _after_edit(self, *, interactive=False) -> None:
@@ -1574,29 +3160,76 @@ class MainWindow(QMainWindow):
             self.spots_controller.sync()
         self.preview.invalidate_edit("Adjusting" if interactive else "Refining")
         self.histogram.mark_updating()
+        self._clear_pending_candidate_refinement()
         self._invalidate_coach(keep_reference=True, clear_auto=False)
+        self._coach_cancel_requested = False
         self._sync_coach_presentation()
         self._auto_note_edit()
         self._show_version()
         if not self._render_timer.isActive():
             self._render_timer.start()
 
-    def _cancel_obsolete_render(self, *, view_only: bool = False):
-        if not view_only:
+    def _cancel_trial_subset_preview(self) -> None:
+        self._trial_subset_token += 1
+        if self._pending_trial_subset is not None:
+            if self._pending_trial_subset.cancel is not None:
+                self._pending_trial_subset.cancel.set()
+            self._pending_trial_subset = None
+        if self._active is not None and self._active[1].kind == "trial_subset":
+            if self._active[1].cancel is not None:
+                self._active[1].cancel.set()
+
+    def _cancel_obsolete_render(self, *, view_only: bool = False, force_all: bool = False):
+        if force_all:
             self._pending_backdrop = None
+            self._pending_compare = None
+            self._cancel_trial_subset_preview()
+            if self._active is not None:
+                _, active = self._active
+                if active.cancel is not None and active.kind in (
+                    "preview", "detail", "adjusting", "backdrop", "compare_ref", "load", "project_load"
+                ):
+                    active.cancel.set()
+            return
+        if view_only:
+            if self._pending_compare is not None and self._pending_compare.view_request is not None:
+                self._pending_compare = None
+            if self._active is not None:
+                _, active = self._active
+                if active.kind == "backdrop":
+                    return
+                if active.kind == "compare_ref":
+                    if (
+                        active.view_request is not None
+                        and active.view_request.generation != self.preview.view_generation
+                        and active.cancel is not None
+                    ):
+                        active.cancel.set()
+                    return
+                if active.cancel is not None and active.kind in ("preview", "detail", "adjusting"):
+                    active.cancel.set()
+            return
+        self._pending_backdrop = None
+        self._cancel_trial_subset_preview()
+        expected_key = self._current_compare_spec_key()
+        if self._pending_compare is not None and self._pending_compare.compare_key != expected_key:
+            self._pending_compare = None
         if self._active is not None:
             _, active = self._active
-            if active.kind == "backdrop" and view_only:
+            if active.kind == "compare_ref":
+                if active.compare_key != expected_key and active.cancel is not None:
+                    active.cancel.set()
                 return
-            if active.cancel is not None and active.kind not in ("coach_check", "agent_tool"):
+            if active.cancel is not None and active.kind in ("preview", "detail", "adjusting", "backdrop"):
                 active.cancel.set()
 
     def open_composition(self):
         if not self.store.current or self._exporting or not self.composition_button.isEnabled():
             return
+        from .i18n import tr
         self._finish_gesture()
         state = self.store.current
-        self._freeze_output("Preparing crop preview…")
+        self._freeze_output(tr("Preparing crop preview…", "正在准备裁剪预览…"))
         self._queue(Job("composition_prepare", self._generation,
                         lambda: self.engine.composition_input(state), state))
 
@@ -1604,10 +3237,15 @@ class MainWindow(QMainWindow):
         if self._closing or not self.store.accepts(snapshot):
             return
         dialog = CompositionDialog(self, *result, snapshot.values)
-        if dialog.exec() == QDialog.DialogCode.Accepted and self.store.accepts(snapshot):
-            if dialog.composition != snapshot.composition:
-                self.change_parameter("composition", dialog.composition, sync=True)
-        dialog.deleteLater()
+        self._composition_dialog = dialog
+        try:
+            if dialog.exec() == QDialog.DialogCode.Accepted and not self._closing and self.store.accepts(snapshot):
+                if dialog.composition != snapshot.composition:
+                    self.change_parameter("composition", dialog.composition, sync=True)
+        finally:
+            if getattr(self, "_composition_dialog", None) is dialog:
+                self._composition_dialog = None
+            dialog.deleteLater()
 
     def reset_composition(self):
         state = self.store.current
@@ -1616,15 +3254,19 @@ class MainWindow(QMainWindow):
         self.change_parameter("composition", Composition(), sync=True)
 
     def _update_crop_summary(self):
+        from .i18n import get_language
+        zh = get_language() == "zh"
         state = self.store.current
         composition = state.composition if state else Composition()
         cropped = composition.crop != Composition().crop
         if cropped:
             left, top, right, bottom = composition.crop
-            frame = f"Cropped {round((right - left) * 100)}% × {round((bottom - top) * 100)}%"
+            w_pct, h_pct = round((right - left) * 100), round((bottom - top) * 100)
+            frame = f"已裁剪 {w_pct}% × {h_pct}%" if zh else f"Cropped {w_pct}% × {h_pct}%"
         else:
-            frame = "Full frame"
-        self.crop_summary.setText(f"{frame} · Angle {composition.angle:+.2f}°")
+            frame = "全图" if zh else "Full frame"
+        angle_label = "角度" if zh else "Angle"
+        self.crop_summary.setText(f"{frame} · {angle_label} {composition.angle:+.2f}°")
         self.crop_reset_button.setEnabled(bool(state) and self.crop_open_button.isEnabled()
                                           and composition != Composition())
 
@@ -1632,8 +3274,9 @@ class MainWindow(QMainWindow):
         if self._closing:
             return
         from .i18n import tr
-        if not self.question.text().strip():
+        if not self.question.text().strip() and not getattr(self, "_prefilling_refine", False):
             self._pending_follow_up = False
+            self._clear_pending_candidate_refinement()
         self.coach_text.set_question_draft(self.question.text())
         self._invalidate_coach(tr("Question updated. Analyze when ready.", "提问已更新，准备好后点击分析。"), keep_reference=True)
 
@@ -1648,6 +3291,8 @@ class MainWindow(QMainWindow):
             self._ensure_edited_view()
         if name == "detail" and not sync:
             self._native_detail_preview = True
+        if name == "rgb_curve" and sync:
+            self.curve.finish()
         self.store.set_parameter(name, value)
         if name in self.adjustment_labels:
             self.adjustment_labels[name].setText(f"{name.title()}  {value:.2f}")
@@ -1675,9 +3320,17 @@ class MainWindow(QMainWindow):
             self.wb_mode.setCurrentIndex(1 if state.raw_options.wb_mode == "custom" else 0)
             for spin, value in zip(self.gains, state.raw_options.wb_gains):
                 spin.setValue(value if state.raw_options.wb_mode == "custom" else 1.)
-                spin.setToolTip(f"Applied relative gain: {value:.12g}. Draft input applies only on click.")
+                from .i18n import tr
+                spin.setToolTip(tr(
+                    f"Applied relative gain: {value:.12g}. Draft input applies only on click.",
+                    f"当前已应用相对增益：{value:.12g}。草稿数值仅在点击“应用白平衡”后生效。",
+                ))
             self._gain_draft_changed()
-            self.wb_hint.setText("Applied WB · Warmth / Tint are relative sensor balance, not Kelvin. Changes apply only on click.")
+            from .i18n import tr
+            self.wb_hint.setText(tr(
+                "Applied WB · Warmth / Tint are relative sensor balance, not Kelvin. Changes apply only on click.",
+                "已应用白平衡 · 色温/色调仅为相对传感平衡，非开尔文色温；仅在点击应用后生效。",
+            ))
             for name, slider in self.adjustment_sliders.items():
                 value = getattr(state, name)
                 slider.setValue(round(value * 100))
@@ -1705,13 +3358,16 @@ class MainWindow(QMainWindow):
         enabled = self.exposure_slider.isEnabled() and not self._exporting
         self.undo_button.setEnabled(enabled and bool(self.store.undo_stack))
         self.redo_button.setEnabled(enabled and bool(self.store.redo_stack))
+        if hasattr(self, "presets_panel"):
+            self.presets_panel.setEnabled(not self._exporting)
+            self.presets_panel.set_photo_open(enabled and self.store.current is not None)
         self.coach_text.set_edit_values(self.store.current.values if (enabled and self.store.current) else None)
         self.history_list.clear()
         events = self.store.events[self.store._event_start:]
         meaningful = [event for event in events if event.get("history_entry") or
                       event["type"] in ("undo", "redo", "compare", "compare_snapshot", "snapshot_save", "snapshot_delete", "snapshot_restore", "photo_switch", "project_open")]
         from .coach_view import CONTROL_NAMES
-        from .i18n import get_language
+        from .i18n import get_language, translate_control_title
         zh = get_language() == "zh"
         type_names = (
             {
@@ -1725,6 +3381,7 @@ class MainWindow(QMainWindow):
                 "reset": "重置全部修改",
                 "undo": "撤销",
                 "redo": "重做",
+                "gesture": "调整参数",
             }
             if zh
             else {
@@ -1738,18 +3395,34 @@ class MainWindow(QMainWindow):
                 "reset": "Reset all edits",
                 "undo": "Undo",
                 "redo": "Redo",
+                "gesture": "Adjusted",
             }
         )
         for event in meaningful[-100:]:
             etype = event["type"]
             param = event["parameter"] or ""
-            if etype == "parameter":
-                detail = CONTROL_NAMES.get(param, param.replace("_", " ").title())
+            entry_label = (
+                event["history_entry"].get("label") or ""
+                if isinstance(event.get("history_entry"), dict)
+                else ""
+            )
+            if entry_label.startswith("Apply starter preset: "):
+                preset_name = entry_label.removeprefix("Apply starter preset: ")
+                detail = (
+                    f"应用内置预设：{localize_preset_name(preset_name, lang='zh')}"
+                    if zh
+                    else entry_label
+                )
+            elif entry_label.startswith("Apply preset: "):
+                preset_name = entry_label.removeprefix("Apply preset: ")
+                detail = f"应用预设：{preset_name}" if zh else entry_label
+            elif etype in ("parameter", "gesture") and param:
+                en_detail = CONTROL_NAMES.get(param, param.replace("_", " ").title())
+                detail = translate_control_title(en_detail, "zh") if zh else en_detail
             elif etype in ("snapshot_save", "snapshot_delete") and isinstance(event.get("after") or event.get("before"), dict):
                 snap_meta = event.get("after") or event.get("before")
                 detail = f"{type_names[etype]}: {snap_meta.get('name', '')}"
-            elif etype == "snapshot_restore" and isinstance(event.get("history_entry"), dict):
-                entry_label = event["history_entry"].get("label") or ""
+            elif etype == "snapshot_restore" and entry_label:
                 if zh and entry_label.startswith("Restore snapshot: "):
                     detail = f"恢复快照：{entry_label.removeprefix('Restore snapshot: ')}"
                 else:
@@ -1798,6 +3471,7 @@ class MainWindow(QMainWindow):
             self.local_controller.layer.finish()
             self.spots_controller.layer.finish()
             self.curve.finish()
+            self.curve.clear_selection()
             self._ensure_edited_view()
             self.store.reset()
             self._sync_controls()
@@ -1826,25 +3500,35 @@ class MainWindow(QMainWindow):
         self.local_gradients.edit_on_photo.setChecked(False)
         self.spots_controller.layer.finish()
         self.spots_editor.edit_on_photo.setChecked(False)
-        self._cancel_obsolete_render()
+        self.preview.clear_coach_roi()
+        self._cancel_obsolete_render(force_all=True)
         self._interactive_preview = False
         self._settle_timer.stop()
         self._finish_gesture()
+        self.curve.clear_selection()
         self._gesture_preview_edge = None
         self._native_detail_preview = False
         self._refining_preview = False
+        self._wb_sampling = False
+        self._coach_cancel_requested = False
         self._opening_project = path
         self._pending_follow_up = False
+        self._clear_pending_candidate_refinement()
         self._generation += 1
+        self._prune_stale_protected_jobs()
         self._render_timer.stop()
         self._stop_detail()
         self._pending = None
         self._pending_backdrop = None
+        self._pending_compare = None
+        self._reset_comparison_ui()
         self._notice_timer.stop()
         self.view_notice.clear()
         self._invalidate_coach("Opening project. Previous feedback has been cleared.")
         self._render_diagnostics = {}
-        self.render_details.setText("Waiting for the new photo.")
+        self._last_render_details_info = None
+        from .i18n import tr
+        self.render_details.setText(tr("Waiting for the new photo.", "等待新照片渲染…"))
         self._set_controls(False)
         self.open_button.setEnabled(False)
         self.open_project_button.setEnabled(False)
@@ -2189,7 +3873,7 @@ class MainWindow(QMainWindow):
         self.coach_model_picker.blockSignals(False)
         self.coach_model_picker.setEnabled(cloud and config is not None and self._network_active is None and not self._reviewing)
         self.coach_favorite.setEnabled(self.coach_model_picker.isEnabled() and active_conn is not None)
-        from .i18n import get_language
+        from .i18n import get_language, tr
         zh = get_language() == "zh"
         local = bool(config and config.protocol == "ollama")
         self.local_ai_button.setText("本地模型" if zh else "Local models")
@@ -2197,7 +3881,12 @@ class MainWindow(QMainWindow):
         self.coach_favorite.setText(('已收藏' if config and config.model in favorites else '收藏') if zh else ('Favorited' if config and config.model in favorites else 'Favorite'))
         self.coach_favorite.setChecked(bool(config and config.model in favorites))
         updated = self.model_catalog_store.get_last_updated(provider, scope) if self.model_catalog_store and config else None
-        self.coach_catalog_status.setText(('Models updated ' + updated[:19].replace('T', ' ') + ' UTC') if updated else 'Models from documentation · Account access not checked')
+        self.coach_catalog_status.setText(
+            (tr('Models updated ' + updated[:19].replace('T', ' ') + ' UTC',
+                '模型列表更新于 ' + updated[:19].replace('T', ' ') + ' UTC') if updated else
+             tr('Models from documentation · Account access not checked',
+                '参考模型列表 · 未检查账户权限'))
+        )
         if local:
             self.coach_catalog_status.setText("每次分析前检查本地模型状态" if zh else "Local model readiness checked before each analysis")
         if self.model_catalog_store and self.model_catalog_store.notice:
@@ -2208,25 +3897,56 @@ class MainWindow(QMainWindow):
         self._update_auto_status()
         direct = self.api_settings is not None and self._review_settings is self.api_settings
         self.restore_review_button.setEnabled(direct)
-        self.connection_label.setText("Local processing · Manual API coach" if cloud else
-                                     "Local processing · Auto mock coach" if self.auto_mock.isChecked() else
-                                     "Local processing · Mock coach")
+        self.connection_label.setText(
+            tr("Local processing · Manual API coach", "本地处理 · 手动 API 教练") if cloud else
+            tr("Local processing · Auto mock coach", "本地处理 · 自动模拟教练") if self.auto_mock.isChecked() else
+            tr("Local processing · Mock coach", "本地处理 · 模拟教练")
+        )
         if self.api_settings:
 
             config = self.api_settings.config
-            provider = {"gemini": "Google Gemini", "responses": "Responses API",
-                        "chat_completions": "Compatible API", "ollama": "Local AI · Ollama"}[config.protocol]
-            source = {"saved": "Saved key selected", "environment": "Environment key selected",
-                      "session": "Session key selected"}[self.api_settings.key_source]
-            prefix = "" if cloud else "Saved connection · " if self.api_settings.remember_settings else "Available connection · "
+            provider = {
+                "gemini": "Google Gemini",
+                "responses": tr("Responses API", "Responses 接口"),
+                "chat_completions": tr("Compatible API", "兼容接口"),
+                "ollama": tr("Local AI · Ollama", "本机 AI · Ollama"),
+            }[config.protocol]
+            source = {
+                "saved": tr("Saved key selected", "已选本机保存密钥"),
+                "environment": tr("Environment key selected", "已选环境变量密钥"),
+                "session": tr("Session key selected", "已选会话密钥"),
+            }[self.api_settings.key_source]
+            prefix = (
+                "" if cloud else
+                tr("Saved connection · ", "已保存连接 · ") if self.api_settings.remember_settings else
+                tr("Available connection · ", "可用连接 · ")
+            )
             self.coach_connection.setText(f"{prefix}{provider} · {config.model}\n{source}")
             if local:
-                self.coach_connection.setText(f"Local AI · {config.model}\nNo API key · This PC only")
+                self.coach_connection.setText(tr(
+                    f"Local AI · {config.model}\nNo API key · This PC only",
+                    f"本机 AI · {config.model}\n无需 API 密钥 · 仅限本机",
+                ))
         else:
-            self.coach_connection.setText(("No AI connection yet · Set up AI coach" if not self.dev_mode
-                                           else "Choose a model in Connection…") if cloud else "Local parameter rules · No model connected")
-        self.coach_hint.setText((f"Direct send this session · {'Before + current' if self._review_include_before else 'Current only'} · May incur charges" if direct else "Review previews before sending · Manual only") if cloud else
-                               "Local rules only; the demo cannot judge photo quality.")
+            self.coach_connection.setText(
+                (tr("No AI connection yet · Set up AI coach", "尚未配置 AI 连接 · 请点击设置") if not self.dev_mode
+                 else tr("Choose a model in Connection…", "请在连接设置中选择模型…"))
+                if cloud else tr("Local parameter rules · No model connected", "本地规则演示 · 未连接模型")
+            )
+        if cloud:
+            if direct:
+                preview_desc = (
+                    tr("Before + current", "调整前 + 当前效果") if self._review_include_before
+                    else tr("Current only", "仅当前效果")
+                )
+                self.coach_hint.setText(tr(
+                    f"Direct send this session · {preview_desc} · May incur charges",
+                    f"本次会话直接发送 · {preview_desc} · 可能产生费用",
+                ))
+            else:
+                self.coach_hint.setText(tr("Review previews before sending · Manual only", "发送前先审阅预览图 · 仅手动发送"))
+        else:
+            self.coach_hint.setText(tr("Local rules only; the demo cannot judge photo quality.", "仅本地参数规则演示，无法判断真实画质。"))
         if local:
             self.connection_label.setText("本机 AI · 手动分析" if zh else "Local AI · Manual analysis")
             self.coach_hint.setText("照片仅在本机分析 · 手动触发" if zh else "Photo analysis on this PC only · Manual")
@@ -2234,7 +3954,7 @@ class MainWindow(QMainWindow):
         self.text_probe_button.setVisible(bool(cloud and self.api_settings and self.api_settings.config.protocol == "gemini"))
         self.coach_selector.setToolTip(self.coach_connection.text())
         self.coach_connection_button.setToolTip(self.coach_connection.text())
-        self.coach_usage.setText(usage_summary(self._coach_budget(), self.coach.calls, cloud))
+        self.coach_usage.setText(usage_summary(self._coach_budget(), self.coach.calls, cloud, zh=zh))
         if local:
             self.coach_usage.setText((f"本地请求：{self.local_budget.attempts}/{self.local_budget.call_limit} · 无 API 费用" if zh else
                 f"Local requests: {self.local_budget.attempts}/{self.local_budget.call_limit} · No API charges"))
@@ -2242,9 +3962,13 @@ class MainWindow(QMainWindow):
             self.api_settings.config.protocol == "gemini" and not self._exporting and not self.coach.paused and
             not self._closing and not self._coach_busy() and not self._reviewing))
         if self.api_budget.attempts or cloud:
-            self.coach_count.setText((f"Mock analyses: {self.coach.calls}\n" if self.dev_mode else "") + budget_text(self._coach_budget()))
+            mock_prefix = tr(f"Mock analyses: {self.coach.calls}\n", f"模拟分析次数：{self.coach.calls}\n") if self.dev_mode else ""
+            self.coach_count.setText(mock_prefix + budget_text(self._coach_budget()))
         else:
-            self.coach_count.setText(f"Mock analyses: {self.coach.calls} · API attempts: 0 · Cost: $0")
+            self.coach_count.setText(tr(
+                f"Mock analyses: {self.coach.calls} · API attempts: 0 · Cost: $0",
+                f"模拟分析次数：{self.coach.calls} · API 请求：0 次 · 费用：$0",
+            ))
         if local:
             self.coach_count.setText(self.coach_usage.text())
         if self._local_dialog and self._local_dialog.isVisible():
@@ -2318,8 +4042,15 @@ class MainWindow(QMainWindow):
                 status = text("Coach changed · analyze again", "教练已切换，请重新分析")
             elif output._superseded_question or output._question_changed():
                 status = text("Edit or question changed · analyze again", "编辑或提问已变化，请重新分析")
-            elif output._actions and output._values is not None and all(a.is_applied(output._values) for a in output._actions):
-                status = text("Applied · Undo to compare", "已应用，可撤销比较")
+            elif output.is_suggestion_applied():
+                counts = output._applied_subset_counts
+                if counts is not None and counts[0] < counts[1]:
+                    status = text(
+                        f"Applied {counts[0]}/{counts[1]} selected · Undo to compare",
+                        f"已应用 {counts[0]}/{counts[1]} 项，可撤销比较",
+                    )
+                else:
+                    status = text("Applied · Undo to compare", "已应用，可撤销比较")
             elif output.reference_revision is not None:
                 status = text("Edit or question changed · analyze again", "编辑或提问已变化，请重新分析")
             elif output._feedback.agent_report is not None:
@@ -2329,8 +4060,16 @@ class MainWindow(QMainWindow):
                                 "no_edit": ("Review complete · No edit proposed", "分析完成，本轮不修改照片")}[report.status])
             else:
                 status = text("Reply ready", "建议已就绪")
+        if self._coach_roi is not None and status in ("Ready", "可以分析"):
+            status = text("Ready · Region selected", "可以分析 · 已选定区域")
         self.coach_summary.setText(status)
-        self.coach_summary.setToolTip(status)
+        if self._coach_roi is not None:
+            l, t, r, b = self._coach_roi
+            self.coach_summary.setToolTip(f"{status} [{l:.2f}, {t:.2f}, {r:.2f}, {b:.2f}]")
+        else:
+            self.coach_summary.setToolTip(status)
+        if hasattr(self, "_sync_coach_roi_ui"):
+            self._sync_coach_roi_ui()
         self.analyze_button.setText(action)
         self.analyze_button.setEnabled(enabled and not self._closing and not self._exporting and not self.coach.paused)
         self.analyze_button.setToolTip(text("Ctrl+Enter to analyze. Enter adds a line.", "Ctrl+Enter 分析，Enter 换行。"))
@@ -2374,8 +4113,14 @@ class MainWindow(QMainWindow):
             return
         if self._coach_busy():
             self._coach_cancel_requested = True
-            self._protected_jobs = [job for job in self._protected_jobs
-                                    if job.kind not in ("coach", "coach_check", "api_prepare", "agent_tool")]
+            kept_jobs = []
+            for job in self._protected_jobs:
+                if job.kind in ("coach", "coach_check", "api_prepare", "agent_tool"):
+                    if job.cancel is not None:
+                        job.cancel.set()
+                else:
+                    kept_jobs.append(job)
+            self._protected_jobs = kept_jobs
             from .i18n import tr
             self._invalidate_coach(tr("Analysis cancelled.", "分析已取消。"))
             self._sync_coach_presentation()
@@ -2411,18 +4156,169 @@ class MainWindow(QMainWindow):
         if checked:
             self.goal.setFocus()
 
+    def _clear_pending_candidate_refinement(self) -> None:
+        self._pending_candidate_refinement = None
+        if hasattr(self, "coach_response"):
+            self.coach_response.clear_pending_refine()
+
+    def _prepare_candidate_refine(self, question: str, refinement_context: dict | None = None) -> None:
+        """Prefill a scoped refinement prompt for a selected trial candidate without sending or applying."""
+        if self._closing or self._exporting or not self.store.current:
+            return
+        state = self.store.current
+        pending_ui = getattr(self.coach_response, "_pending_refine", None)
+        headers = tuple(pending_ui.get("headers", ())) if isinstance(pending_ui, dict) else ()
+        self.coach_collapse.setChecked(False)
+        self._prefilling_refine = True
+        try:
+            self.question.selectAll()
+            self.question.insert(str(question or ""))
+        finally:
+            self._prefilling_refine = False
+        self._pending_follow_up = False
+        if isinstance(refinement_context, dict):
+            self._pending_candidate_refinement = (
+                (state.photo_id, state.session_id, state.revision),
+                headers,
+                copy.deepcopy(refinement_context),
+            )
+        else:
+            self._pending_candidate_refinement = None
+        from .i18n import tr
+        self.status.setText(tr(
+            "Refinement prompt prefilled for selected candidate. Review and click Analyze photo to confirm; nothing was applied.",
+            "已为所选候选填入微调问题。请检查并点击「分析」确认发送；当前尚未应用任何改动。",
+        ))
+        self.question.setFocus()
+
     def _use_coach_question(self, text, *, follow_up: bool = False):
         self.coach_collapse.setChecked(False)
+        self._clear_pending_candidate_refinement()
         self.question.selectAll()
         self.question.insert(text)
         self._pending_follow_up = bool(follow_up)
         self.question.setFocus()
+
+    def ask_about_region(self, roi=None, question: str = "", *, submit: bool = False) -> bool:
+        if not self.store.current or self._exporting or self._closing or not self.exposure_slider.isEnabled():
+            return False
+        if roi is not None:
+            self.preview.set_coach_roi(roi)
+        if hasattr(self, "coach_collapse"):
+            self.coach_collapse.setChecked(False)
+        if question:
+            self._clear_pending_candidate_refinement()
+            self.question.selectAll()
+            self.question.insert(question)
+            self.question.setFocus()
+        if submit:
+            self.analyze()
+        return True
+
+    def _apply_committed_roi_status(self) -> None:
+        if self._coach_roi is not None:
+            l, t, r, b = self._coach_roi
+            pct_w = max(1, round((r - l) * 100))
+            pct_h = max(1, round((b - t) * 100))
+            en = f"Coach region set ({pct_w}%×{pct_h}%). Ask or Analyze to inspect this region. Esc clears."
+            zh = f"已选定教练关注区域（{pct_w}%×{pct_h}%），点击分析将优先诊断该局部。按 Esc 清除。"
+            self._roi_status_pair = (en, zh)
+            from .i18n import get_language
+            self.status.setText(zh if get_language() == "zh" else en)
+        else:
+            if self._roi_status_pair and self.status.text() in self._roi_status_pair:
+                self.status.clear()
+            self._roi_status_pair = None
+
+    def _toggle_coach_roi_picker(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        if enabled:
+            if not self.store.current or self._exporting or not self.exposure_slider.isEnabled():
+                self.coach_roi_button.blockSignals(True)
+                self.coach_roi_button.setChecked(False)
+                self.coach_roi_button.blockSignals(False)
+                return
+            if self._split_compare:
+                self.set_split_compare(False)
+            self.pick_wb.setChecked(False)
+            self.local_gradients.edit_on_photo.setChecked(False)
+            self.spots_editor.edit_on_photo.setChecked(False)
+        self.preview.set_coach_roi_mode(enabled)
+        self._sync_coach_roi_ui()
+        if enabled and self.preview.selecting_coach_roi:
+            self.preview.setFocus()
+            en = "Drag on the photo to mark a region for Coach diagnostics. Esc cancels."
+            zh = "在画面上拖出需要 AI 教练局部诊断的矩形区域，按 Esc 取消。"
+            self._roi_status_pair = (en, zh)
+            from .i18n import get_language
+            self.status.setText(zh if get_language() == "zh" else en)
+        else:
+            self._apply_committed_roi_status()
+
+    def _on_coach_roi_mode_changed(self, active: bool) -> None:
+        if hasattr(self, "coach_roi_button") and self.coach_roi_button.isChecked() != bool(active):
+            self.coach_roi_button.blockSignals(True)
+            self.coach_roi_button.setChecked(bool(active))
+            self.coach_roi_button.blockSignals(False)
+        if not active:
+            self._apply_committed_roi_status()
+        self._sync_coach_roi_ui()
+
+    def _on_coach_roi_changed(self, roi) -> None:
+        self._coach_roi = tuple(roi) if roi is not None else None
+        self._apply_committed_roi_status()
+        self._sync_coach_presentation()
+
+    def clear_coach_roi(self) -> None:
+        self.preview.clear_coach_roi()
+
+    def _sync_coach_roi_ui(self) -> None:
+        if not hasattr(self, "coach_roi_button"):
+            return
+        from .i18n import get_language
+        zh = get_language() == "zh"
+        can_pick = bool(
+            self.store.current
+            and self.exposure_slider.isEnabled()
+            and not self._exporting
+            and not self._closing
+        )
+        picking = self.preview.selecting_coach_roi if hasattr(self, "preview") else False
+        has_roi = self._coach_roi is not None
+        if hasattr(self, "preview") and hasattr(self.preview, "set_coach_roi_label"):
+            self.preview.set_coach_roi_label("教练选区" if zh else "Coach ROI")
+        if picking:
+            btn_text = "取消框选" if zh else "Cancel region"
+        elif has_roi:
+            btn_text = "重选区域" if zh else "Change region"
+        else:
+            btn_text = "框选区域" if zh else "Select region"
+        self.coach_roi_button.setText(btn_text)
+        self.coach_roi_button.setAccessibleName("框选 AI 教练局部关注区域" if zh else "Select region for Coach")
+        self.coach_roi_button.setToolTip(
+            "在照片画布上拖出局部区域供 AI 教练定量诊断（非破坏性，按 Esc 取消）。"
+            if zh
+            else "Drag a region of interest on the photo canvas for Coach to diagnose locally. Non-destructive; Esc cancels."
+        )
+        self.coach_roi_button.setEnabled(can_pick)
+        if self.coach_roi_button.isChecked() != picking:
+            self.coach_roi_button.blockSignals(True)
+            self.coach_roi_button.setChecked(picking)
+            self.coach_roi_button.blockSignals(False)
+        self.coach_roi_clear_button.setText("清除" if zh else "Clear")
+        self.coach_roi_clear_button.setAccessibleName("清除 AI 教练选区" if zh else "Clear Coach region")
+        self.coach_roi_clear_button.setToolTip(
+            "清除画布上的教练局部选区（按 Esc 也可清除）。" if zh else "Clear the selected Coach region on the photo canvas."
+        )
+        self.coach_roi_clear_button.setVisible(has_roi)
+        self.coach_roi_clear_button.setEnabled(can_pick and has_roi)
 
     def ask_follow_up(self) -> None:
         if (not self._can_follow_up() or self._coach_busy() or self._reviewing
                 or self._closing or self._exporting or self.coach.paused):
             return
         self.coach_collapse.setChecked(False)
+        self._clear_pending_candidate_refinement()
         state = self.store.current
         prior = self.agent_memory.last_advice_for(state.photo_id, state.session_id) if state else None
         current_q = self.question.text().strip()
@@ -2520,9 +4416,21 @@ class MainWindow(QMainWindow):
             # that layout request, so a newly visible control is actually reached.
             QTimer.singleShot(0, self, after_layout)
         if name != "composition":
-            section = (self.detail_section if name == "detail" or name.startswith("detail.") else self.lens_section if name.startswith("lens_corrections") else self.color_section if name.startswith("color_mixer") or name.startswith("color_grading") or name in
-                       ("white_balance", "vibrance", "saturation") else
-                       self.curve_section if name == "rgb_curve" else self.light_section)
+            section = (
+                self.presets_section
+                if name == "presets"
+                else self.detail_section
+                if name == "detail" or name.startswith("detail.")
+                else self.lens_section
+                if name.startswith("lens_corrections")
+                else self.color_section
+                if name.startswith("color_mixer")
+                or name.startswith("color_grading")
+                or name in ("white_balance", "vibrance", "saturation")
+                else self.curve_section
+                if name == "rgb_curve"
+                else self.light_section
+            )
             section.set_expanded(True)
             section.layout().activate()
             self.edit_scroll.widget().layout().activate()
@@ -2555,11 +4463,12 @@ class MainWindow(QMainWindow):
         for parameter in ("highlights", "shadows", "whites", "blacks", "vibrance"):
             targets[parameter] = (self.adjustment_sliders[parameter], self.adjustment_labels[parameter])
         targets["lens_corrections"] = (self.lens_editor.sliders["distortion"], self.lens_editor.labels["distortion"])
-        for parameter in ("distortion", "vignetting_ev"):
+        for parameter in ("distortion", "vignetting_ev", "ca_red", "ca_blue"):
             targets[f"lens_corrections.{parameter}"] = (self.lens_editor.sliders[parameter], self.lens_editor.labels[parameter])
         targets["detail"] = (self.detail_editor.sliders["sharpening"], self.detail_editor.labels["sharpening"])
         for parameter in ("sharpening", "masking", "luminance_nr", "chroma_nr"):
             targets[f"detail.{parameter}"] = (self.detail_editor.sliders[parameter], self.detail_editor.labels[parameter])
+        targets["presets"] = (self.presets_panel.list_widget, self.presets_panel.header_label)
         targets["composition"] = (self.composition_button, self.composition_button)
         if name not in targets:
             return
@@ -2574,7 +4483,7 @@ class MainWindow(QMainWindow):
         label.update()
         self._highlight_timer.start()
 
-    def apply_coach_action(self, action) -> bool:
+    def apply_coach_action(self, action, *, applied_counts: tuple[int, int] | None = None) -> bool:
         if not self.store.current or self._exporting or not self.exposure_slider.isEnabled():
             return False
         self._finish_gesture()
@@ -2590,7 +4499,12 @@ class MainWindow(QMainWindow):
         else:
             self.change_parameter(action.parameter, action.new_value, sync=True)
         if not action.is_applied(self.store.current.values):
-            self.status.setText("The edit does not match all suggested targets.")
+            from .i18n import tr
+
+            self.status.setText(tr(
+                "The edit does not match all suggested targets.",
+                "当前参数与全部建议目标不一致。",
+            ))
             return False
         self.agent_memory.mark_last_applied(
             action.label,
@@ -2610,10 +4524,103 @@ class MainWindow(QMainWindow):
             self.local_controller.locate(target_id)
         elif action.focus_control:
             self._locate_control(action.focus_control)
-        self.status.setText(f"Applied coach suggestion: {action.label} · Use Undo (Ctrl+Z) to compare.")
+        from .coach_view import _display_action_label
+        from .i18n import get_language, tr
+
+        shown_label = _display_action_label(action.label, get_language() == "zh")
+        if applied_counts is not None and applied_counts[0] < applied_counts[1]:
+            self.status.setText(tr(
+                f"Applied {applied_counts[0]}/{applied_counts[1]} selected coach edits: {shown_label} · Use Undo (Ctrl+Z) to compare.",
+                f"已应用 {applied_counts[0]}/{applied_counts[1]} 项教练建议：{shown_label} · 可按撤销 (Ctrl+Z) 对比。",
+            ))
+        else:
+            self.status.setText(tr(
+                f"Applied coach suggestion: {shown_label} · Use Undo (Ctrl+Z) to compare.",
+                f"已应用教练建议：{shown_label} · 可按撤销 (Ctrl+Z) 对比。",
+            ))
         return True
 
-    def _apply_coach_suggestion(self, index: int = 0, *, allow_previewed_override: bool = False) -> bool:
+    def _request_trial_subset_preview(self, selected_ids: tuple[str, ...]) -> None:
+        state = self.store.current
+        feedback = self.coach_text._feedback
+        if (
+            self._closing
+            or self._exporting
+            or state is None
+            or feedback is None
+            or not self.exposure_slider.isEnabled()
+            or not feedback.actions
+            or (feedback.photo_id, feedback.session_id, feedback.state_version)
+            != (state.photo_id, state.session_id, state.revision)
+            or self.question.text() != feedback.question
+            or self.coach_text.reference_revision is not None
+            or self.coach_text._superseded_question
+            or self.coach_text._superseded_coach
+            or self.coach_text._question_changed()
+        ):
+            return
+        from .coach_actions import MaskCapacityError, compose_action_subset
+
+        sel_action, sel_report, trial_idx = self.coach_response.selected_trial_action()
+        base_action = sel_action if sel_action is not None else feedback.actions[0]
+        base_report = sel_report if sel_report is not None else feedback.agent_report
+        try:
+            subset_action = compose_action_subset(base_action, selected_ids, state.values)
+        except (ValueError, MaskCapacityError) as exc:
+            self.coach_response.set_trial_subset_preview_error(tuple(selected_ids), str(exc), trial_index=trial_idx)
+            return
+        if subset_action is None:
+            self._cancel_trial_subset_preview()
+            preview_px = (
+                base_report.current_preview
+                if base_report is not None and base_report.current_preview is not None
+                else (base_report.trial_preview if base_report is not None else None)
+            )
+            if preview_px is not None:
+                self.coach_response.set_trial_subset_preview(
+                    feedback, tuple(selected_ids), preview_px, trial_index=trial_idx
+                )
+            return
+        changes = subset_action.changes or ((subset_action.parameter, subset_action.new_value),)
+        candidate_values = replace(state.values, **dict(changes))
+        self._cancel_trial_subset_preview()
+        token = self._trial_subset_token
+        cancel_ev = threading.Event()
+        source_size = self.preview.source_size if all(self.preview.source_size) else None
+        key = (weakref.ref(feedback), tuple(selected_ids), token, trial_idx)
+        self._queue(
+            Job(
+                "trial_subset",
+                self._generation,
+                lambda s=state, vals=candidate_values, sz=source_size, ev=cancel_ev: self.engine.render_trial_values(
+                    s, vals, source_size=sz, cancel=ev
+                ),
+                state,
+                self._coach_generation,
+                cancel=cancel_ev,
+                trial_subset_key=key,
+            )
+        )
+
+    def _apply_coach_subset_suggestion(
+        self,
+        index: int,
+        selected_item_ids: tuple[str, ...],
+        allow_previewed_override: bool,
+    ) -> bool:
+        return self._apply_coach_suggestion(
+            index,
+            allow_previewed_override=allow_previewed_override,
+            selected_item_ids=selected_item_ids,
+        )
+
+    def _apply_coach_suggestion(
+        self,
+        index: int = 0,
+        *,
+        allow_previewed_override: bool = False,
+        selected_item_ids: tuple[str, ...] | None = None,
+    ) -> bool:
         state = self.store.current
         feedback = self.coach_text._feedback
         if state is None or feedback is None or self._exporting or not self.exposure_slider.isEnabled():
@@ -2623,17 +4630,52 @@ class MainWindow(QMainWindow):
                 or self.coach_text._superseded_question or self.coach_text._superseded_coach or self.store.gesture_active or self.coach_text.reference_revision is not None):
             return False
         actions = feedback.actions
-        if feedback.agent_plan:
-            if not allow_previewed_override:
-                if not feedback.agent_report or not feedback.agent_report.can_apply:
-                    return False
-            else:
-                if (feedback.agent_plan.decision != "recommend" or bool(feedback.action_notice)
-                        or not feedback.agent_report or feedback.agent_report.trial_preview is None):
-                    return False
+        if bool(feedback.action_notice) or (feedback.agent_plan is not None and feedback.agent_plan.decision != "recommend"):
+            return False
         if not (0 <= index < len(actions)):
             return False
-        return not actions[index].is_applied(state.values) and self.apply_coach_action(actions[index])
+        if index == 0:
+            sel_action, sel_report, _ = self.coach_response.selected_trial_action()
+            base_action = sel_action if sel_action is not None else actions[index]
+            base_report = sel_report if sel_report is not None else feedback.agent_report
+        else:
+            base_action = actions[index]
+            base_report = feedback.agent_report
+        if feedback.agent_plan:
+            if not allow_previewed_override:
+                if not base_report or not base_report.can_apply:
+                    return False
+            else:
+                if not base_report or base_report.trial_preview is None:
+                    return False
+        if selected_item_ids is not None:
+            from .coach_actions import MaskCapacityError, compose_action_subset, extract_action_items
+
+            all_items = extract_action_items(base_action, state.values)
+            try:
+                subset_action = compose_action_subset(base_action, selected_item_ids, state.values)
+            except (ValueError, MaskCapacityError) as exc:
+                self.status.setText(str(exc))
+                return False
+            if subset_action is None or subset_action.is_applied(state.values):
+                return False
+            ok = self.apply_coach_action(subset_action, applied_counts=(len(selected_item_ids), len(all_items)))
+            if ok:
+                self.coach_text.mark_applied_subset(subset_action, len(selected_item_ids), len(all_items))
+                self.coach_response._sync_reader()
+                self._update_coach_status()
+            return ok
+        if base_action.is_applied(state.values):
+            return False
+        ok = self.apply_coach_action(base_action)
+        if ok and base_action != actions[index]:
+            from .coach_actions import extract_action_items
+
+            total_items = len(extract_action_items(base_action, state.values)) or 1
+            self.coach_text.mark_applied_subset(base_action, total_items, total_items)
+            self.coach_response._sync_reader()
+            self._update_coach_status()
+        return ok
 
     def _apply_lighting_recipe(self, recipe_id: str) -> bool:
         from .coach_actions import make_lighting_action
@@ -2845,6 +4887,8 @@ class MainWindow(QMainWindow):
         local_config = self.local_config
         style_snippet = self.style_memory.prompt_snippet()
         working_snippet = self.agent_memory.prompt_snippet()
+        user_presets_snap = tuple(self._presets)
+        snapshots_snap = tuple(self.store.snapshots)
 
         def run_coach_call():
             if not use_agent_loop:
@@ -2884,6 +4928,8 @@ class MainWindow(QMainWindow):
                     job.snapshot, job.coach_token, cancel,
                     lambda: self.engine.inspect_raw_headroom(job.snapshot, x, y, p),
                 ),
+                user_presets=user_presets_snap,
+                snapshots=snapshots_snap,
                 cancel=cancel,
                 progress=progress,
                 stale_check=lambda: (
@@ -3023,11 +5069,19 @@ class MainWindow(QMainWindow):
                     request = job.coach_request
                     try:
                         if request is not None:
-                            self.trace_store.record_run(request.request_id, result.to_record(request))
+                            lits = forbidden_trace_literals(job.snapshot, request)
+                            self.trace_store.record_run(
+                                request.request_id,
+                                result.to_record(request),
+                                forbidden_literals=lits,
+                            )
+                            if self.coach_response.reader.isVisible() and self.coach_response.diagnostics_visible:
+                                self.coach_response.refresh_diagnostics()
                             export_otel_spans(request.request_id, result.spans, {
                                 "turns_used": result.turns_used,
                                 "tool_calls_used": result.tool_calls_used,
-                            })
+                                "protocol": result.protocol,
+                            }, forbidden_literals=lits)
                     except Exception:
                         pass
                     if result.feedback.agent_plan is not None and result.feedback.agent_report is None:
@@ -3043,6 +5097,7 @@ class MainWindow(QMainWindow):
                                 lambda: self.engine.check_coach_trial(job.snapshot, request, pending_feedback, cancel=trial_cancel),
                                 job.snapshot, job.coach_token, cancel=trial_cancel))
                     else:
+                        self._pending_candidate_refinement = None
                         self._record_coach_advice(result.feedback, job.snapshot.values, spans=result.spans)
                         self.coach_text.show_feedback(result.feedback)
                 elif result.feedback.agent_plan is not None:
@@ -3057,6 +5112,7 @@ class MainWindow(QMainWindow):
                             lambda: self.engine.check_coach_trial(job.snapshot, request, result.feedback, cancel=trial_cancel),
                             job.snapshot, job.coach_token, cancel=trial_cancel))
                 else:
+                    self._pending_candidate_refinement = None
                     self._record_coach_advice(result.feedback, job.snapshot.values)
                     self.coach_text.show_feedback(result.feedback)
                 if (result.live_photo_response and self.api_settings and self.api_settings.config.model
@@ -3153,6 +5209,7 @@ class MainWindow(QMainWindow):
             return
         blocked = (self.store.gesture_active or self._active is not None or self._pending is not None
                    or self._pending_detail is not None or self._pending_backdrop is not None
+                   or self._pending_compare is not None
                    or bool(self._protected_jobs) or self._exporting
                    or self._network_active is not None or self._reviewing or self._render_timer.isActive()
                    or self._settle_timer.isActive()
@@ -3208,7 +5265,21 @@ class MainWindow(QMainWindow):
                         compare_snapshot=None,
                     )
         question = self.question.text()
+        roi = self.preview.coach_roi
         token = self._coach_generation
+        req_kwargs: dict[str, Any] = {}
+        if follow_up_ctx is not None:
+            req_kwargs["follow_up"] = follow_up_ctx
+        if roi is not None:
+            req_kwargs["roi"] = roi
+        if (not automatic) and (not want_follow_up) and self._pending_candidate_refinement is not None:
+            ref_key, ref_headers, ref_ctx = self._pending_candidate_refinement
+            first_line = question.split("\n", 1)[0]
+            header_ok = (not ref_headers) or any(first_line.startswith(h) for h in ref_headers)
+            if ref_key == (state.photo_id, state.session_id, state.revision) and header_ok:
+                req_kwargs["candidate_refinement"] = copy.deepcopy(ref_ctx)
+            else:
+                self._clear_pending_candidate_refinement()
         from .i18n import tr
         self.coach_text.setPlainText(tr("Preparing matching previews…", "正在准备匹配的预览…"))
         if self.coach_mode.currentIndex() == 1:
@@ -3222,21 +5293,18 @@ class MainWindow(QMainWindow):
                     self.configure_api()
                 return
             self._queue(Job("api_prepare", self._generation,
-                lambda: (self.engine.coach_request(state, before, events, question)
-                         if follow_up_ctx is None
-                         else self.engine.coach_request(state, before, events, question, follow_up=follow_up_ctx)),
+                lambda kw=dict(req_kwargs): self.engine.coach_request(state, before, events, question, **kw),
                 state, token))
             return
         def analyze_current():
-            request = (self.engine.coach_request(state, before, events, question)
-                       if follow_up_ctx is None
-                       else self.engine.coach_request(state, before, events, question, follow_up=follow_up_ctx))
+            request = self.engine.coach_request(state, before, events, question, **req_kwargs)
             return self.engine.check_coach_trial(state, request, self.coach.analyze(request))
         self._queue(Job("coach", self._generation, analyze_current, state, token, automatic=automatic))
 
     def closeEvent(self, event) -> None:
         self.local_controller.layer.finish()
         self.spots_controller.layer.finish()
+        self.curve.finish()
         if not self._close_approved:
             if self.isVisible() and not self._allow_discard():
                 event.ignore()
@@ -3245,6 +5313,16 @@ class MainWindow(QMainWindow):
         self.coach_response.reader.hide()
         self.coach_response.trial.hide()
         self.coach_selection.hide()
+        self.shortcuts_dialog.hide()
+        self.photo_info.hide()
+        self.preview_details.hide()
+        if self._composition_dialog is not None:
+            self._closing = True
+            self._composition_dialog.reject()
+            if self._composition_dialog._worker is not None:
+                event.ignore()
+                QTimer.singleShot(100, self.close)
+                return
         if self._local_dialog and self._local_dialog.busy:
             self._closing = True
             self._local_dialog.reject()
@@ -3253,18 +5331,24 @@ class MainWindow(QMainWindow):
             return
         self._stop_detail()
         self._settle_timer.stop()
-        self._cancel_obsolete_render()
+        self._cancel_obsolete_render(force_all=True)
         self._cancel_auto_coach()
-        if self._active and self._active[1].kind in ("coach_check", "agent_tool") and self._active[1].cancel is not None:
+        if self._active and self._active[1].kind in ("coach", "coach_check", "api_prepare", "agent_tool") and self._active[1].cancel is not None:
             self._active[1].cancel.set()
         self._notice_timer.stop()
+        for pending in self._protected_jobs:
+            if pending.cancel is not None:
+                pending.cancel.set()
         self._protected_jobs.clear()
+        self._wb_sampling = False
         if self._active is not None or self._network_active is not None:
             self._closing = True
             if self._network_active is not None:
                 self._network_active[2].set()
             self._pending = None
             self._pending_backdrop = None
+            self._pending_compare = None
+            self._cancel_trial_subset_preview()
             self._render_timer.stop()
             self._set_controls(False)
             self.open_button.setEnabled(False)

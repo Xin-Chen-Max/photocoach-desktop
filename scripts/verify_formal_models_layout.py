@@ -21,7 +21,7 @@ def main():
     args=parser.parse_args();args.output.mkdir(parents=True,exist_ok=False)
     app=QApplication([])
     assert app.platformName()=='offscreen', 'This is simulated-layout verification only'
-    QFontDatabase.addApplicationFont('C:/Windows/Fonts/segoeui.ttf');configure_appearance(app)
+    QFontDatabase.addApplicationFont('C:/Windows/Fonts/segoeui.ttf');QFontDatabase.addApplicationFont('C:/Windows/Fonts/msyh.ttc');configure_appearance(app)
     store=ConnectionStore(args.output/'fixture-settings.json')
     book=ConnectionBook(budget_settings={'call_limit':5})
     for cid,config in [('gemini',ApiConfig(GEMINI_ENDPOINT,'gemini-3.5-flash-lite','gemini')),

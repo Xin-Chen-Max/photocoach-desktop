@@ -348,8 +348,8 @@ def test_state_history_coach_and_schema10_roundtrip(tmp_path: Path):
     # Project save & reload round-trip.
     project_path = tmp_path / "grading.photocoach"
     snap = snapshot_project(store)
-    assert snap["schema_version"] == SCHEMA_VERSION == 14
-    assert snap["pipeline_version"] == EDIT_PIPELINE_VERSION == "phase1-sdr-srgb-v14"
+    assert snap["schema_version"] == SCHEMA_VERSION == 15
+    assert snap["pipeline_version"] == EDIT_PIPELINE_VERSION == "phase1-sdr-srgb-v15"
     write_project(project_path, snap)
     restored = read_project(project_path)
     assert restored.current.values == final
@@ -396,6 +396,9 @@ def test_schema9_migration_preserves_history_base_detail_and_pixels(
             node.pop("spots", None)
             node.pop("compare_snapshot_id", None)
             node.pop("snapshots", None)
+            if isinstance(node.get("lens_corrections"), dict):
+                node["lens_corrections"].pop("ca_red", None)
+                node["lens_corrections"].pop("ca_blue", None)
             for child in node.values():
                 strip_v10(child)
         elif isinstance(node, list):
@@ -409,8 +412,8 @@ def test_schema9_migration_preserves_history_base_detail_and_pixels(
 
     upgraded = upgrade_project(v9)
     assert v9 == original
-    assert upgraded["schema_version"] == 14
-    assert upgraded["pipeline_version"] == "phase1-sdr-srgb-v14"
+    assert upgraded["schema_version"] == 15
+    assert upgraded["pipeline_version"] == "phase1-sdr-srgb-v15"
     undo, redo = validate_project(upgraded)
     assert undo == store.undo_stack and redo == store.redo_stack
 
@@ -421,7 +424,7 @@ def test_schema9_migration_preserves_history_base_detail_and_pixels(
     assert sha256_file(legacy_file) == digest
     assert loaded.current.values == store.current.values
     assert loaded.current.base_rendering == base_rendering
-    assert "format v14" in loaded.load_warnings[0]
+    assert "format v15" in loaded.load_warnings[0]
 
     pixels = np.random.default_rng(13).uniform(0.05, 0.85, (16, 20, 3)).astype(np.float32)
     np.testing.assert_array_equal(

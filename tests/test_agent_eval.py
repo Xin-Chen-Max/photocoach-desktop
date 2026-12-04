@@ -1,22 +1,40 @@
-"""Tests for PhotoCoach telemetry, OTel fallback, and 25-scenario v1 vs v2 evaluation harness."""
+"""Tests for PhotoCoach telemetry, OTel fallback, and 54-scenario v1 vs v2 evaluation harness."""
 from __future__ import annotations
 
+import http.client
 import json
 from pathlib import Path
+import subprocess
+import sys
+import types
 from types import SimpleNamespace
 
 import numpy as np
 from PySide6.QtWidgets import QApplication, QDialog
 
 from photocoach import app as desktop
-from photocoach.agent_eval import EVAL_SCENARIOS, run_benchmark, write_eval_report
+from photocoach.agent_eval import (
+    EVAL_SCENARIOS,
+    _prepare_scenario_run,
+    run_benchmark,
+    write_eval_report,
+)
+from photocoach.agent_memory import SessionWorkingMemory
 from photocoach.agent_runtime import TraceSpan
 from photocoach.api_coach import ApiCoach, ApiConfig, FEEDBACK_FIELDS
-from photocoach.coach import build_request
+from photocoach.coach import MockCoach, build_request
 from photocoach.coach_ui import ApiSettings, SendReviewDialog
 from photocoach.imaging import DecodedPhoto, RawOptions
 from photocoach.settings import SettingsStore
-from photocoach.telemetry import TraceStore, export_otel_spans
+from photocoach.telemetry import (
+    TraceStore,
+    export_otel_spans,
+    forbidden_trace_literals,
+    format_run_diagnostics_html,
+    format_run_diagnostics_text,
+    sanitize_trace_value,
+    summarize_trace_diagnostics,
+)
 
 
 def test_trace_store_sanitizes_rotates_and_otel_falls_back(tmp_path):
@@ -35,18 +53,383 @@ def test_trace_store_sanitizes_rotates_and_otel_falls_back(tmp_path):
     assert isinstance(export_otel_spans("run-0", spans, {"turns": 1}), bool)
 
 
-def test_eval_benchmark_v2_beats_v1_and_writes_artifacts(tmp_path):
-    assert len(EVAL_SCENARIOS) == 25
+def test_trace_store_hardened_sanitization_diagnostics_and_fake_otel(tmp_path, monkeypatch):
+    secret_path = Path(r"C:\Users\Sample User\Private Shoot\7C204108.ARW")
+    secret_hash = "0123456789abcdef" * 4
+    state = SimpleNamespace(source_path=secret_path, photo_id=secret_hash, session_id="sess-secret-99")
+    request = SimpleNamespace(photo_id=secret_hash, session_id="sess-secret-99", request_id="run-uuid-42")
+    lits = forbidden_trace_literals(state, request)
+    assert str(secret_path) in lits and str(secret_path.parents[1]) in lits and secret_hash in lits and "sess-secret-99" in lits
+
+    nested: dict[str, object] = {"leaf": "ok"}
+    for _ in range(30):
+        nested = {"child": nested}
+
+    # Blocking-fix adversarial edge cases: spaced path tails, punctuation-terminated RAW names, quoted secrets, Auth Basic, comma Bearer
+    spaced_samples = sanitize_trace_value({
+        "win_spaced": r"Read C:\Users\Sample User\Private Shoot\My Photo.jpg ok",
+        "posix_spaced": "/Users/Alice Smith/My Raw/My Shot.jpg ok",
+        "quoted_dir": r'Folder "C:\Users\Sample User" opened',
+        "ancestor": r"In C:\Users\Sample User here",
+        "punct_raw": "Error reading 7C204108.ARW.",
+        "quoted_kv": 'api_key="hunter2secret" password=\'my secret\'',
+        "auth_basic": "Authorization: Basic dXNlcjpwYXNz",
+        "comma_bearer": "Bearer eyJhbGciOiJIUzI1NiJ9, ok",
+    }, forbidden_literals=lits)
+    assert "Sample User" not in spaced_samples["win_spaced"] and "Photo.jpg" not in spaced_samples["win_spaced"]
+    assert "Alice Smith" not in spaced_samples["posix_spaced"] and "Shot.jpg" not in spaced_samples["posix_spaced"]
+    assert "Sample User" not in spaced_samples["quoted_dir"]
+    assert "Sample User" not in spaced_samples["ancestor"]
+    assert "7C204108.ARW" not in spaced_samples["punct_raw"] and spaced_samples["punct_raw"].endswith(".")
+    assert "hunter2secret" not in spaced_samples["quoted_kv"] and "my secret" not in spaced_samples["quoted_kv"]
+    assert "dXNlcjpwYXNz" not in spaced_samples["auth_basic"]
+    assert "eyJhbGciOiJIUzI1NiJ9" not in spaced_samples["comma_bearer"]
+
+    store = TraceStore(tmp_path / "traces")
+    payload = {
+        "schema_version": 1,
+        "protocol": "ollama",
+        "model": "qwen3.6:27b",
+        "photo_id": secret_hash,
+        "session_id": "sess-secret-99",
+        "request_id": "req-drop-me",
+        "source_path": str(secret_path),
+        "apiKey": "raw-secret-val",
+        "api_key": "sk-secret1234567890",
+        "password": "hunter2-password",
+        "path": "/Users/Alice Smith/My Raw/.hidden.ARW",
+        "raw_path_obj": secret_path,
+        "debug_text": (
+            f"Read {secret_path} \\\\fileserver\\share\\DSC_0001.NEF /home/alice/shot.photocoach "
+            f"~/raw/clip.dng bare_frame.CR3 hash={secret_hash} sk-abcdef1234567890 "
+            f"AIzaSyDummyKey1234567890123456 Bearer eyJhbGciOiJIUzI1NiJ9+sig==/end "
+            f"https://example.invalid/m?key=secretQueryKey99&token=tok_abc_123 "
+            f"api_key=leakSecretValue123\ud800end"
+        ),
+        "nan_val": float("nan"),
+        "inf_val": float("inf"),
+        "np_flag": np.bool_(True),
+        "np_int": np.int64(42),
+        "np_float": np.float32(1.5),
+        "deep": nested,
+        "diagnostics": {
+            "per_turn": [{"turn": 1, "status": "final"}],
+            "compaction_summary": {"turns_compacted": 1, "total_tokens_saved": 242, "total_images_evicted": 1},
+            "ollama_summary": {"max_num_ctx": 24576, "total_eval_ms": 180.0},
+        },
+        "turns_used": 1,
+        "tool_calls_used": 0,
+        "trial_renders_used": 0,
+        "decision": "stop",
+        "can_apply": False,
+    }
+    saved = store.record_run("run-hardened", payload, forbidden_literals=lits)
+    assert saved is not None
+    raw_text = saved.read_text(encoding="utf-8")
+    for forbidden in (
+        "Sample User", "Private Shoot", "7C204108.ARW", "DSC_0001.NEF", "shot.photocoach",
+        "clip.dng", "bare_frame.CR3", "fileserver", "Alice Smith", secret_hash,
+        "sess-secret-99", "sk-secret", "sk-abcdef", "AIzaSyDummy", "eyJhbGciOiJIUzI1NiJ9",
+        "secretQueryKey99", "tok_abc_123", "leakSecretValue123", "raw-secret-val",
+        "hunter2-password", "req-drop-me",
+    ):
+        assert forbidden not in raw_text
+    loaded = json.loads(raw_text)
+    assert loaded["run_id"] == "run-hardened"
+    assert loaded["model"] == "qwen3.6:27b"
+    for fk in ("photo_id", "session_id", "request_id", "source_path", "apiKey", "api_key", "password", "path"):
+        assert fk not in loaded
+    assert loaded["nan_val"] is None and loaded["inf_val"] is None
+    assert loaded["np_flag"] is True and loaded["np_int"] == 42 and loaded["np_float"] == 1.5
+    assert loaded["raw_path_obj"] == "[redacted-path]"
+
+    # Even if run_id embeds a forbidden literal or key, TraceStore sanitizes both filename and run_id
+    bad_id_path = store.record_run("sk-secret1234567890", {"schema_version": 1}, forbidden_literals=lits)
+    assert bad_id_path is not None and "sk-secret" not in bad_id_path.name
+    assert "sk-secret" not in bad_id_path.read_text(encoding="utf-8")
+
+    # Depth-24 dict collapses cleanly at the dict itself without collapsing its sibling keys
+    deep24: dict[str, object] = {"k": "v"}
+    for _ in range(24):
+        deep24 = {"d": deep24}
+    sanitized_24 = sanitize_trace_value(deep24)
+    cur = sanitized_24
+    for _ in range(24):
+        cur = cur["d"]
+    assert cur == "[truncated]"
+
+    diag = summarize_trace_diagnostics(loaded)
+    assert diag["protocol"] == "ollama" and diag["model"] == "qwen3.6:27b"
+    assert diag["per_turn_count"] == 1 and len(diag["per_turn"]) == 1
+    assert diag["compaction"]["total_tokens_saved"] == 242
+    assert diag["ollama"]["max_num_ctx"] == 24576
+    assert summarize_trace_diagnostics(diag) == diag
+    legacy_diag = summarize_trace_diagnostics({"run_id": "old-1", "turns_used": 2, "decision": "recommend", "can_apply": True})
+    assert legacy_diag["per_turn_count"] == 0 and legacy_diag["per_turn"] == []
+    assert legacy_diag["compaction"] is None and legacy_diag["ollama"] is None
+
+    # Corrupt/hostile disk trace files + oversized files + XSS/thinking/path scrubbing
+    assert format_run_diagnostics_text([]) != ""
+    assert "No local Agent v2 run diagnostics" in format_run_diagnostics_text([], zh=False)
+    assert "暂无本地智能体 v2" in format_run_diagnostics_text([], zh=True)
+    hostile_path = store.directory / "trace-99999-hostile.json"
+    hostile_path.write_text(json.dumps({
+        "run_id": "<script>alert(1)</script>",
+        "protocol": "ollama",
+        "model": "qwen3.6:27b",
+        "turns_used": True,
+        "decision": "recommend",
+        "can_apply": True,
+        "diagnostics": {
+            "per_turn": [
+                "bad-non-dict",
+                {
+                    "turn": 1,
+                    "status": "tool_calls",
+                    "thinking": "HOSTILE_THINKING_LEAK",
+                    "reasoning_content": "HOSTILE_REASONING_LEAK",
+                    "tool_calls": [{"name": "inspect_region_100pct", "ok": True, "duration_ms": 12.5}],
+                    "ollama": {
+                        "num_ctx": 16384,
+                        "thinking_present": True,
+                        "thinking_chars": 77,
+                        "thinking": "NESTED_THINKING_LEAK",
+                        "eval_duration_ms": 120.0,
+                        "eval_tok_per_sec": 42.5,
+                    },
+                },
+            ],
+            "compaction_summary": {"turns_compacted": 1, "total_tokens_saved": 320, "total_images_evicted": 2},
+            "ollama_summary": {"max_num_ctx": 16384, "thinking_turns": 1, "total_eval_ms": 120.0},
+        },
+        "aborted_reason": r"Failed on C:\Users\Sample User\secret.ARW with sk-secret1234567890",
+    }), encoding="utf-8")
+    (store.directory / "trace-99998-corrupt.json").write_text("{not valid json", encoding="utf-8")
+    (store.directory / "trace-99997-oversized.json").write_bytes(b"x" * (store.max_total_bytes + 128))
+    recent_diag = store.load_recent_diagnostics(limit=2)
+    assert len(recent_diag) == 2
+    assert recent_diag[0]["turns_used"] == 0  # bool rejected cleanly
+    assert recent_diag[0]["per_turn_count"] == 1
+    assert "HOSTILE_THINKING_LEAK" not in json.dumps(recent_diag)
+    assert "HOSTILE_REASONING_LEAK" not in json.dumps(recent_diag)
+    assert "NESTED_THINKING_LEAK" not in json.dumps(recent_diag)
+    txt_en = format_run_diagnostics_text(recent_diag, zh=False)
+    txt_zh = format_run_diagnostics_text(recent_diag, zh=True)
+    html_en = format_run_diagnostics_html(recent_diag, zh=False)
+    html_zh = format_run_diagnostics_html(recent_diag, zh=True)
+    for rendered in (txt_en, txt_zh, html_en, html_zh):
+        for forbidden_tok in ("Sample User", "secret.ARW", "sk-secret", "HOSTILE_THINKING_LEAK", "HOSTILE_REASONING_LEAK", "NESTED_THINKING_LEAK"):
+            assert forbidden_tok not in rendered
+        assert "qwen3.6:27b" in rendered
+    assert "<script>" not in html_en and "&lt;script&gt;" in html_en
+
+    # Fake OpenTelemetry tracer checks attribute sanitization & forwarding without installing [otel]
+    recorded_spans: list[tuple[str, dict]] = []
+
+    class FakeSpanCtx:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    class FakeTracer:
+        def start_as_current_span(self, name, attributes=None):
+            recorded_spans.append((name, dict(attributes or {})))
+            return FakeSpanCtx()
+
+    fake_trace = types.SimpleNamespace(get_tracer=lambda _name: FakeTracer())
+    fake_otel = types.ModuleType("opentelemetry")
+    fake_otel.trace = fake_trace  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "opentelemetry", fake_otel)
+
+    spans = (
+        TraceSpan(0, "reason", "turn_1_tool_plan", 0.0, 5.0, "ok", 100, 40, detail={
+            "protocol": "ollama",
+            "compaction": {"tokens_saved": 242, "images_evicted": 1},
+            "ollama": {"num_ctx": 24576, "done_reason": "tool_calls", "thinking_present": True, "eval_duration_ms": 120.0},
+        }),
+        TraceSpan(1, "tool_call", r"C:\Users\Sample User\bad_tool.ARW", 5.0, 1.0, "blocked"),
+    )
+    assert export_otel_spans(
+        "run-otel", spans,
+        {"note": "C:\\secret\\a.ARW", "protocol": "ollama"},
+        forbidden_literals=lits,
+    ) is True
+    assert recorded_spans[0][1]["photocoach.note"] == "[redacted-path]"
+    span_attrs = recorded_spans[1][1]
+    assert span_attrs["llm.protocol"] == "ollama"
+    assert span_attrs["ollama.num_ctx"] == 24576 and span_attrs["ollama.thinking_present"] is True
+    assert span_attrs["compaction.tokens_saved"] == 242 and span_attrs["compaction.images_evicted"] == 1
+    assert "Sample User" not in recorded_spans[2][0]
+
+
+def test_trace_diagnostics_hardening_edges(tmp_path):
+    store = TraceStore(tmp_path / "traces")
+    store.record_run("good-1", {
+        "schema_version": 1, "protocol": "ollama", "model": "qwen3.6:27b",
+        "turns_used": 1, "decision": "stop", "can_apply": False,
+    })
+    # Deeply nested JSON triggering json.loads RecursionError on disk is skipped cleanly
+    deep_raw = '{"a":' * 3500 + '1' + ('}' * 3500)
+    (store.directory / "trace-99999-deep.json").write_text(deep_raw, encoding="utf-8")
+    # Broken symlink inside trace directory is tolerated without crashing
+    broken_link = store.directory / "trace-99998-broken.json"
+    try:
+        broken_link.symlink_to(tmp_path / "missing-target.json")
+    except OSError:
+        pass
+    loaded = store.load_recent(limit=4)
+    assert [row["run_id"] for row in loaded] == ["good-1"]
+    assert [row["run_id"] for row in store.load_recent_diagnostics(limit=4)] == ["good-1"]
+
+    # Direct deep-nested dict does not crash sanitize_trace_value
+    nested: dict = {"leaf": 1}
+    for _ in range(1500):
+        nested = {"child": nested}
+    assert isinstance(sanitize_trace_value(nested), dict)
+
+    # Huge integers triggering float() OverflowError, negative counts, and split secrets/CJK RAW names
+    huge_int = 10 ** 400
+    raw_huge = {
+        "run_id": "edge-run",
+        "protocol": "ollama",
+        "model": "qwen3.6:27b",
+        "turns_used": -3,
+        "total_input_tokens": -5,
+        "total_output_tokens": 42,
+        "aborted_reason": "Authorization: Bearer " + ("x" * 500) + " secret_key=s3cr3t credential=cred99 _DSC1234.NEF，处理7C204108.ARW失败",
+        "diagnostics": {
+            "ollama_summary": {"total_eval_ms": huge_int, "avg_eval_tok_per_sec": huge_int},
+            "fault_recovery": {
+                "schema_drifts_recovered": 2,
+                "schema_drift_kinds": ["prefixed_tool_name", r"C:\Private\bad.ARW"],
+                "repeated_tool_calls_blocked": -1,
+                "forced_final_reason": "stall_recovery",
+            },
+            "per_turn": [
+                {
+                    "turn": 1,
+                    "input_tokens": -1,
+                    "output_tokens": 18,
+                    "compaction": {"tokens_saved": -5},
+                    "ollama": {"eval_duration_ms": huge_int, "eval_tok_per_sec": huge_int, "payload_bytes": huge_int},
+                }
+            ],
+        },
+    }
+    summary1 = summarize_trace_diagnostics(raw_huge)
+    summary2 = summarize_trace_diagnostics(summary1)
+    assert summary1 == summary2  # strictly idempotent
+    assert summary1["turns_used"] == 0
+    assert summary1["total_input_tokens"] is None and summary1["total_output_tokens"] == 42
+    assert summary1["ollama"] == {}
+    assert summary1["fault_recovery"]["schema_drifts_recovered"] == 2
+    assert "repeated_tool_calls_blocked" not in summary1["fault_recovery"]
+    assert "bad.ARW" not in json.dumps(summary1["fault_recovery"])
+    assert summary1["per_turn"][0]["input_tokens"] is None and summary1["per_turn"][0]["output_tokens"] == 18
+    assert summary1["per_turn"][0]["compaction"] == {} and summary1["per_turn"][0]["ollama"] == {}
+    for leak in ("xxxx", "s3cr3t", "cred99", "_DSC1234", ".NEF", "7C204108", ".ARW"):
+        assert leak not in summary1["aborted_reason"]
+    # Format single-side token counts and non-legacy message on 0-turn/aborted empty per_turn
+    assert "42 out" in format_run_diagnostics_text([summary1], zh=False)
+    empty_aborted = summarize_trace_diagnostics({
+        "run_id": "abort-0", "protocol": "gemini", "model": "gemini-3.8-flash",
+        "aborted_reason": "Cancelled before turn 1", "total_input_tokens": 120,
+    })
+    rendered_en = format_run_diagnostics_text([empty_aborted], zh=False)
+    rendered_zh = format_run_diagnostics_text([empty_aborted], zh=True)
+    assert "No per-turn details recorded." in rendered_en and "legacy" not in rendered_en.lower()
+    assert "tokens 120 in" in rendered_en
+    assert "无分轮次明细记录。" in rendered_zh and "旧版" not in rendered_zh and "输入 Token 120" in rendered_zh
+
+
+def test_eval_benchmark_v2_beats_v1_and_writes_artifacts(tmp_path, monkeypatch):
+    assert len(EVAL_SCENARIOS) == 65
+    expected_categories = {
+        "underexposure", "highlights", "color_cast", "abstention",
+        "detail_gate", "self_repair", "memory_masks", "safety_fault",
+        "follow_up", "anti_halo", "full_retouch", "lateral_ca", "tool_validation",
+        "advisory_restraint", "mcp_session", "preset_guidance", "trial_ledger",
+        "roi_pointing", "vlm_fault_recovery", "inventory_introspection",
+        "candidate_steering",
+    }
+    assert {s.category for s in EVAL_SCENARIOS} == expected_categories
+
+    # Offline evaluation must make zero external HTTP requests or Windows credential reads.
+    def _no_network(*args, **kwargs):
+        raise AssertionError("Offline eval benchmark attempted network access")
+
+    import socket
+    monkeypatch.setattr(http.client, "HTTPSConnection", _no_network)
+    monkeypatch.setattr(http.client, "HTTPConnection", _no_network)
+    monkeypatch.setattr(socket, "create_connection", _no_network)
+    import photocoach.credentials as creds
+    monkeypatch.setattr(creds, "_load_api", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("No credential API loads")))
+    monkeypatch.setattr(creds.WindowsCredentialStore, "read", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("No credential reads")))
+
     report = write_eval_report(tmp_path)
+    assert report["scenario_count"] == 65 and report["category_count"] == 21
     v1 = report["v1_baseline"]
     v2 = report["v2_industrial_agent"]
     assert v2["scenario_pass_rate"] > v1["scenario_pass_rate"]
     assert v2["scenario_pass_rate"] == 1.0
+    assert v1["scenario_pass_rate"] < 0.5
     assert v2["self_repair_recovery_rate"] == 1.0 and v1["self_repair_recovery_rate"] == 0.0
     assert v2["detail_evidence_compliance_rate"] == 1.0
-    assert v2["abstention_accuracy"] == 1.0
-    assert v2["fault_resilience_rate"] == 1.0
+    assert v2["abstention_accuracy"] == 1.0 and v1["abstention_accuracy"] < 1.0
+    assert v2["fault_resilience_rate"] == 1.0 and v1["fault_resilience_rate"] == 1.0
+    assert v2["follow_up_accuracy"] == 1.0 and v1["follow_up_accuracy"] == 1.0
+    assert v2["anti_halo_pass_rate"] == 1.0 and v1["anti_halo_pass_rate"] == 0.0
+    assert v2["full_retouch_completion_rate"] == 1.0 and v1["full_retouch_completion_rate"] == 0.0
+    assert v2["lateral_ca_compliance_rate"] == 1.0 and v1["lateral_ca_compliance_rate"] == 0.0
+    assert v2["tool_validation_recovery_rate"] == 1.0 and v1["tool_validation_recovery_rate"] == 0.0
+    assert v2["advisory_restraint_rate"] == 1.0 and v1["advisory_restraint_rate"] == 0.0
+    assert v2["mcp_session_gating_rate"] == 1.0 and v1["mcp_session_gating_rate"] == 0.0
+    assert v2["preset_guidance_rate"] == 1.0 and v1["preset_guidance_rate"] == 0.0
+    assert v2["trial_ledger_backtrack_rate"] == 1.0 and v1["trial_ledger_backtrack_rate"] == 0.0
+    assert v2["roi_pointing_probe_rate"] == 1.0 and v1["roi_pointing_probe_rate"] == 0.0
+    assert v2["vlm_fault_recovery_rate"] == 1.0 and v1["vlm_fault_recovery_rate"] == 0.0
+    assert v2["inventory_introspection_rate"] == 1.0 and v1["inventory_introspection_rate"] == 0.0
+    assert v2["candidate_steering_rate"] == 1.0 and v1["candidate_steering_rate"] == 0.0
+    assert set(v2["category_summary"]) == expected_categories
+    assert all(row["pass_rate"] == 1.0 for row in v2["category_summary"].values())
     assert (tmp_path / "benchmark.json").is_file() and (tmp_path / "benchmark.md").is_file()
+    md = (tmp_path / "benchmark.md").read_text(encoding="utf-8")
+    assert "65 deterministic scenarios across 21 categories" in md
+    assert "| `advisory_restraint` | 4 | 0/4 | 4/4 | +4 |" in md
+    assert "| `mcp_session` | 2 | 0/2 | 2/2 | +2 |" in md
+    assert "| `preset_guidance` | 3 | 0/3 | 3/3 | +3 |" in md
+    assert "| `trial_ledger` | 3 | 0/3 | 3/3 | +3 |" in md
+    assert "| `roi_pointing` | 3 | 0/3 | 3/3 | +3 |" in md
+    assert "| `vlm_fault_recovery` | 3 | 0/3 | 3/3 | +3 |" in md
+    assert "| `inventory_introspection` | 2 | 0/2 | 2/2 | +2 |" in md
+    assert "| `candidate_steering` | 3 | 0/3 | 3/3 | +3 |" in md
+
+
+def test_eval_cli_script_and_mock_follow_up_verdict_alignment(tmp_path):
+    out_dir = tmp_path / "cli-eval"
+    proc = subprocess.run(
+        [sys.executable, str(Path(__file__).resolve().parents[1] / "scripts" / "run_agent_eval.py"), "--output", str(out_dir)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "65 deterministic scenarios across 21 categories" in proc.stdout
+    assert (out_dir / "benchmark.json").is_file() and (out_dir / "benchmark.md").is_file()
+
+    # Cross-check MockCoach verdicts on the follow-up scenarios where MockCoach matches expectations.
+    mem = SessionWorkingMemory()
+    mock = MockCoach()
+    for sc in EVAL_SCENARIOS:
+        if sc.follow_up_kind in ("helped", "reverted", "no_edits"):
+            _, _, _, req = _prepare_scenario_run(sc, mem)
+            fb = mock.analyze(req)
+            assert fb.agent_plan is not None
+            assert fb.agent_plan.decision == sc.expected_decision
+            assert fb.follow_up_context is not None
 
 
 def test_mainwindow_multi_turn_agent_loop_end_to_end(tmp_path, monkeypatch):
@@ -169,8 +552,26 @@ def test_mainwindow_multi_turn_agent_loop_end_to_end(tmp_path, monkeypatch):
         assert fb.agent_report is not None and fb.agent_report.can_apply is True
         assert len(fb.inspected_crops) == 1 and len(fb.agent_trace) >= 5
         assert window.api_budget.attempts == 3 and window.api_budget.in_flight == 0
-        assert len(window.trace_store.load_recent(5)) == 1
+        recent_traces = window.trace_store.load_recent(5)
+        assert len(recent_traces) == 1
+        trace_doc = recent_traces[0]
+        assert trace_doc["protocol"] == "gemini"
+        assert len(trace_doc["diagnostics"]["per_turn"]) == 3
+        assert "compaction_summary" in trace_doc["diagnostics"]
+        assert trace_doc["diagnostics"]["ollama_summary"] is None
+        trace_raw = json.dumps(trace_doc)
+        assert "sample.ARW" not in trace_raw and "e2e-photo-hash" not in trace_raw
         assert len(window.agent_memory.entries()) == 1
+
+        # Open Run diagnostics via Reply options and confirm sanitized Gemini run renders cleanly
+        window.coach_response.diagnostics_action.trigger()
+        qt_app.processEvents()
+        assert window.coach_response.reader.isVisible()
+        assert window.coach_response.diagnostics_visible
+        diag_text = window.coach_response.reader_diagnostics_view.toPlainText()
+        assert "gemini-3.8-flash" in diag_text and "3 turns" in diag_text
+        assert "sample.ARW" not in diag_text and "e2e-photo-hash" not in diag_text
+        window.coach_response.reader.hide()
 
         # Open trial dialog and verify 100% crop widget is visible
         window.coach_response.open_trial()

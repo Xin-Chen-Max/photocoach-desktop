@@ -8,18 +8,18 @@ import threading
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 
-from PySide6.QtCore import Qt, QObject, QRunnable, QThreadPool, Signal
-from PySide6.QtGui import QColorSpace, QImage, QPixmap
+from PySide6.QtCore import Qt, QObject, QRectF, QRunnable, QThreadPool, QTimer, Signal
+from PySide6.QtGui import QColor, QColorSpace, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QFormLayout, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QScrollArea,
     QSizePolicy, QSpinBox, QTextEdit, QVBoxLayout, QWidget, QPushButton)
 
 from .api_coach import (ApiConfig, ApiCoach, ApiError, request_context, request_endpoint,
-                        COACH_INSTRUCTIONS, RETOUCH_AGENT_INSTRUCTIONS,
+                        COACH_INSTRUCTIONS, RETOUCH_AGENT_INSTRUCTIONS, TRANSPORT_STAGES,
                         GEMINI_ENDPOINT, check_gemini_model, ModelCheckError, ModelCheckResult,
                         GeminiModelsConfig, ProviderModelsConfig, GeminiModelsPage, list_gemini_models)
 from .budget import SessionBudget
-from .i18n import tr
+from .i18n import get_language, tr
 from .text_probe import build_text_probe_payload
 from .settings import (ApiSettings, SettingsStore, SettingsError, credential_target,
                        resolve_api_key, resolve_key_source)
@@ -27,6 +27,138 @@ from .credentials import WindowsCredentialStore, CredentialError
 from .model_catalog import CatalogError
 from .connections import (Connection, ConnectionBook, ConnectionStore, infer_provider,
                           connection_from_settings, settings_for)
+
+
+_TRANSPORT_STAGES_ZH = {
+    "connecting": "连接接口服务器",
+    "sending": "发送请求数据",
+    "waiting": "等待响应头",
+    "reading": "读取响应体",
+}
+
+
+def format_model_check_result(result: ModelCheckResult) -> str:
+    """Format model metadata probe result in the active UI language."""
+    if get_language() != "zh":
+        return result.text()
+    if result.supports_generation:
+        return (
+            "模型查询成功（HTTP 200）；元数据声明支持 generateContent。"
+            "这仅验证了模型元数据请求，不代表生成配额、图像/结构化输出兼容或教练分析一定成功。"
+            "未发送照片或生成请求。"
+        )
+    return (
+        "模型查询成功（HTTP 200），但元数据未声明支持 generateContent。"
+        "发送照片前请先选择支持该能力的模型；未发送生成请求。"
+    )
+
+
+def format_ui_error(error: BaseException) -> str:
+    """Format sanitized backend/validation exceptions cleanly in EN or ZH."""
+    if get_language() != "zh":
+        return str(error)
+    if isinstance(error, ModelCheckError):
+        zh_msgs = {
+            "configuration": "请检查所选协议、模型接口地址与 API 密钥。",
+            "model": "请输入准确的 Gemini 模型 ID。",
+            "authentication": "服务商拒绝了身份验证或访问权限，请检查 API 密钥及项目限制。",
+            "rate_limit": "模型查询触发了服务商限流，请稍后再手动重试。",
+            "unavailable": "服务商暂不可用，无法查询模型。",
+            "http_error": "服务商拒绝了模型查询请求，请检查密钥与模型 ID。",
+            "invalid_response": "服务商返回了异常的模型元数据格式。",
+            "busy": "上一次连接仍在关闭中，请稍候再试。",
+            "cancelled": "已取消模型校验。",
+            "timeout": "模型校验超时。",
+            "connection": "模型校验过程中安全连接失败。",
+        }
+        msg = zh_msgs.get(error.code, zh_msgs["connection"])
+        if error.http_status == 404:
+            msg = "未找到该模型或当前密钥无权访问，请检查模型 ID。"
+        if error.http_status is not None:
+            msg = f"HTTP {error.http_status}：{msg}"
+        return msg + " 未发送照片、编辑数据或生成请求，程序不自动重试。"
+    if isinstance(error, ApiError):
+        zh_msgs = {
+            "configuration": "请检查 API 接口地址、模型、密钥与请求设置。",
+            "model": "请输入服务商提供的准确模型 ID，不要填写密钥名称或带空格的显示名。",
+            "input": "所选预览图或编辑上下文无效，请重新渲染后再试。",
+            "cancelled": "已取消分析；若请求已发出，服务商仍可能计费。",
+            "timeout": "分析请求超时；程序未自动重试，服务商仍可能计费。",
+            "authentication": "服务商拒绝了身份验证，请检查 API 密钥与账户权限。",
+            "rate_limit": "请求触发了服务商使用量或速率限制，程序未自动重试。",
+            "unavailable": "服务商暂不可用，程序未自动重试。",
+            "http_error": "服务商拒绝了请求，请检查接口地址与模型兼容性。",
+            "connection": "安全连接失败，请检查网络与接口地址；程序未自动重试。",
+            "local_connection": "无法连接本机 127.0.0.1 上的 Ollama 服务，请检查本地引擎及端口；程序未自动重试。",
+            "busy": "上一次连接仍在关闭中，请稍候再发起分析。",
+            "invalid_response": "服务商返回了不完整或无效的结构化反馈，程序未自动重试。",
+            "output_limit": "在输出完整反馈前已达到输出 Token 上限；请调高上限或更换模型后手动重试，程序未自动重试。",
+        }
+        msg = zh_msgs.get(error.code, zh_msgs["connection"])
+        if error.transport_stage and error.code in ("timeout", "connection", "cancelled"):
+            action = {"timeout": "分析超时", "connection": "连接失败", "cancelled": "已取消分析"}[error.code]
+            stage = _TRANSPORT_STAGES_ZH.get(error.transport_stage, error.transport_stage)
+            msg = f"{action}（阶段：{stage}）。"
+            if error.elapsed_seconds is not None and error.timeout_seconds is not None:
+                msg += f" 已用时 {error.elapsed_seconds:.1f}s（总超时上限 {error.timeout_seconds:g}s）。"
+            if error.transport_stage == "connecting":
+                msg += " 分析请求尚未发出，请检查至 API 主机的直连网络。"
+            elif error.transport_stage == "sending":
+                msg += " 请求可能已部分发出，服务商处理与计费状态未知。"
+            elif error.transport_stage == "waiting":
+                msg += " 本地已上传完成，但未收到 HTTP 响应头，服务商处理与计费状态未知。"
+            else:
+                msg += " 已收到 HTTP 响应头，但未接收完完整反馈，仍可能产生费用。"
+            msg += " 程序未自动重试。"
+        if error.http_status == 400:
+            msg = "服务商拒绝了请求参数，请检查所选接口协议与模型选项；程序未自动重试。"
+        elif error.http_status == 404:
+            msg = "未找到该模型或接口地址（或当前账户无权限），请核对模型 ID 与地址。"
+        if error.http_status is not None:
+            msg = f"HTTP {error.http_status}：{msg}"
+        if error.local_detail:
+            msg += f" 详情：{error.local_detail}"
+        return msg
+    if isinstance(error, SettingsError):
+        return {
+            "invalid": "保存的连接设置无效或版本不受支持，请重新配置连接。",
+            "location": "本地设置目录不可用，仍可在当前会话中临时使用连接设置。",
+            "read": "无法读取连接设置，请在当前会话中重新配置连接。",
+            "save": "连接设置保存失败，原有设置未被主动清除。",
+            "clear": "无法移除已保存的连接设置。",
+        }.get(error.code, "保存的连接设置无效或版本不受支持，请重新配置连接。")
+    if isinstance(error, CredentialError):
+        return {
+            "unavailable": "Windows 凭据管理器不可用，请仅在当前会话中使用密钥。",
+            "target": "保存密钥的目标地址无效。",
+            "key": "请输入不含空格且为可打印 ASCII 字符的非空 API 密钥。",
+            "too_long": "此 API 密钥过长，无法存入 Windows 凭据管理器，请仅在当前会话中使用。",
+            "read": "无法从 Windows 凭据管理器读取已保存的 API 密钥。",
+            "write": "无法将 API 密钥保存至 Windows 凭据管理器。",
+            "delete": "无法从 Windows 凭据管理器删除已保存的 API 密钥。",
+            "invalid": "已保存的 API 密钥无效，请更换或删除它。",
+        }.get(error.code, "Windows 凭据管理器不可用，请仅在当前会话中使用密钥。")
+    if isinstance(error, CatalogError):
+        return "模型缓存保存失败；原有缓存已保留，已加载的模型在当前会话中仍可使用。"
+    raw = str(error)
+    budget_map = {
+        "Unknown budget setting": "包含未知的预算设置字段。",
+        "A dollar cap requires a positive per-call reservation": "设置美元预算上限时必须同时配置大于 0 的单次预留金额。",
+        "Provide both input and output prices, or leave both unknown": "请同时填写输入与输出单价，或同时留空表示未知。",
+    }
+    if raw in budget_map:
+        return budget_map[raw]
+    if "must be a finite dollar amount" in raw:
+        return "金额配置必须为有限的数字。"
+    if "must be positive and finite" in raw:
+        return "单次预留金额必须为大于 0 的有限数字。"
+    if "must be nonnegative and finite" in raw:
+        return "费用金额必须为非负有限数字。"
+    if "must be a nonnegative integer" in raw:
+        return "会话请求上限必须为非负整数。"
+    if isinstance(error, InvalidOperation):
+        return "请输入有效的数字格式。"
+    return raw
 
 
 class _CheckSignals(QObject):
@@ -57,6 +189,13 @@ class _ModelCheckWorker(QRunnable):
         finally:
             self.api_key = ""
         self.signals.done.emit(result, error)
+
+
+def _set_tab_chain(widgets) -> None:
+    """Enforce deterministic visual Tab order across a sequence of widgets."""
+    ordered = [w for w in widgets if w is not None]
+    for first, second in zip(ordered, ordered[1:]):
+        QWidget.setTabOrder(first, second)
 
 
 class ApiSettingsDialog(QDialog):
@@ -102,15 +241,25 @@ class ApiSettingsDialog(QDialog):
         self._catalog = {}
         self._next_models_page = ""
         self._seen_models_pages = set()
-        self.setWindowTitle("AI connection settings")
-        available = self.screen().availableGeometry()
-        self.resize(min(700, available.width()-40), min(660, available.height()-60))
+        self.setObjectName("apiSettingsDialog")
+        self.setWindowTitle(tr("AI connection settings", "AI 连接与接口设置"))
+        self.setAccessibleName(self.windowTitle())
+        screen = self.screen()
+        available = screen.availableGeometry() if screen is not None else None
+        if available is not None:
+            self.resize(min(700, max(400, available.width() - 40)), min(660, max(300, available.height() - 60)))
+        else:
+            self.resize(700, 660)
         layout = QVBoxLayout(self)
-        note = QLabel("Save your connection for next time. API keys can be kept in Windows Credential Manager on this PC. Saving or restoring settings sends no network requests.")
+        note = QLabel(tr(
+            "Save your connection for next time. API keys can be kept in Windows Credential Manager on this PC. Saving or restoring settings sends no network requests.",
+            "保存本次连接配置以便下次使用；API 密钥可安全存入本机 Windows 凭据管理器。保存或恢复设置均不会发送任何网络请求。",
+        ))
         note.setWordWrap(True)
         layout.addWidget(note)
         scroll = QScrollArea()
         self.settings_scroll = scroll
+        scroll.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         scroll.setWidgetResizable(True)
         scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -125,22 +274,29 @@ class ApiSettingsDialog(QDialog):
         if previous is None:
             values.update(input_usd_per_million=None, output_usd_per_million=None)
         self.protocol = QComboBox()
-        self.protocol.addItem("OpenAI · Responses API", "responses")
-        self.protocol.addItem("Compatible provider · Chat Completions", "chat_completions")
-        self.protocol.addItem("Google Gemini · native API", "gemini")
+        self.protocol.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.protocol.setMinimumContentsLength(12)
+        self.protocol.setAccessibleName(tr("Provider and API protocol", "服务商与接口协议"))
+        self.protocol.addItem(tr("OpenAI · Responses API", "OpenAI · Responses 接口"), "responses")
+        self.protocol.addItem(tr("Compatible provider · Chat Completions", "兼容服务商 · Chat Completions 接口"), "chat_completions")
+        self.protocol.addItem(tr("Google Gemini · native API", "Google Gemini · 原生接口"), "gemini")
         self.protocol.setCurrentIndex(max(0, self.protocol.findData(config.protocol)))
-        form.addRow("Provider / API", self.protocol)
+        form.addRow(tr("Provider / API", "服务商 / 协议"), self.protocol)
         self.endpoint = QLineEdit(config.endpoint)
+        self.endpoint.setAccessibleName(tr("API endpoint URL", "接口地址 URL"))
         self.model = QLineEdit(config.model)
-        self.model.setPlaceholderText("Enter the model ID from your provider")
-        self.model.setToolTip("Use the exact model ID, not the API key's display name.")
-        form.addRow("Model", self.model)
+        self.model.setAccessibleName(tr("Model ID", "模型 ID"))
+        self.model.setPlaceholderText(tr("Enter the model ID from your provider", "输入服务商提供的准确模型 ID"))
+        self.model.setToolTip(tr("Use the exact model ID, not the API key's display name.", "请填写准确的模型 ID，而非 API 密钥的显示名称。"))
+        form.addRow(tr("Model", "模型"), self.model)
         self.catalog_controls = QWidget()
         catalog_layout = QVBoxLayout(self.catalog_controls)
         catalog_layout.setContentsMargins(0, 0, 0, 0)
         catalog_actions = QHBoxLayout()
-        self.load_models_button = QPushButton("Load Gemini models")
-        self.more_models_button = QPushButton("Load more")
+        self.load_models_button = QPushButton(tr("Refresh models", "刷新模型列表"))
+        self.load_models_button.setAccessibleName(tr("Refresh available models", "刷新可用模型列表"))
+        self.more_models_button = QPushButton(tr("Load more", "加载更多"))
+        self.more_models_button.setAccessibleName(tr("Load more models", "加载更多模型"))
         self.more_models_button.hide()
         catalog_actions.addWidget(self.load_models_button)
         catalog_actions.addWidget(self.more_models_button)
@@ -148,46 +304,61 @@ class ApiSettingsDialog(QDialog):
         self.model_choices = QComboBox()
         self.model_choices.setEditable(False)
         self.model_choices.setMaxVisibleItems(14)
+        self.model_choices.setAccessibleName(tr("Listed models", "已列出的模型"))
 
 
         self.model_choices.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.model_choices.setMinimumContentsLength(15)
-        self.model_choices.addItem("Choose a listed model…", None)
+        self.model_choices.addItem(tr("Choose a listed model…", "选择已列出的模型…"), None)
         self.model_choices.setEnabled(False)
         catalog_layout.addWidget(self.model_choices)
-        self.models_status = QLabel("Load model metadata using the selected key. No photos or generation request; 15-second limit. You can also enter an ID above.")
+        self.models_status = QLabel(tr(
+            "Load model metadata using the selected key. No photos or generation request; 15-second limit. You can also enter an ID above.",
+            "使用所选密钥拉取模型元数据（不发送照片或生成请求，最长等待 15 秒）；也可以直接在上方手动输入模型 ID。",
+        ))
         self.models_status.setTextFormat(Qt.TextFormat.PlainText)
         self.models_status.setWordWrap(True)
         catalog_layout.addWidget(self.models_status)
         form.addRow(self.catalog_controls)
         self.catalog_controls.setVisible(True)
-        self.load_models_button.setText("Refresh models")
         self.connection_issue = QLabel()
         self.connection_issue.setWordWrap(True)
         self.connection_issue.setTextFormat(Qt.TextFormat.PlainText)
         self.connection_issue.setStyleSheet("color:#f2bf80;")
         form.addRow(self.connection_issue)
         self.key_source = QComboBox()
-        self.key_source.addItem("Enter a key", "session")
-        self.key_source.addItem("Use saved key on this PC", "saved")
-        self.key_source.addItem("Use environment variable", "environment")
+        self.key_source.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.key_source.setMinimumContentsLength(12)
+        self.key_source.setAccessibleName(tr("Key source", "密钥来源"))
+        self.key_source.addItem(tr("Enter a key", "输入会话密钥"), "session")
+        self.key_source.addItem(tr("Use saved key on this PC", "使用本机已保存的密钥"), "saved")
+        self.key_source.addItem(tr("Use environment variable", "使用环境变量"), "environment")
         self.key_source.setCurrentIndex(max(0, self.key_source.findData(previous.key_source if previous else "session")))
-        form.addRow("Key source", self.key_source)
+        form.addRow(tr("Key source", "密钥来源"), self.key_source)
         self.key = QLineEdit(previous.api_key if previous and previous.key_source == "session" else "")
+        self.key.setAccessibleName(tr("API key", "API 密钥"))
         self.key.setEchoMode(QLineEdit.EchoMode.Password)
-        self.key.setPlaceholderText("Paste your API key here")
-        form.addRow("API key", self.key)
+        self.key.setPlaceholderText(tr("Paste your API key here", "在此粘贴 API 密钥"))
+        form.addRow(tr("API key", "API 密钥"), self.key)
         self.environment = QLineEdit(previous.key_environment if previous else "PHOTOCOACH_API_KEY")
-        form.addRow("Key environment variable", self.environment)
-        self.remember_settings = QCheckBox("Remember connection settings on this PC")
+        self.environment.setAccessibleName(tr("Key environment variable", "密钥环境变量名"))
+        form.addRow(tr("Key environment variable", "密钥环境变量名"), self.environment)
+        self.remember_settings = QCheckBox(tr("Remember connection settings on this PC", "在本机记住连接设置"))
+        self.remember_settings.setAccessibleName(tr("Remember connection settings on this PC", "在本机记住连接设置"))
         self.remember_settings.setChecked(previous.remember_settings if previous else True)
-        self.remember_key = QCheckBox("Remember API key on this PC")
-        self.remember_key.setToolTip("Stores this key in Windows Credential Manager for this Windows account and API destination. It is never saved in settings.json or photo projects.")
+        self.remember_key = QCheckBox(tr("Remember API key on this PC", "在本机记住 API 密钥"))
+        self.remember_key.setAccessibleName(tr("Remember API key on this PC", "在本机记住 API 密钥"))
+        self.remember_key.setToolTip(tr(
+            "Stores this key in Windows Credential Manager for this Windows account and API destination. It is never saved in settings.json or photo projects.",
+            "将密钥存入当前 Windows 账户的凭据管理器并绑定接口地址，绝不写入 settings.json 或照片工程文件。",
+        ))
         form.addRow(self.remember_settings)
         form.addRow(self.remember_key)
         key_actions = QHBoxLayout()
-        self.replace_key_button = QPushButton("Replace key")
-        self.delete_key_button = QPushButton("Delete saved key")
+        self.replace_key_button = QPushButton(tr("Replace key", "更换密钥"))
+        self.replace_key_button.setAccessibleName(tr("Replace saved or session key", "更换密钥"))
+        self.delete_key_button = QPushButton(tr("Delete saved key", "删除已保存密钥"))
+        self.delete_key_button.setAccessibleName(tr("Delete saved key", "删除已保存密钥"))
         key_actions.addWidget(self.replace_key_button)
         key_actions.addWidget(self.delete_key_button)
         form.addRow(key_actions)
@@ -198,58 +369,77 @@ class ApiSettingsDialog(QDialog):
         self._check_worker = None
         self._check_cancel = None
         self._metadata_checks = 0
-        self.model_check_button = QPushButton("Check key && model · no photos")
+        self.model_check_button = QPushButton(tr("Check key && model · no photos", "校验密钥与模型（不发照片）"))
+        self.model_check_button.setAccessibleName(tr("Check key and model without photos", "校验密钥与模型"))
         self.model_check_button.clicked.connect(self.check_model)
-        self.model_check_status = QLabel("Sends your key to Google's model metadata endpoint only. No photo, editing data or content generation. It does not use an analysis attempt. Maximum wait: 15 seconds.")
+        self.model_check_status = QLabel(tr(
+            "Sends your key to Google's model metadata endpoint only. No photo, editing data or content generation. It does not use an analysis attempt. Maximum wait: 15 seconds.",
+            "仅向 Google 模型元数据接口验证密钥与模型，不发送照片、编辑数据或生成请求，不消耗分析次数，最长等待 15 秒。",
+        ))
         self.model_check_status.setTextFormat(Qt.TextFormat.PlainText)
         self.model_check_status.setWordWrap(True)
         self.model_check_button.setVisible(config.protocol == "gemini")
         self.model_check_status.setVisible(config.protocol == "gemini")
         self.calls = QSpinBox()
+        self.calls.setAccessibleName(tr("Session API attempt limit", "当前会话 API 请求上限"))
         self.calls.setRange(0, 10000)
         self.calls.setValue(values.get("call_limit", budget.call_limit))
-        self.calls.setToolTip("Maximum text tests and photo requests in this app session, including failed attempts. Changing settings keeps the used count.")
-        form.addRow("Session API attempt limit", self.calls)
-        self.connection_details_button = QPushButton("Show connection details")
+        self.calls.setToolTip(tr(
+            "Maximum text tests and photo requests in this app session, including failed attempts. Changing settings keeps the used count.",
+            "当前应用会话允许的文本测试与照片请求总上限（含失败尝试）；修改设置不会清零已用次数。",
+        ))
+        form.addRow(tr("Session API attempt limit", "当前会话 API 请求上限"), self.calls)
+        self.connection_details_button = QPushButton(tr("Show connection details", "显示连接详情"))
+        self.connection_details_button.setAccessibleName(tr("Toggle connection details", "展开或收起连接详情"))
         self.connection_details_button.setCheckable(True)
         form.addRow(self.connection_details_button)
         self.connection_details = QWidget()
         connection_form = QFormLayout(self.connection_details)
         connection_form.setContentsMargins(0, 0, 0, 0)
         connection_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
-        connection_form.addRow("HTTPS endpoint / Gemini models base", self.endpoint)
+        connection_form.addRow(tr("HTTPS endpoint / Gemini models base", "HTTPS 接口地址 / Gemini 模型基址"), self.endpoint)
         self.timeout = QSpinBox()
+        self.timeout.setAccessibleName(tr("Request timeout in seconds", "请求超时秒数"))
         self.timeout.setRange(5, 120)
         self.timeout.setValue(int(config.timeout_seconds))
-        self.timeout.setToolTip("Total connection, upload and response deadline. Increasing it only affects future manually sent requests; it never retries a failed request.")
-        connection_form.addRow("Timeout · seconds", self.timeout)
+        self.timeout.setToolTip(tr(
+            "Total connection, upload and response deadline. Increasing it only affects future manually sent requests; it never retries a failed request.",
+            "连接、上传与等待响应的总超时时间；调高后仅对后续手动请求生效，绝不自动重试失败请求。",
+        ))
+        connection_form.addRow(tr("Timeout · seconds", "超时时间（秒）"), self.timeout)
         self.output_tokens = QSpinBox()
+        self.output_tokens.setAccessibleName(tr("Maximum output tokens", "最大输出 Token 数"))
         self.output_tokens.setRange(0 if config.protocol == "ollama" else 256, 65536)
         self.output_tokens.setSpecialValueText(tr("Unlimited", "不限"))
         self.output_tokens.setValue(config.max_output_tokens)
-        connection_form.addRow("Maximum output tokens", self.output_tokens)
+        connection_form.addRow(tr("Maximum output tokens", "最大输出 Token 数"), self.output_tokens)
         connection_form.addRow(self.model_check_button)
         connection_form.addRow(self.model_check_status)
         form.addRow(self.connection_details)
         self.connection_details.hide()
         self.connection_details_button.toggled.connect(self._toggle_connection_details)
-        self.advanced_button = QPushButton("Show advanced cost settings")
+        self.advanced_button = QPushButton(tr("Show advanced cost settings", "显示高级费用设置"))
+        self.advanced_button.setAccessibleName(tr("Toggle advanced cost settings", "展开或收起高级费用设置"))
         self.advanced_button.setCheckable(True)
         form.addRow(self.advanced_button)
         self.advanced_costs = QWidget()
         costs_form = QFormLayout(self.advanced_costs)
         costs_form.setContentsMargins(0, 0, 0, 0)
         self.amounts = {}
-        for key, label in (("budget_usd", "Optional session USD allocation cap"),
-                           ("reserve_usd", "Conservative USD reserve per attempt"),
-                           ("input_usd_per_million", "Input USD per million tokens"),
-                           ("output_usd_per_million", "Output USD per million tokens")):
+        for key, label in (("budget_usd", tr("Optional session USD allocation cap", "可选会话美元预算上限")),
+                           ("reserve_usd", tr("Conservative USD reserve per attempt", "每次请求保守预留金额（美元）")),
+                           ("input_usd_per_million", tr("Input USD per million tokens", "输入单价（美元 / 百万 Token）")),
+                           ("output_usd_per_million", tr("Output USD per million tokens", "输出单价（美元 / 百万 Token）"))):
             value = values.get(key)
             field_widget = QLineEdit("" if value is None else str(value))
-            field_widget.setPlaceholderText("Not configured")
+            field_widget.setAccessibleName(label)
+            field_widget.setPlaceholderText(tr("Not configured", "未配置"))
             costs_form.addRow(label, field_widget)
             self.amounts[key] = field_widget
-        costs_note = QLabel("Blank prices mean unknown cost. A USD cap requires a conservative reserve per attempt and cannot guarantee the provider's bill. API billing is separate from a ChatGPT subscription.")
+        costs_note = QLabel(tr(
+            "Blank prices mean unknown cost. A USD cap requires a conservative reserve per attempt and cannot guarantee the provider's bill. API billing is separate from a ChatGPT subscription.",
+            "留空表示未知费用。启用美元预算上限需填写每次请求保守预留额，且仅供本地估算，不能替代服务商账单；API 计费与 ChatGPT 订阅彼此独立。",
+        ))
         costs_note.setWordWrap(True)
         costs_form.addRow(costs_note)
         form.addRow(self.advanced_costs)
@@ -257,17 +447,54 @@ class ApiSettingsDialog(QDialog):
         self.advanced_button.toggled.connect(self._toggle_advanced)
         scroll.setWidget(content)
         layout.addWidget(scroll, 1)
-        warning = QLabel("Limits apply to this app session. Editing settings keeps its attempts and allocations; restarting starts a new local count, not a new provider bill. Failed requests may still be charged. No automatic retries.")
+        warning = QLabel(tr(
+            "Limits apply to this app session. Editing settings keeps its attempts and allocations; restarting starts a new local count, not a new provider bill. Failed requests may still be charged. No automatic retries.",
+            "限额仅作用于当前应用会话。修改设置会保留已用次数与预留；重启应用会重置本地计数，但不会重置服务商账单。失败请求仍可能计费，程序绝不自动重试。",
+        ))
         warning.setWordWrap(True)
         layout.addWidget(warning)
         self.result_settings = None
         self.result_notice = ""
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         self.save_button = buttons.button(QDialogButtonBox.StandardButton.Save)
-        self.save_button.setText("Use settings · no request")
+        self.save_button.setText(tr("Use settings · no request", "应用设置（不发请求）"))
+        self.save_button.setAccessibleName(tr("Use connection settings without request", "应用连接设置"))
+        cancel_btn = self.cancel_button = buttons.button(QDialogButtonBox.StandardButton.Cancel)
+        if cancel_btn is not None:
+            cancel_btn.setText(tr("Cancel", "取消"))
+            cancel_btn.setAccessibleName(tr("Cancel connection settings", "取消连接设置"))
         buttons.accepted.connect(self.validate_and_accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+        _set_tab_chain(
+            (
+                self.protocol,
+                self.model,
+                self.load_models_button,
+                self.more_models_button,
+                self.model_choices,
+                self.key_source,
+                self.key,
+                self.environment,
+                self.remember_settings,
+                self.remember_key,
+                self.replace_key_button,
+                self.delete_key_button,
+                self.calls,
+                self.connection_details_button,
+                self.endpoint,
+                self.timeout,
+                self.output_tokens,
+                self.model_check_button,
+                self.advanced_button,
+                self.amounts["budget_usd"],
+                self.amounts["reserve_usd"],
+                self.amounts["input_usd_per_million"],
+                self.amounts["output_usd_per_million"],
+                self.save_button,
+                self.cancel_button,
+            )
+        )
         self.protocol.currentIndexChanged.connect(self.select_protocol)
         self.endpoint.textChanged.connect(self._destination_changed)
         self.key_source.currentIndexChanged.connect(self._key_source_changed)
@@ -295,7 +522,10 @@ class ApiSettingsDialog(QDialog):
             self.remember_settings.setChecked(False)
             self.remember_settings.setEnabled(False)
             self.remember_key.setEnabled(False)
-            self.storage_status.setText("Local settings storage is unavailable. You can use a key for this session.")
+            self.storage_status.setText(tr(
+                "Local settings storage is unavailable. You can use a key for this session.",
+                "本地设置存储不可用，当前会话仍可临时使用会话密钥。",
+            ))
 
     def _connection_mismatch(self):
         try:
@@ -306,16 +536,23 @@ class ApiSettingsDialog(QDialog):
 
     def _update_connection_hint(self):
         mismatch = self._connection_mismatch()
-        self.connection_issue.setText("This Gemini model is pointing to OpenAI. Select Google Gemini · native API above, then select your key for that destination." if mismatch else "")
+        self.connection_issue.setText(tr(
+            "This Gemini model is pointing to OpenAI. Select Google Gemini · native API above, then select your key for that destination.",
+            "此 Gemini 模型正指向 OpenAI 接口。请在上方选择“Google Gemini · 原生接口”，然后选择对应的密钥。",
+        ) if mismatch else "")
         self.connection_issue.setVisible(mismatch)
 
     def _toggle_connection_details(self, expanded):
         self.connection_details.setVisible(expanded)
-        self.connection_details_button.setText("Hide connection details" if expanded else "Show connection details")
+        self.connection_details_button.setText(
+            tr("Hide connection details", "隐藏连接详情") if expanded else tr("Show connection details", "显示连接详情")
+        )
 
     def _toggle_advanced(self, expanded):
         self.advanced_costs.setVisible(expanded)
-        self.advanced_button.setText("Hide advanced cost settings" if expanded else "Show advanced cost settings")
+        self.advanced_button.setText(
+            tr("Hide advanced cost settings", "隐藏高级费用设置") if expanded else tr("Show advanced cost settings", "显示高级费用设置")
+        )
 
     def _update_key_controls(self):
         source = self.key_source.currentData()
@@ -326,15 +563,15 @@ class ApiSettingsDialog(QDialog):
         self.remember_key.setVisible(source == "session")
         self.remember_key.setEnabled(source == "session" and not self._storage_unavailable)
         if self._delete_target:
-            message = "Saved key will be deleted when you apply settings. Cancel keeps it."
+            message = tr("Saved key will be deleted when you apply settings. Cancel keeps it.", "应用设置后将删除已保存的密钥；取消则会保留。")
         elif source == "saved":
-            message = "Saved key selected. Its value is read only when needed and is not displayed here."
+            message = tr("Saved key selected. Its value is read only when needed and is not displayed here.", "已选择本机保存的密钥，仅在需要时读取且不在此显示。")
         elif source == "environment":
-            message = "Only the named environment variable supplies the key. PhotoCoach does not change it."
+            message = tr("Only the named environment variable supplies the key. PhotoCoach does not change it.", "仅从指定环境变量读取密钥，PhotoCoach 不会修改它。")
         elif self.remember_key.isChecked():
-            message = "This key will be saved in Windows Credential Manager when you apply settings."
+            message = tr("This key will be saved in Windows Credential Manager when you apply settings.", "应用设置后将把此密钥保存至 Windows 凭据管理器。")
         else:
-            message = "This key stays in memory for this session unless you choose Remember API key."
+            message = tr("This key stays in memory for this session unless you choose Remember API key.", "除非勾选“记住 API 密钥”，否则此密钥仅在当前会话内存中保留。")
         self.storage_status.setText(message)
 
     def _key_source_changed(self):
@@ -350,13 +587,16 @@ class ApiSettingsDialog(QDialog):
 
     def _destination_changed(self):
         self._delete_target = None
-        self.delete_key_button.setText("Delete saved key")
+        self.delete_key_button.setText(tr("Delete saved key", "删除已保存密钥"))
         self.key_source.setCurrentIndex(self.key_source.findData("session"))
         self.key.clear()
         self.remember_key.setChecked(False)
         self._invalidate_model_check()
         self._update_key_controls()
-        self.storage_status.setText("Destination changed. Enter or explicitly select a key for this address.")
+        self.storage_status.setText(tr(
+            "Destination changed. Enter or explicitly select a key for this address.",
+            "接口地址已变更，请为该地址重新输入或显式选择密钥。",
+        ))
 
     def _replace_key(self):
         self.key_source.setCurrentIndex(self.key_source.findData("session"))
@@ -367,18 +607,21 @@ class ApiSettingsDialog(QDialog):
     def _delete_saved_key(self):
         if self._delete_target:
             self._delete_target = None
-            self.delete_key_button.setText("Delete saved key")
+            self.delete_key_button.setText(tr("Delete saved key", "删除已保存密钥"))
         else:
             try:
                 config = ApiConfig(self.endpoint.text().strip(), self.model.text().strip(), self.protocol.currentData())
                 self._delete_target = credential_target(config)
             except (ApiError, SettingsError):
-                self.storage_status.setText("Choose a valid endpoint and model before deleting its saved key.")
+                self.storage_status.setText(tr(
+                    "Choose a valid endpoint and model before deleting its saved key.",
+                    "请先填写有效的接口地址和模型，再删除其已保存密钥。",
+                ))
                 return
             self.key_source.setCurrentIndex(self.key_source.findData("session"))
             self.key.clear()
             self.remember_key.setChecked(False)
-            self.delete_key_button.setText("Undo deletion")
+            self.delete_key_button.setText(tr("Undo deletion", "撤销删除"))
         self._invalidate_model_check()
         self._update_key_controls()
 
@@ -386,14 +629,17 @@ class ApiSettingsDialog(QDialog):
         if self._check_cancel is not None:
             self._check_cancel.set()
         if self._metadata_checks:
-            self.model_check_status.setText("Settings changed. Check again to verify the current key and model. No request was sent by this change.")
+            self.model_check_status.setText(tr(
+                "Settings changed. Check again to verify the current key and model. No request was sent by this change.",
+                "设置已变更，请重新校验当前密钥与模型；此次改动未发送任何请求。",
+            ))
 
     def select_protocol(self):
         self._destination_changed()
         self._invalidate_catalog()
         protocol = self.protocol.currentData()
         self.catalog_controls.setVisible(True)
-        self.load_models_button.setText("Refresh models")
+        self.load_models_button.setText(tr("Refresh models", "刷新模型列表"))
         self.model_check_button.setVisible(protocol == "gemini")
         self.model_check_status.setVisible(protocol == "gemini")
         provider = "gemini" if protocol == "gemini" else ("openai" if protocol == "responses" else "custom")
@@ -412,12 +658,12 @@ class ApiSettingsDialog(QDialog):
                 self.timeout.setValue(max(60, self.timeout.value()))
                 if self.output_tokens.value() <= 1500:
                     self.output_tokens.setValue(8192)
-                self.model.setPlaceholderText("Exact Gemini model code from Google AI Studio")
+                self.model.setPlaceholderText(tr("Exact Gemini model code from Google AI Studio", "填写 Google AI Studio 中的准确 Gemini 模型 ID"))
             elif self.endpoint.text().rstrip("/") in (GEMINI_ENDPOINT,
                     "https://api.openai.com/v1/responses", "https://api.openai.com/v1/chat/completions"):
                 self.endpoint.setText("https://api.openai.com/v1/responses" if protocol == "responses" else "https://api.openai.com/v1/chat/completions")
                 self.environment.setText("OPENAI_API_KEY")
-                self.model.setPlaceholderText("Enter the model ID from your provider")
+                self.model.setPlaceholderText(tr("Enter the model ID from your provider", "输入服务商提供的准确模型 ID"))
         self._restore_catalog()
 
     def _invalidate_catalog(self):
@@ -427,10 +673,13 @@ class ApiSettingsDialog(QDialog):
         self._next_models_page = ""
         self._seen_models_pages.clear()
         self.model_choices.clear()
-        self.model_choices.addItem("Choose a listed model…", None)
+        self.model_choices.addItem(tr("Choose a listed model…", "选择已列出的模型…"), None)
         self.model_choices.setEnabled(False)
         self.more_models_button.hide()
-        self.models_status.setText("Load model metadata using the selected key. No photos or generation request; 15-second limit. You can also enter an ID above.")
+        self.models_status.setText(tr(
+            "Load model metadata using the selected key. No photos or generation request; 15-second limit. You can also enter an ID above.",
+            "使用所选密钥拉取模型元数据（不发送照片或生成请求，最长等待 15 秒）；也可以直接在上方手动输入模型 ID。",
+        ))
 
     def _choose_model(self, index):
         model_id = self.model_choices.itemData(index)
@@ -451,10 +700,10 @@ class ApiSettingsDialog(QDialog):
             if not key:
                 raise ApiError("configuration")
         except ApiError as error:
-            self.models_status.setText(str(ModelCheckError(error)))
+            self.models_status.setText(format_ui_error(ModelCheckError(error)))
             return
         except (CredentialError, SettingsError) as error:
-            self.models_status.setText(str(error) + " No request was sent.")
+            self.models_status.setText(format_ui_error(error) + tr(" No request was sent.", " 未发送任何请求。"))
             return
         page_token = self._next_models_page if more else ""
         self._check_cancel = threading.Event()
@@ -463,7 +712,10 @@ class ApiSettingsDialog(QDialog):
         self._metadata_checks += 1
         worker.signals.done.connect(self._models_loaded)
         self._set_check_controls(False)
-        self.models_status.setText("Loading model metadata… No photos or generation request. Maximum wait: 15 seconds.")
+        self.models_status.setText(tr(
+            "Loading model metadata… No photos or generation request. Maximum wait: 15 seconds.",
+            "正在加载模型元数据… 不发送照片或生成请求，最长等待 15 秒。",
+        ))
         QThreadPool.globalInstance().start(worker)
 
     def _models_loaded(self, result, error):
@@ -471,11 +723,14 @@ class ApiSettingsDialog(QDialog):
         self._check_worker = None
         self._set_check_controls(True)
         if worker is None or worker.cancel.is_set():
-            if self.models_status.text().startswith("Loading model metadata"):
-                self.models_status.setText("Model loading cancelled. No generation request was sent.")
+            if self.models_status.text().startswith(("Loading model metadata", "正在加载模型元数据")):
+                self.models_status.setText(tr(
+                    "Model loading cancelled. No generation request was sent.",
+                    "已取消模型加载，未发送生成请求。",
+                ))
             return
         if isinstance(error, ModelCheckError):
-            self.models_status.setText(str(error))
+            self.models_status.setText(format_ui_error(error))
             return
         if isinstance(result, tuple):
             rows = [SimpleNamespace(model_id=mid, display_name=mid) for mid in result]
@@ -483,11 +738,17 @@ class ApiSettingsDialog(QDialog):
         elif isinstance(result, GeminiModelsPage):
             rows, next_page = result.models, result.next_page_token
         else:
-            self.models_status.setText('Unexpected model metadata. Keep your model ID or refresh manually.')
+            self.models_status.setText(tr(
+                'Unexpected model metadata. Keep your model ID or refresh manually.',
+                '模型元数据格式异常，请保留现有模型 ID 或手动刷新。',
+            ))
             return
         seen = self._seen_models_pages | {worker.page_token or ''}
         if next_page and next_page in seen:
-            self.models_status.setText('Unexpected repeated model page. Existing model selection is unchanged.')
+            self.models_status.setText(tr(
+                'Unexpected repeated model page. Existing model selection is unchanged.',
+                '返回了重复的模型分页，现有模型选择保持不变。',
+            ))
             return
         if not worker.page_token:
             self._catalog.clear()
@@ -501,12 +762,18 @@ class ApiSettingsDialog(QDialog):
                     [{'id': m.model_id, 'display_name': m.display_name} for m in self._catalog.values()],
                     credential_target(config))
             except (ApiError, SettingsError, CatalogError) as failure:
-                notice = str(failure)
+                notice = format_ui_error(failure)
         self._populate_catalog()
         self.more_models_button.setVisible(bool(next_page))
-        self.models_status.setText((f'{len(self._catalog)} models listed. Refreshed just now. ' if self._catalog else 'No matching models on this page. ') +
-            ('More available; use Load more. ' if next_page else '') +
-            'Listing does not verify image/schema support or quota. Use settings to apply. ' + notice)
+        sep = " " if (notice and get_language() != "zh") else ""
+        self.models_status.setText(
+            (tr(f'{len(self._catalog)} models listed. Refreshed just now. ', f'已列出 {len(self._catalog)} 个模型（刚刚刷新）。')
+             if self._catalog else tr('No matching models on this page. ', '本页无可用模型。'))
+            + (tr('More available; use Load more. ', '还有更多，可点击“加载更多”。') if next_page else '')
+            + tr('Listing does not verify image/schema support or quota. Use settings to apply.', '模型列表不代表图像/结构化输出兼容或配额充足；点击“应用设置”后生效。')
+            + (tr(' ', '') if not notice else sep)
+            + notice
+        )
 
     def _metadata_config(self):
         return (GeminiModelsConfig(self.endpoint.text().strip()) if self.protocol.currentData() == 'gemini'
@@ -516,7 +783,7 @@ class ApiSettingsDialog(QDialog):
         from .model_catalog import classify_model, is_ui_selectable_model
         selected = self.model_choices.currentData()
         self.model_choices.clear()
-        self.model_choices.addItem('Choose a listed model…', None)
+        self.model_choices.addItem(tr('Choose a listed model…', '选择已列出的模型…'), None)
         try:
             provider = infer_provider(self._metadata_config())
         except ApiError:
@@ -525,7 +792,7 @@ class ApiSettingsDialog(QDialog):
             cap = classify_model(provider, mid)
             if not is_ui_selectable_model(provider, mid):
                 continue
-            tag = 'Image analysis supported' if cap == 'supported' else 'Needs verification'
+            tag = tr('Image analysis supported', '支持图像分析') if cap == 'supported' else tr('Needs verification', '待核验')
             label = f'{mid} · {tag}'
             self.model_choices.addItem(label, mid)
             self.model_choices.setItemData(self.model_choices.count()-1, model.display_name, Qt.ItemDataRole.ToolTipRole)
@@ -545,9 +812,11 @@ class ApiSettingsDialog(QDialog):
                 self._catalog.setdefault(mid, SimpleNamespace(model_id=mid, display_name=mid))
             self._populate_catalog()
             stamp = self.catalog_store.get_last_updated(provider, scope)
-            self.models_status.setText(('Cached model list · Updated '+stamp[:19] if stamp else
-                'Models from provider documentation · Account access not checked.') +
-                ' Refresh manually using your selected key. No request was sent.')
+            self.models_status.setText(
+                (tr('Cached model list · Updated ' + stamp[:19], '缓存模型列表 · 更新于 ' + stamp[:19]) if stamp else
+                 tr('Models from provider documentation · Account access not checked.', '来自服务商文档的参考模型列表 · 未检查账户权限。'))
+                + tr(' Refresh manually using your selected key. No request was sent.', '请使用所选密钥手动刷新；当前未发送请求。')
+            )
         except (ApiError, SettingsError):
             pass
 
@@ -565,10 +834,10 @@ class ApiSettingsDialog(QDialog):
             if not key:
                 raise ApiError("configuration")
         except ApiError as error:
-            self.model_check_status.setText(str(ModelCheckError(error)))
+            self.model_check_status.setText(format_ui_error(ModelCheckError(error)))
             return
         except (CredentialError, SettingsError) as error:
-            self.model_check_status.setText(str(error) + " No request was sent.")
+            self.model_check_status.setText(format_ui_error(error) + tr(" No request was sent.", " 未发送任何请求。"))
             return
         self._check_cancel = threading.Event()
         worker = _ModelCheckWorker(config, key, self._check_cancel)
@@ -576,7 +845,10 @@ class ApiSettingsDialog(QDialog):
         self._metadata_checks += 1
         worker.signals.done.connect(self._model_checked)
         self._set_check_controls(False)
-        self.model_check_status.setText(f"Checking model metadata with Google… Maximum wait: 15 seconds. Metadata checks in this dialog: {self._metadata_checks}. No generation request.")
+        self.model_check_status.setText(tr(
+            f"Checking model metadata with Google… Maximum wait: 15 seconds. Metadata checks in this dialog: {self._metadata_checks}. No generation request.",
+            f"正在向 Google 校验模型元数据… 最长等待 15 秒。本弹窗已校验 {self._metadata_checks} 次（未发送生成请求）。",
+        ))
         QThreadPool.globalInstance().start(worker)
 
     def _set_check_controls(self, enabled):
@@ -597,12 +869,15 @@ class ApiSettingsDialog(QDialog):
         if self._check_cancel is None or self._check_cancel.is_set():
             return
         if isinstance(error, ModelCheckError):
-            text = str(error)
+            text = format_ui_error(error)
         elif isinstance(result, ModelCheckResult):
-            text = result.text()
+            text = format_model_check_result(result)
         else:
-            text = "Model check failed. No generation request was sent."
-        self.model_check_status.setText(text + f" Metadata checks in this dialog: {self._metadata_checks}.")
+            text = tr("Model check failed. No generation request was sent.", "模型校验失败，未发送生成请求。")
+        self.model_check_status.setText(text + tr(
+            f" Metadata checks in this dialog: {self._metadata_checks}.",
+            f" 本弹窗已校验 {self._metadata_checks} 次。",
+        ))
 
     def done(self, result):
         if self._check_cancel is not None:
@@ -624,26 +899,33 @@ class ApiSettingsDialog(QDialog):
             source = self.key_source.currentData()
             if source == "environment" and (not environment or not all(c.isascii() and (c.isalnum() or c == "_") for c in environment)
                                              or environment[0].isdigit()):
-                raise ValueError("Enter an environment variable name containing letters, numbers or underscores.")
+                raise ValueError(tr(
+                    "Enter an environment variable name containing letters, numbers or underscores.",
+                    "请输入仅包含英文字母、数字或下划线的环境变量名。",
+                ))
             entered_key = self.key.text() if source == "session" else ""
             if entered_key or self.remember_key.isChecked():
                 ApiCoach(config, entered_key)  # Validation only; no request.
             result = ApiSettings(config, settings, entered_key, environment, source,
                                  self.remember_settings.isChecked())
         except (ValueError, InvalidOperation, ApiError) as error:
-            QMessageBox.warning(self, "Check settings", str(error))
+            QMessageBox.warning(self, tr("Check settings", "检查设置"), format_ui_error(error))
             return
         try:
             # Only an accepted, validated settings action can alter local storage.
             if self._delete_target is not None:
                 self.credentials.delete(self._delete_target)
                 self._delete_target = None
-                self.delete_key_button.setText("Delete saved key")
+                self.delete_key_button.setText(tr("Delete saved key", "删除已保存密钥"))
             if self.remember_key.isChecked():
                 self.credentials.write(credential_target(config), entered_key)
                 result = replace(result, key_source="saved", api_key="")
             provider = infer_provider(config)
-            names = {"gemini": "Google Gemini", "openai": "OpenAI", "custom": "Custom service"}
+            names = {
+                "gemini": tr("Google Gemini", "Google Gemini"),
+                "openai": tr("OpenAI", "OpenAI"),
+                "custom": tr("Custom service", "自定义服务"),
+            }
             existing = next((c for c in self.connection_book.connections
                              if c.credential_target == credential_target(config)), None)
             conn = connection_from_settings(result, connection_id=existing.id if existing else None,
@@ -673,9 +955,15 @@ class ApiSettingsDialog(QDialog):
                             self.connection_store.clear()
                     except SettingsError as error:
                         # A read-only settings folder must not prevent session-only editing.
-                        self.result_notice = str(error) + " This connection is in use for this session only; the previous saved connection may return on restart."
+                        self.result_notice = format_ui_error(error) + tr(
+                            " This connection is in use for this session only; the previous saved connection may return on restart.",
+                            " 此连接仅在当前会话内生效；重启后可能会恢复先前保存的连接。",
+                        )
         except (CredentialError, SettingsError) as error:
-            self.storage_status.setText(str(error) + " Your entries are still here. A completed key action may already have taken effect. You can use a session key with both Remember options off, or cancel and keep editing.")
+            self.storage_status.setText(format_ui_error(error) + tr(
+                " Your entries are still here. A completed key action may already have taken effect. You can use a session key with both Remember options off, or cancel and keep editing.",
+                " 您输入的内容仍保留在此（已完成的密钥操作可能已生效）。可关闭两个“记住”选项以仅在当前会话使用密钥，或点击取消继续编辑。",
+            ))
             return
         self.result_book = self.connection_book
         self.result_session_only_ids = frozenset(self._session_only_ids)
@@ -685,57 +973,99 @@ class ApiSettingsDialog(QDialog):
 
 def budget_text(budget: SessionBudget) -> str:
     cost = budget.known_cost_usd
-    known = "Unknown" if cost is None else f"${cost:.6f} (configured rates)"
-    allocation = "Unknown" if budget.allocated_usd is None else f"${budget.allocated_usd:.6f}"
-    cap = "off" if budget.budget_usd is None else f"${budget.budget_usd:.4f}"
-    reserve = "not configured" if budget.reserve_usd is None else f"${budget.reserve_usd:.4f}"
-    return (f"API attempts: {budget.attempts}/{budget.call_limit} · In flight: {budget.in_flight} (this app session)\n"
-            f"Cost: {known} · Reserved / allocated: {allocation}\n"
-            f"USD allocation cap: {cap} · Next attempt reserve: {reserve}\n"
-            f"Requests with unknown cost: {budget.unresolved} (including successful requests without pricing).\n"
-            "Failed requests may still be charged.")
+    known = tr("Unknown", "未知") if cost is None else tr(f"${cost:.6f} (configured rates)", f"${cost:.6f}（按已配置单价）")
+    allocation = tr("Unknown", "未知") if budget.allocated_usd is None else f"${budget.allocated_usd:.6f}"
+    cap = tr("off", "未开启") if budget.budget_usd is None else f"${budget.budget_usd:.4f}"
+    reserve = tr("not configured", "未配置") if budget.reserve_usd is None else f"${budget.reserve_usd:.4f}"
+    return tr(
+        f"API attempts: {budget.attempts}/{budget.call_limit} · In flight: {budget.in_flight} (this app session)\n"
+        f"Cost: {known} · Reserved / allocated: {allocation}\n"
+        f"USD allocation cap: {cap} · Next attempt reserve: {reserve}\n"
+        f"Requests with unknown cost: {budget.unresolved} (including successful requests without pricing).\n"
+        "Failed requests may still be charged.",
+        f"API 请求次数：{budget.attempts}/{budget.call_limit} · 进行中：{budget.in_flight}（当前应用会话）\n"
+        f"费用：{known} · 预留 / 已分配：{allocation}\n"
+        f"美元预算上限：{cap} · 下次请求预留：{reserve}\n"
+        f"未知费用请求数：{budget.unresolved}（含未配置单价的成功请求）。\n"
+        "失败的请求仍可能由服务商计费。",
+    )
 
 
 class TextProbeReviewDialog(QDialog):
     """One disclosed generation attempt, independent of photos and edit state."""
     def __init__(self, parent, config, budget):
         super().__init__(parent)
-        self.setWindowTitle("Review one text-only Gemini test")
-        self.resize(680, 580)
+        self.setObjectName("textProbeReviewDialog")
+        self.setWindowTitle(tr("Review one text-only Gemini test", "审阅单次 Gemini 纯文本测试"))
+        self.setAccessibleName(self.windowTitle())
+        screen = self.screen()
+        available = screen.availableGeometry() if screen is not None else None
+        if available is not None:
+            self.resize(min(680, max(400, available.width() - 40)), min(580, max(300, available.height() - 60)))
+        else:
+            self.resize(680, 580)
         layout = QVBoxLayout(self)
-        heading = QLabel(f"Send to: {request_endpoint(config)}\nModel: {config.model}\n"
-                         f"Timeout: {config.timeout_seconds:g}s · Maximum output tokens: {config.max_output_tokens}")
+        heading = QLabel(tr(
+            f"Send to: {request_endpoint(config)}\nModel: {config.model}\n"
+            f"Timeout: {config.timeout_seconds:g}s · Maximum output tokens: {config.max_output_tokens}",
+            f"发送目标：{request_endpoint(config)}\n模型：{config.model}\n"
+            f"超时：{config.timeout_seconds:g} 秒 · 最大输出 Token 数：{config.max_output_tokens}",
+        ))
         heading.setTextFormat(Qt.TextFormat.PlainText)
         heading.setWordWrap(True)
         layout.addWidget(heading)
-        description = QLabel("Send the fixed text below to test content generation. This uses one shared API attempt and may incur charges. No photo, goal, question, edit history or JSON feedback schema is sent. Provider thinking defaults are unchanged. Nothing sends until you confirm.")
+        description = QLabel(tr(
+            "Send the fixed text below to test content generation. This uses one shared API attempt and may incur charges. No photo, goal, question, edit history or JSON feedback schema is sent. Provider thinking defaults are unchanged. Nothing sends until you confirm.",
+            "将发送下方固定测试文本以验证生成能力。这会占用 1 次共享 API 请求配额并可能产生费用；不会发送任何照片、编辑目标、提问、编辑历史或 JSON 反馈结构。确认前不会发送任何数据。",
+        ))
         description.setWordWrap(True)
         layout.addWidget(description)
         self.payload = QTextEdit()
         self.payload.setReadOnly(True)
+        self.payload.setTabChangesFocus(True)
+        self.payload.setAccessibleName(tr("Fixed text probe payload", "纯文本测试请求载荷"))
         self.payload.setPlainText(json.dumps(build_text_probe_payload(config), indent=2))
         layout.addWidget(self.payload, 1)
         costs = QLabel(budget_text(budget))
         costs.setWordWrap(True)
         layout.addWidget(costs)
-        note = QLabel("Success means this text-only request completed. Photo analysis still needs separate verification. Failed or cancelled requests may be charged; no automatic retries.")
+        note = QLabel(tr(
+            "Success means this text-only request completed. Photo analysis still needs separate verification. Failed or cancelled requests may be charged; no automatic retries.",
+            "成功仅表示纯文本接口可通，照片图像分析仍需单独测试。失败或取消的请求仍可能计费，程序绝不自动重试。",
+        ))
         note.setWordWrap(True)
         layout.addWidget(note)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Send text test · may incur charges")
+        self.send_button = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        self.send_button.setText(tr("Send text test · may incur charges", "发送文本测试（可能产生费用）"))
+        self.send_button.setAccessibleName(tr("Send text test", "发送纯文本测试"))
+        cancel_btn = self.cancel_button = buttons.button(QDialogButtonBox.StandardButton.Cancel)
+        if cancel_btn is not None:
+            cancel_btn.setText(tr("Cancel", "取消"))
+            cancel_btn.setAccessibleName(tr("Cancel text test", "取消文本测试"))
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+        _set_tab_chain((self.payload, self.send_button, self.cancel_button))
 
 
 class SendReviewDialog(QDialog):
     def __init__(self, parent, request, config, budget):
         super().__init__(parent)
-        self.setWindowTitle("Ask coach")
-        available = self.screen().availableGeometry()
-        self.resize(min(600, available.width() - 40), min(540, available.height() - 60))
+        self.setObjectName("sendReviewDialog")
+        self.setWindowTitle(tr("Ask coach", "咨询 AI 教练"))
+        self.setAccessibleName(self.windowTitle())
+        screen = self.screen()
+        available = screen.availableGeometry() if screen is not None else None
+        if available is not None:
+            self.resize(min(600, max(380, available.width() - 40)), min(540, max(280, available.height() - 60)))
+        else:
+            self.resize(600, 540)
         outer = QVBoxLayout(self)
+        outer.setContentsMargins(10, 8, 10, 8)
+        outer.setSpacing(6)
         self.body_scroll = QScrollArea()
+        self.body_scroll.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.body_scroll.setWidgetResizable(True)
         self.body_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
         self.body_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
@@ -743,29 +1073,55 @@ class SendReviewDialog(QDialog):
         content = QWidget()
         layout = QVBoxLayout(content)
         layout.setContentsMargins(0, 0, 6, 0)
+        layout.setSpacing(5)
         layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         self.body_scroll.setWidget(content)
         outer.addWidget(self.body_scroll, 1)
         overview = QHBoxLayout()
         text_column = QVBoxLayout()
+        text_column.setSpacing(4)
         overview.addLayout(text_column, 1)
         layout.addLayout(overview)
-        for title, value in (("Question", request.question or "Analyze my current edit."),
-                             ("Goal", request.goal or "No style goal specified.")):
+        self.question_view = None
+        self.goal_view = None
+        for kind, title, value in (
+            ("question", tr("Question", "提问"), request.question or tr("Analyze my current edit.", "分析我当前的编辑效果。")),
+            ("goal", tr("Goal", "编辑目标"), request.goal or tr("No style goal specified.", "未指定风格目标。")),
+        ):
             text_column.addWidget(QLabel(title))
             text = QTextEdit()
             text.setReadOnly(True)
+            text.setTabChangesFocus(True)
+            text.setAccessibleName(title)
             text.setPlainText(value)
-            text.setFixedHeight(64 if title == "Question" else 44)
+            text.setFixedHeight(52 if kind == "question" else 36)
             text_column.addWidget(text)
+            if kind == "question":
+                self.question_view = text
+            else:
+                self.goal_view = text
         current = QLabel()
         current.setAlignment(Qt.AlignmentFlag.AlignCenter)
         pixels = request.current_preview
         h, w, _ = pixels.shape
         image = QImage(pixels.data, w, h, pixels.strides[0], QImage.Format.Format_RGB888).copy()
         image.setColorSpace(QColorSpace(QColorSpace.NamedColorSpace.SRgb))
-        current.setPixmap(QPixmap.fromImage(image).scaled(160, 120, Qt.AspectRatioMode.KeepAspectRatio,
-                                                        Qt.TransformationMode.SmoothTransformation))
+        scaled_pix = QPixmap.fromImage(image).scaled(
+            144, 104, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
+        )
+        roi = getattr(request, "roi", None)
+        if isinstance(roi, (list, tuple)) and len(roi) == 4:
+            painter = QPainter(scaled_pix)
+            pw, ph = scaled_pix.width(), scaled_pix.height()
+            rx0 = roi[0] * pw
+            ry0 = roi[1] * ph
+            rw = max(2.0, (roi[2] - roi[0]) * pw)
+            rh = max(2.0, (roi[3] - roi[1]) * ph)
+            painter.fillRect(QRectF(rx0, ry0, rw, rh), QColor(80, 225, 255, 32))
+            painter.setPen(QPen(QColor(80, 225, 255, 240), 1.5))
+            painter.drawRect(QRectF(rx0, ry0, rw, rh))
+            painter.end()
+        current.setPixmap(scaled_pix)
         current.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         overview.addWidget(current)
         follow_up = getattr(request, "follow_up", None)
@@ -779,13 +1135,60 @@ class SendReviewDialog(QDialog):
             deltas_n = len(follow_up.get("parameter_deltas") or ())
             undo_n = int(follow_up.get("undo_count", 0) or 0)
             self.follow_up_note.setText(
-                f"Follow-up review: compares prior advice (v{prior_v}) with current edit (v{request.state_version}), "
-                f"including {deltas_n} parameter delta(s) and {undo_n} undo step(s)."
+                tr(
+                    f"Follow-up review: compares prior advice (v{prior_v}) with current edit (v{request.state_version}), "
+                    f"including {deltas_n} parameter delta(s) and {undo_n} undo step(s).",
+                    f"效果复盘：对比上一轮建议 (v{prior_v}) 与当前编辑 (v{request.state_version})，"
+                    f"包含 {deltas_n} 项参数变化与 {undo_n} 次撤销。",
+                )
             )
         else:
             self.follow_up_note.hide()
         layout.addWidget(self.follow_up_note)
-        self.include_before = QCheckBox("Also send the before preview")
+        self.roi_note = QLabel()
+        self.roi_note.setTextFormat(Qt.TextFormat.PlainText)
+        self.roi_note.setWordWrap(True)
+        self.roi_note.setStyleSheet("color:#80e1ff;")
+        if isinstance(roi, (list, tuple)) and len(roi) == 4:
+            pct_w = max(1, round((roi[2] - roi[0]) * 100))
+            pct_h = max(1, round((roi[3] - roi[1]) * 100))
+            self.roi_note.setText(
+                tr(
+                    f"Selected region: normalized box [{roi[0]:.2f}, {roi[1]:.2f}, {roi[2]:.2f}, {roi[3]:.2f}] ({pct_w}%×{pct_h}% of current preview).",
+                    f"已选关注区域：归一化坐标 [{roi[0]:.2f}, {roi[1]:.2f}, {roi[2]:.2f}, {roi[3]:.2f}]（占当前预览 {pct_w}%×{pct_h}%）。",
+                )
+            )
+        else:
+            self.roi_note.hide()
+        layout.addWidget(self.roi_note)
+        cand_ref = getattr(request, "candidate_refinement", None)
+        self.candidate_refinement_note = QLabel()
+        self.candidate_refinement_note.setTextFormat(Qt.TextFormat.PlainText)
+        self.candidate_refinement_note.setWordWrap(True)
+        self.candidate_refinement_note.setStyleSheet("color:#ffd48a;")
+        if isinstance(cand_ref, dict):
+            from .coach_actions import CANDIDATE_STEER_LABELS
+
+            steer_id = str(cand_ref.get("steer_id") or "")
+            steer_pair = CANDIDATE_STEER_LABELS.get(steer_id, (steer_id, steer_id))
+            t_idx = cand_ref.get("trial_index")
+            trial_en = f"Trial #{t_idx}" if type(t_idx) is int else "selected candidate"
+            trial_zh = f"试调 #{t_idx}" if type(t_idx) is int else "所选候选"
+            subset_en = " (checked subset)" if cand_ref.get("selected_subset_only") else ""
+            subset_zh = "（已勾选子集）" if cand_ref.get("selected_subset_only") else ""
+            self.candidate_refinement_note.setText(
+                tr(
+                    f"Candidate steering ({trial_en}{subset_en}): '{steer_pair[0]}'. "
+                    "The candidate snapshot is uncommitted; live edits remain unchanged until you click Apply.",
+                    f"候选定向微调（{trial_zh}{subset_zh}）：「{steer_pair[1]}」。"
+                    "该候选快照尚未提交；在你明确点击应用前，当前编辑不会被修改。",
+                )
+            )
+        else:
+            self.candidate_refinement_note.hide()
+        layout.addWidget(self.candidate_refinement_note)
+        self.include_before = QCheckBox(tr("Also send the before preview", "同时发送调整前预览图"))
+        self.include_before.setAccessibleName(self.include_before.text())
         self.include_before.setChecked(True)
         layout.addWidget(self.include_before)
         agent_row = QHBoxLayout()
@@ -802,22 +1205,33 @@ class SendReviewDialog(QDialog):
         mode_row = QHBoxLayout()
         mode_row.addWidget(QLabel(tr("Mode", "模式")))
         self.retouch_mode = QComboBox()
+        self.retouch_mode.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.retouch_mode.setMinimumContentsLength(12)
+        self.retouch_mode.setAccessibleName(tr("Coach workflow mode", "教练工作模式"))
         self.retouch_mode.addItem(tr("Full retouch (multi-pass look)", "完整出片（多轮看图精修）"), "full_retouch")
         self.retouch_mode.addItem(tr("Teaching coach (single step)", "教学微调（单步指导）"), "coach")
         self.retouch_mode.setEnabled(tools_supported)
         mode_row.addWidget(self.retouch_mode, 1)
         layout.addLayout(mode_row)
         self.agent_loop_enabled = QCheckBox(tr("Multi-step agent loop", "多轮看图工具循环"))
+        self.agent_loop_enabled.setAccessibleName(self.agent_loop_enabled.text())
         self.agent_loop_enabled.setToolTip(
-            "Allow active 100% crop inspection, color/sensor diagnostics, and visual trial self-check within the selected turn budget."
+            tr(
+                "Allow active 100% crop inspection, color/sensor diagnostics, and visual trial self-check within the selected turn budget.",
+                "允许在所选轮次上限内主动查验 100% 原生局部裁剪、色彩与传感器高光余量，并执行试调视觉自检。",
+            )
             if tools_supported
-            else "Single-turn mode only: this local model does not support multi-step agent tool calls."
+            else tr(
+                "Single-turn mode only: this local model does not support multi-step agent tool calls.",
+                "仅支持单轮模式：当前本地模型不支持多轮智能体工具调用。",
+            )
         )
         self.agent_loop_enabled.setChecked(tools_supported)
         self.agent_loop_enabled.setEnabled(tools_supported)
         agent_row.addWidget(self.agent_loop_enabled, 1)
         agent_row.addWidget(QLabel(tr("Max turns", "最大轮次")))
         self.agent_max_turns = QSpinBox()
+        self.agent_max_turns.setAccessibleName(tr("Maximum agent turns", "最大轮次"))
         self.agent_max_turns.setRange(1, 12 if tools_supported else 1)
         default_turns = 1
         if tools_supported:
@@ -845,13 +1259,27 @@ class SendReviewDialog(QDialog):
                 self.agent_max_turns.setEnabled(loop_active)
             if self.retouch_mode.isEnabled() != loop_active:
                 self.retouch_mode.setEnabled(loop_active)
-            turn_note = f"Up to {turns} turns" if turns > 1 else "Single-shot"
+            turn_note = (
+                tr(f"Up to {turns} turns", f"最多 {turns} 轮")
+                if turns > 1
+                else tr("Single-shot", "单轮分析")
+            )
             if config.protocol == "ollama":
-                out_note = "Unlimited output" if config.max_output_tokens <= 0 else f"Max {config.max_output_tokens} tok"
-                line2 = f"Local · No API charges · Attempts: {budget.attempts}"
+                out_note = (
+                    tr("Unlimited output", "不限输出")
+                    if config.max_output_tokens <= 0
+                    else tr(f"Max {config.max_output_tokens} tok", f"上限 {config.max_output_tokens} tok")
+                )
+                line2 = tr(
+                    f"Local · No API charges · Attempts: {budget.attempts}",
+                    f"本机运行 · 无 API 费用 · 已请求 {budget.attempts} 次",
+                )
                 line3 = f"{turn_note} · {out_note}"
             else:
-                line2 = f"May incur charges · Attempts: {budget.attempts}/{budget.call_limit}"
+                line2 = tr(
+                    f"May incur charges · Attempts: {budget.attempts}/{budget.call_limit}",
+                    f"可能产生费用 · 已请求 {budget.attempts}/{budget.call_limit} 次",
+                )
                 line3 = turn_note
             self._summary_label.setText(f"{config.model} · {urlsplit(config.endpoint).hostname}\n{line2}\n{line3}")
 
@@ -859,35 +1287,58 @@ class SendReviewDialog(QDialog):
         self.agent_loop_enabled.toggled.connect(lambda *_: _refresh_summary())
         self.agent_max_turns.valueChanged.connect(lambda *_: _refresh_summary())
         _refresh_summary()
-        disclosure = QLabel("Sends selected small previews, editing parameters, recent edits, goal and question. No RAW, source path or EXIF/GPS.")
+        disclosure = QLabel(
+            tr(
+                "Sends selected small previews, editing parameters, recent edits, goal and question. No RAW, source path or EXIF/GPS.",
+                "仅发送所选缩小预览图、调色参数、近期编辑记录、编辑目标与提问，不包含 RAW 原片、源文件路径或 EXIF/GPS 信息。",
+            )
+        )
         disclosure.setWordWrap(True)
         layout.addWidget(disclosure)
-        self.skip_session = QCheckBox("Don't ask again for this session")
-        self.skip_session.setToolTip("Future clicks on Send to coach use this preview selection. Connection/model changes or restarting restore confirmation. Restore it anytime in Usage.")
+        self.skip_session = QCheckBox(tr("Don't ask again for this session", "本次会话不再提示确认"))
+        self.skip_session.setAccessibleName(self.skip_session.text())
+        self.skip_session.setToolTip(
+            tr(
+                "Future clicks on Send to coach use this preview selection. Connection/model changes or restarting restore confirmation. Restore it anytime in Usage.",
+                "本次会话后续点击分析将沿用此预览发送选项；切换连接/模型或重启后恢复确认，也可随时在“用量与诊断”中恢复。",
+            )
+        )
         layout.addWidget(self.skip_session)
-        self.details_button = QPushButton("Details")
+        self.details_button = QPushButton(tr("Details", "查看发送详情"))
+        self.details_button.setAccessibleName(tr("Toggle send payload details", "展开或收起发送详情"))
         self.details_button.setCheckable(True)
         self.details_button.setAutoDefault(False)
         self.details_button.setDefault(False)
         layout.addWidget(self.details_button)
         self.details = QScrollArea()
+        self.details.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.details.setWidgetResizable(True)
         self.details.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
         self.details.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.details.setFixedHeight(190)
         detail_content = QWidget()
         detail_layout = QVBoxLayout(detail_content)
-        heading = QLabel(f"Send to: {request_endpoint(config)}\nModel: {config.model} · State v{request.state_version} · Timeout {config.timeout_seconds:g}s\n"
-                         "Current edit is sent even when the editor is displaying the baseline.")
+        heading = QLabel(
+            tr(
+                f"Send to: {request_endpoint(config)}\nModel: {config.model} · State v{request.state_version} · Timeout {config.timeout_seconds:g}s\n"
+                "Current edit is sent even when the editor is displaying the baseline.",
+                f"发送目标：{request_endpoint(config)}\n模型：{config.model} · 状态 v{request.state_version} · 超时 {config.timeout_seconds:g}s\n"
+                "即使画布当前显示原片基准，发送的仍是当前编辑效果。",
+            )
+        )
         heading.setTextFormat(Qt.TextFormat.PlainText)
         heading.setWordWrap(True)
         detail_layout.addWidget(heading)
         row = QHBoxLayout()
         self.before_label = None
-        for name, pixels in ((f"Before · v{request.before_state_version}", request.before_preview),
-                             (f"Current · v{request.state_version}", request.current_preview)):
+        self._before_title_label = None
+        for name, pixels in (
+            (tr(f"Before · v{request.before_state_version}", f"调整前 · v{request.before_state_version}"), request.before_preview),
+            (tr(f"Current · v{request.state_version}", f"当前 · v{request.state_version}"), request.current_preview),
+        ):
             column = QVBoxLayout()
-            column.addWidget(QLabel(name))
+            title_lbl = QLabel(name)
+            column.addWidget(title_lbl)
             label = QLabel()
             label.setAlignment(Qt.AlignmentFlag.AlignCenter)
             h, w, _ = pixels.shape
@@ -899,9 +1350,12 @@ class SendReviewDialog(QDialog):
             row.addLayout(column)
             if self.before_label is None:
                 self.before_label = label
+                self._before_title_label = title_lbl
         detail_layout.addLayout(row)
         self.context = QTextEdit()
         self.context.setReadOnly(True)
+        self.context.setTabChangesFocus(True)
+        self.context.setAccessibleName(tr("Outgoing request context and instructions", "待发送请求上下文与指令"))
         self.context.setMinimumHeight(180)
         detail_layout.addWidget(self.context)
         self.request = request
@@ -909,9 +1363,14 @@ class SendReviewDialog(QDialog):
         self.retouch_mode.currentIndexChanged.connect(lambda *_: self.update_context())
         self.agent_loop_enabled.toggled.connect(lambda *_: self.update_context())
         self.update_context()
-        disclosure = QLabel("Only selected reduced sRGB previews and the editing information shown above are sent, with photography-coach instructions. No RAW file (.ARW / .NEF), source path or source EXIF/GPS is attached. Review your own goal/question text for private details. Small previews cannot establish noise, sharpness or RAW highlight recoverability. Provider retention rules still apply; store=false is requested where supported.")
-        disclosure.setWordWrap(True)
-        detail_layout.addWidget(disclosure)
+        detail_disclosure = QLabel(
+            tr(
+                "Only selected reduced sRGB previews and the editing information shown above are sent, with photography-coach instructions. No RAW file (.ARW / .NEF), source path or source EXIF/GPS is attached. Review your own goal/question text for private details. Small previews cannot establish noise, sharpness or RAW highlight recoverability. Provider retention rules still apply; store=false is requested where supported.",
+                "仅发送所选缩小 sRGB 预览图、上方显示的编辑上下文与修图教练系统指令，不附带 RAW 文件（.ARW / .NEF）、源路径或 EXIF/GPS 信息。请自行检查编辑目标与提问中是否包含敏感文本。缩略图不能用于判断噪点、锐度或 RAW 高光恢复余量；服务商保留策略仍适用，支持时将请求 store=false。",
+            )
+        )
+        detail_disclosure.setWordWrap(True)
+        detail_layout.addWidget(detail_disclosure)
         costs = QLabel(budget_text(budget))
         costs.setWordWrap(True)
         detail_layout.addWidget(costs)
@@ -919,19 +1378,48 @@ class SendReviewDialog(QDialog):
         self.details.hide()
         layout.addWidget(self.details)
         layout.addStretch(1)
-        self.details_button.toggled.connect(self.details.setVisible)
-        self.details_button.toggled.connect(lambda expanded: self.details_button.setText("Hide details" if expanded else "Details"))
+        self.details_button.toggled.connect(self._toggle_details)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-        send_button = buttons.button(QDialogButtonBox.StandardButton.Ok)
-        send_button.setText("Send")
+        send_button = self.send_button = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        send_button.setText(tr("Send", "发送"))
+        send_button.setAccessibleName(tr("Send analysis request", "发送分析请求"))
         send_button.setDefault(True)
         send_button.setAutoDefault(True)
-        cancel_button = buttons.button(QDialogButtonBox.StandardButton.Cancel)
+        cancel_button = self.cancel_button = buttons.button(QDialogButtonBox.StandardButton.Cancel)
         if cancel_button is not None:
+            cancel_button.setText(tr("Cancel", "取消"))
+            cancel_button.setAccessibleName(tr("Cancel analysis request", "取消分析请求"))
             cancel_button.setAutoDefault(False)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         outer.addWidget(buttons)
+        _set_tab_chain(
+            (
+                self.question_view,
+                self.goal_view,
+                self.include_before,
+                self.retouch_mode,
+                self.agent_loop_enabled,
+                self.agent_max_turns,
+                self.skip_session,
+                self.details_button,
+                self.context,
+                self.send_button,
+                self.cancel_button,
+            )
+        )
+
+    def _reveal_details(self) -> None:
+        if self.details.isVisible():
+            self.body_scroll.ensureWidgetVisible(self.details, 0, 12)
+
+    def _toggle_details(self, expanded: bool) -> None:
+        self.details.setVisible(expanded)
+        self.details_button.setText(tr("Hide details", "收起发送详情") if expanded else tr("Details", "查看发送详情"))
+        if expanded:
+            QTimer.singleShot(0, self, self._reveal_details)
+        else:
+            self.body_scroll.verticalScrollBar().setValue(0)
 
     def selected_max_turns(self) -> int:
         if not getattr(self, "_tools_supported", True):
@@ -946,6 +1434,9 @@ class SendReviewDialog(QDialog):
     def update_context(self):
         include = self.include_before.isChecked()
         self.before_label.setVisible(include)
+        if self._before_title_label is not None:
+            self._before_title_label.setVisible(include)
         instructions = RETOUCH_AGENT_INSTRUCTIONS if self.selected_retouch_mode() == "full_retouch" else COACH_INSTRUCTIONS
+        header = tr("\n\nPhotography coach instructions:\n", "\n\n修图教练系统指令（实际发送原文）：\n")
         self.context.setPlainText(json.dumps(request_context(self.request, include_before=include), indent=2, ensure_ascii=False)
-                                  + "\n\nPhotography coach instructions:\n" + instructions)
+                                  + header + instructions)

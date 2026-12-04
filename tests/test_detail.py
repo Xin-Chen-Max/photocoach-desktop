@@ -196,7 +196,7 @@ def test_heavy_detail_strip_and_roi_zero_lsb_equivalence_8bit_and_16bit():
     full_float = render_photo(linear, values)
     full_u8 = quantize_srgb(full_float, bits=8)
 
-    # ROI crosses both y=128 (render_region strip) and y=256 (apply_detail chunk) boundaries
+    # ROI crosses the y=128 geometry coordinate span and y=256 apply_detail chunk boundary
     full_size = (full_u8.shape[1], full_u8.shape[0])
     rect = (40, 96, min(260, full_u8.shape[1]), min(280, full_u8.shape[0]))
     assert rect[1] < 128 < rect[3] and rect[1] < 256 < rect[3]

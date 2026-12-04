@@ -305,6 +305,20 @@ def test_agent_instructions_strip_v1_single_shot_prohibitions_and_specify_schema
     assert "propose_and_preview_trial" in api.AGENT_INSTRUCTIONS
     for key in (*api.FEEDBACK_FIELDS, "actions", "workflow"):
         assert key in api.AGENT_INSTRUCTIONS
+    assert "user-controlled UI operations rather than Coach actions" in api.COACH_INSTRUCTIONS
+    assert "Export (" in api.COACH_INSTRUCTIONS and "Split Wipe" in api.COACH_INSTRUCTIONS
+    for marker in (
+        "Edit -> Presets",
+        "Warm Film",
+        "Crisp Editorial",
+        "Muted Matte",
+        "High-Contrast B&W",
+        "Cool Twilight",
+        "photocoach-preset-bundle",
+        "Apply WB",
+        "Apply masks",
+    ):
+        assert marker in api.COACH_INSTRUCTIONS and marker in api.AGENT_INSTRUCTIONS
 
 
 def test_parse_tool_turn_response_strips_markdown_json_fences(coach_request):
@@ -374,3 +388,427 @@ def test_lifted_output_token_limits_and_ollama_unlimited_mode():
     ):
         with pytest.raises(api.ApiError):
             api.ApiConfig(ep, mdl, cloud_proto, 60, 0)
+
+
+def _proto_config(protocol: str) -> api.ApiConfig:
+    if protocol == "ollama":
+        return api.ApiConfig("http://127.0.0.1:11435/api/chat", "qwen3.6:27b", "ollama", 300, 4096)
+    if protocol == "gemini":
+        return api.ApiConfig(api.GEMINI_ENDPOINT, "gemini-3.5-flash", "gemini")
+    if protocol == "responses":
+        return api.ApiConfig("https://api.openai.com/v1/responses", "gpt-4o", "responses")
+    return api.ApiConfig("https://api.openai.com/v1/chat/completions", "gpt-4o", "chat_completions")
+
+
+def _wrap_text_body(protocol: str, text: str) -> bytes:
+    if protocol == "ollama":
+        return json.dumps({
+            "done": True, "done_reason": "stop",
+            "message": {"role": "assistant", "content": text},
+            "prompt_eval_count": 20, "eval_count": 40,
+        }).encode()
+    if protocol == "gemini":
+        return json.dumps({
+            "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": text}]}}],
+            "usageMetadata": {"promptTokenCount": 20, "candidatesTokenCount": 40},
+        }).encode()
+    if protocol == "responses":
+        return json.dumps({
+            "status": "completed",
+            "output": [{"type": "message", "status": "completed", "content": [{"type": "output_text", "text": text}]}],
+            "usage": {"input_tokens": 20, "output_tokens": 40},
+        }).encode()
+    return json.dumps({
+        "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": text}}],
+        "usage": {"prompt_tokens": 20, "completion_tokens": 40},
+    }).encode()
+
+
+@pytest.mark.parametrize("protocol", ["ollama", "gemini", "responses", "chat_completions"])
+@pytest.mark.parametrize("wrapper", ["single_think", "multi_think", "single_line_bom_fence", "ws_before_bom", "multiline_fence"])
+def test_extract_json_text_and_single_shot_recovery_across_all_four_protocols(coach_request, agent_workflow, protocol, wrapper):
+    cfg = _proto_config(protocol)
+    doc = {field: "Observed balanced midtones." for field in api.FEEDBACK_FIELDS}
+    doc["actions"] = []
+    doc["workflow"] = agent_workflow
+    raw_json = json.dumps(doc, ensure_ascii=False)
+    if wrapper == "single_think":
+        text = f"<think>inspecting exposure</think>\n{raw_json}"
+    elif wrapper == "multi_think":
+        text = f"<think>pass 1</think>\n<think>pass 2</think> {raw_json}"
+    elif wrapper == "single_line_bom_fence":
+        text = f"\ufeff```json {raw_json} ```"
+    elif wrapper == "ws_before_bom":
+        text = f"  \ufeff{raw_json}"
+    else:
+        text = f"<think>done</think>\n```json\n{raw_json}\n```"
+    body = _wrap_text_body(protocol, text)
+    single = api.ApiCoach(cfg, "" if protocol == "ollama" else "fake-key", lambda *a: (200, body)).analyze(coach_request)
+    assert single.feedback.main_change == "Observed balanced midtones."
+    turn = api.parse_tool_turn_response(cfg, coach_request, body, allow_tools=False, require_schema=True)
+    assert turn.final_feedback is not None and turn.final_feedback.agent_plan is not None
+
+
+@pytest.mark.parametrize("protocol", ["ollama", "gemini", "responses", "chat_completions"])
+@pytest.mark.parametrize("bad_kind", ["unclosed_think", "trailing_prose", "leading_prose_fence", "duplicate_key", "nan_val", "oversized_field"])
+def test_malformed_json_wrappers_rejected_with_cloud_zero_leakage(coach_request, agent_workflow, protocol, bad_kind):
+    cfg = _proto_config(protocol)
+    doc = {field: "Valid line." for field in api.FEEDBACK_FIELDS}
+    doc["actions"] = []
+    doc["workflow"] = agent_workflow
+    raw = json.dumps(doc)
+    if bad_kind == "unclosed_think":
+        text = f"<think>never closed {raw}"
+    elif bad_kind == "trailing_prose":
+        text = f"```json\n{raw}\n```\nHope this helps!"
+    elif bad_kind == "leading_prose_fence":
+        text = f"Here is the JSON:\n```json\n{raw}\n```"
+    elif bad_kind == "duplicate_key":
+        text = '{"answer":"a","answer":"b"}'
+    elif bad_kind == "nan_val":
+        text = raw.replace('"Valid line."', "NaN", 1)
+    else:
+        bad_doc = {**doc, "answer": "z" * (api.MAX_FEEDBACK_FIELD_CHARS + 1)}
+        text = json.dumps(bad_doc)
+    body = _wrap_text_body(protocol, text)
+    with pytest.raises(api.ApiError) as single_err:
+        api._parse_response(cfg, coach_request, body)
+    assert single_err.value.code == "invalid_response"
+    with pytest.raises(api.ApiError) as turn_err:
+        api.parse_tool_turn_response(cfg, coach_request, body, allow_tools=False, require_schema=True)
+    assert turn_err.value.code == "invalid_response"
+    if protocol == "ollama":
+        assert single_err.value.local_detail != "" and turn_err.value.local_detail != ""
+    else:
+        assert single_err.value.local_detail == "" and turn_err.value.local_detail == ""
+
+
+@pytest.mark.parametrize("protocol", ["ollama", "gemini", "responses", "chat_completions"])
+def test_output_limit_truncation_mapped_consistently_across_all_four_protocols(coach_request, protocol):
+    cfg = _proto_config(protocol)
+    if protocol == "ollama":
+        body = json.dumps({"done": True, "done_reason": "length", "message": {"role": "assistant", "content": '{"answer":"'}, "eval_count": 4096}).encode()
+    elif protocol == "gemini":
+        body = json.dumps({"candidates": [{"finishReason": "MAX_TOKENS", "content": {"parts": [{"text": '{"answer":"'}]}}]}).encode()
+    elif protocol == "responses":
+        body = json.dumps({"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}, "output": []}).encode()
+    else:
+        body = json.dumps({"choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": '{"answer":"'}}]}).encode()
+    with pytest.raises(api.ApiError) as e1:
+        api._parse_response(cfg, coach_request, body)
+    assert e1.value.code == "output_limit"
+    if protocol != "ollama":
+        assert e1.value.local_detail == ""
+    for allow_tools in (True, False):
+        for req_schema in (True, False):
+            with pytest.raises(api.ApiError) as e2:
+                api.parse_tool_turn_response(cfg, coach_request, body, allow_tools=allow_tools, require_schema=req_schema)
+            assert e2.value.code == "output_limit"
+            if protocol != "ollama":
+                assert e2.value.local_detail == ""
+    if protocol == "responses":
+        incomplete_no_details = json.dumps({"status": "incomplete", "output": []}).encode()
+        with pytest.raises(api.ApiError) as e_inc:
+            api.parse_tool_turn_response(cfg, coach_request, incomplete_no_details, allow_tools=True, require_schema=True)
+        assert e_inc.value.code == "invalid_response" and e_inc.value.local_detail == ""
+    if protocol == "chat_completions":
+        no_msg_len = json.dumps({"choices": [{"finish_reason": "length"}]}).encode()
+        with pytest.raises(api.ApiError) as e_len1:
+            api._parse_response(cfg, coach_request, no_msg_len)
+        with pytest.raises(api.ApiError) as e_len2:
+            api.parse_tool_turn_response(cfg, coach_request, no_msg_len, allow_tools=True)
+        assert e_len1.value.code == "output_limit" and e_len2.value.code == "output_limit"
+
+
+@pytest.mark.parametrize("protocol", ["ollama", "responses", "chat_completions"])
+def test_parse_tool_turn_response_empty_and_malformed_tool_arguments_fuzz(coach_request, protocol):
+    cfg = _proto_config(protocol)
+
+    def _tool_body(raw_args):
+        if protocol == "ollama":
+            return json.dumps({"done": True, "done_reason": "tool_calls", "message": {
+                "role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "detect_scene_lighting_anchors", "arguments": raw_args}}],
+            }}).encode()
+        if protocol == "responses":
+            return json.dumps({"status": "completed", "output": [
+                {"type": "function_call", "call_id": "c1", "name": "detect_scene_lighting_anchors", "arguments": raw_args},
+            ]}).encode()
+        return json.dumps({"choices": [{"finish_reason": "tool_calls", "message": {
+            "role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "detect_scene_lighting_anchors", "arguments": raw_args}}],
+        }}]}).encode()
+
+    for empty_arg in ("", "   "):
+        parsed = api.parse_tool_turn_response(cfg, coach_request, _tool_body(empty_arg), allow_tools=True)
+        assert len(parsed.tool_calls) == 1 and parsed.tool_calls[0].arguments == {}
+
+    for bad_arg in (None, "{broken", "[1,2]", "123", '"str"', "null", '{"x":1,"x":2}', '{"x":NaN}'):
+        with pytest.raises(api.ApiError) as err:
+            api.parse_tool_turn_response(cfg, coach_request, _tool_body(bad_arg), allow_tools=True)
+        assert err.value.code == "invalid_response"
+
+    with pytest.raises(api.ApiError) as disallowed:
+        api.parse_tool_turn_response(cfg, coach_request, _tool_body("{}"), allow_tools=False)
+    assert disallowed.value.code == "invalid_response"
+
+
+def test_gemini_tool_calls_rejected_when_allow_tools_false_or_non_dict_args(coach_request):
+    cfg = _proto_config("gemini")
+    valid_body = json.dumps({"candidates": [{"finishReason": "STOP", "content": {"parts": [
+        {"functionCall": {"id": "c1", "name": "detect_scene_lighting_anchors", "args": {}}}
+    ]}}]}).encode()
+    with pytest.raises(api.ApiError) as err1:
+        api.parse_tool_turn_response(cfg, coach_request, valid_body, allow_tools=False)
+    assert err1.value.code == "invalid_response"
+    for bad_args in (["not-a-dict"], None):
+        bad_args_body = json.dumps({"candidates": [{"finishReason": "STOP", "content": {"parts": [
+            {"functionCall": {"id": "c1", "name": "detect_scene_lighting_anchors", "args": bad_args}}
+        ]}}]}).encode()
+        with pytest.raises(api.ApiError) as err2:
+            api.parse_tool_turn_response(cfg, coach_request, bad_args_body, allow_tools=True)
+        assert err2.value.code == "invalid_response"
+
+
+def test_request_context_includes_or_omits_selected_region_and_rejects_bad_roi(coach_request):
+    from dataclasses import replace
+
+    from photocoach.coach import MockCoach
+
+    req_none = replace(coach_request, roi=None)
+    ctx_none = api.request_context(req_none)
+    assert "selected_region" not in ctx_none
+
+    req_roi = replace(coach_request, roi=(0.25, 0.10, 0.75, 0.45))
+    ctx_roi = api.request_context(req_roi)
+    assert ctx_roi["selected_region"]["box"] == [0.25, 0.1, 0.75, 0.45]
+    assert ctx_roi["selected_region"]["coordinate_space"] == "normalized_current_preview"
+    assert ctx_roi["selected_region"]["nearest_grid_region"] == "top_center"
+
+    payload = api.build_payload(
+        api.ApiConfig(api.GEMINI_ENDPOINT, "gemini-3.5-flash", "gemini"),
+        req_roi,
+    )
+    parts_blob = "\n".join(str(p) for c in payload.get("contents", []) for p in c.get("parts", []))
+    assert "selected_region" in parts_blob
+
+    bad_req = replace(coach_request, roi=(0.9, 0.2, 0.3, 0.8))
+    with pytest.raises(api.ApiError) as err:
+        api.request_context(bad_req)
+    assert err.value.code == "input"
+
+    fb = MockCoach().analyze(req_roi)
+    assert any("selected region" in line.lower() for line in fb.evidence)
+
+
+@pytest.mark.parametrize("protocol", ["ollama", "gemini", "responses", "chat_completions"])
+def test_schema_drift_normalization_across_protocols_and_strict_guards(coach_request, agent_workflow, protocol):
+    from photocoach.agent_tools import ToolResult, build_default_tool_registry
+
+    cfg = _proto_config(protocol)
+    reg_tools = [s for s in build_default_tool_registry().specs() if s.name in ("analyze_color_zones", "inspect_raw_headroom")]
+
+    # 1. Native structured tool calls with namespace prefix + omitted arguments + fenced JSON strings
+    if protocol == "ollama":
+        drift_body = json.dumps({
+            "done": True,
+            "done_reason": "stop",  # drift on stop when tool_calls present
+            "message": {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "c1", "function": {"name": "functions.analyze_color_zones"}},
+                    {"id": "c2", "function": {"name": "default_api:inspect_raw_headroom", "arguments": "```json\n{\"region\": \"whole\"}\n```"}},
+                ],
+            },
+        }).encode()
+    elif protocol == "gemini":
+        drift_body = json.dumps({
+            "candidates": [{"finishReason": "STOP", "content": {"parts": [
+                {"functionCall": {"id": "c1", "name": "default_api.analyze_color_zones"}},
+                {"functionCall": {"id": "c2", "name": "tools.inspect_raw_headroom", "args": "```json\n{\"region\": \"whole\"}\n```"}},
+            ]}}],
+        }).encode()
+    elif protocol == "responses":
+        drift_body = json.dumps({
+            "status": "completed",
+            "output": [
+                {"type": "function_call", "call_id": "c1", "name": "functions.analyze_color_zones"},
+                {"type": "function_call", "call_id": "c2", "name": "tools.inspect_raw_headroom", "arguments": "<think>x</think>\n```json\n{\"region\": \"whole\"}\n```"},
+            ],
+        }).encode()
+    else:
+        drift_body = json.dumps({
+            "choices": [{"finish_reason": "tool_calls", "message": {
+                "role": "assistant",
+                "content": None,
+                "function_call": {"name": "functions.analyze_color_zones", "arguments": "```json\n{\"region\": \"whole\"}\n```"},
+            }}],
+        }).encode()
+
+    parsed = api.parse_tool_turn_response(cfg, coach_request, drift_body, allow_tools=True)
+    assert parsed.tool_calls[0].name == "analyze_color_zones"
+    assert "prefixed_tool_name" in parsed.diagnostics.get("schema_drift", [])
+    if protocol == "gemini":
+        assert "gemini_string_args" in parsed.diagnostics["schema_drift"]
+    if protocol == "chat_completions":
+        assert "legacy_function_call" in parsed.diagnostics["schema_drift"]
+    else:
+        assert parsed.tool_calls[0].arguments == {}
+        assert parsed.tool_calls[1].name == "inspect_raw_headroom"
+        assert parsed.tool_calls[1].arguments == {"region": "whole"}
+        assert "omitted_tool_arguments" in parsed.diagnostics["schema_drift"]
+        assert "wrapped_tool_arguments" in parsed.diagnostics["schema_drift"]
+
+    # Roundtrip synthesized raw_assistant_message into Turn-2 payload without schema error
+    history = [
+        parsed.raw_assistant_message,
+        {"role": "tool_results", "results": [
+            ToolResult(parsed.tool_calls[0].call_id, parsed.tool_calls[0].name, True, {"ok": True}),
+        ]},
+    ]
+    turn2_payload = api.build_tool_turn_payload(cfg, api.AGENT_INSTRUCTIONS, history, reg_tools)
+    assert isinstance(turn2_payload, dict) and turn2_payload
+
+    # 2. Inline <tool_call> and standalone tool JSON recovery on tool turns, blocked on strict final turns
+    inline_text = (
+        "<think>Check zone luminance.</think>\n"
+        "<tool_call>{\"name\": \"functions.analyze_color_zones\", \"arguments\": \"```json\\n{\\\"region\\\": \\\"whole\\\"}\\n```\"}</tool_call>"
+    )
+    inline_resp = api.parse_tool_turn_response(cfg, coach_request, _wrap_text_body(protocol, inline_text), allow_tools=True, require_schema=False)
+    assert len(inline_resp.tool_calls) == 1
+    assert inline_resp.tool_calls[0].name == "analyze_color_zones"
+    assert inline_resp.tool_calls[0].arguments == {"region": "whole"}
+    assert {"inline_text_tool_call", "prefixed_tool_name", "wrapped_tool_arguments"} <= set(inline_resp.diagnostics["schema_drift"])
+
+    standalone_text = json.dumps({"tool": "default_api:inspect_raw_headroom", "parameters": {"region": "whole"}})
+    standalone_resp = api.parse_tool_turn_response(cfg, coach_request, _wrap_text_body(protocol, standalone_text), allow_tools=True, require_schema=False)
+    assert standalone_resp.tool_calls[0].name == "inspect_raw_headroom"
+    assert standalone_resp.tool_calls[0].arguments == {"region": "whole"}
+
+    prose_fallback = api.parse_tool_turn_response(
+        cfg, coach_request, _wrap_text_body(protocol, inline_text), allow_tools=False, require_schema=False
+    )
+    assert prose_fallback.tool_calls == () and prose_fallback.final_feedback is None
+    with pytest.raises(api.ApiError) as strict_err:
+        api.parse_tool_turn_response(cfg, coach_request, _wrap_text_body(protocol, inline_text), allow_tools=True, require_schema=True)
+    assert strict_err.value.code == "invalid_response"
+
+    # Unknown namespace prefix is NOT stripped, and unsafe tool characters are rejected cleanly
+    unstripped = api.parse_tool_turn_response(
+        cfg, coach_request, _wrap_text_body(protocol, '<tool_call>{"name": "evil.mutate", "arguments": {}}</tool_call>'), allow_tools=True
+    )
+    assert unstripped.tool_calls[0].name == "evil.mutate"
+
+    bad_chars_inline = api.parse_tool_turn_response(
+        cfg, coach_request, _wrap_text_body(protocol, '<tool_call>{"name": "bad/tool!", "arguments": {}}</tool_call>'), allow_tools=True
+    )
+    assert bad_chars_inline.tool_calls == ()
+    if protocol == "ollama":
+        bad_native = json.dumps({"done": True, "done_reason": "tool_calls", "message": {
+            "role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "bad/tool!", "arguments": {}}}],
+        }}).encode()
+    elif protocol == "gemini":
+        bad_native = json.dumps({"candidates": [{"finishReason": "STOP", "content": {"parts": [
+            {"functionCall": {"id": "c1", "name": "bad/tool!", "args": {}}},
+        ]}}]}).encode()
+    elif protocol == "responses":
+        bad_native = json.dumps({"status": "completed", "output": [
+            {"type": "function_call", "call_id": "c1", "name": "bad/tool!", "arguments": "{}"},
+        ]}).encode()
+    else:
+        bad_native = json.dumps({"choices": [{"finish_reason": "tool_calls", "message": {
+            "role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bad/tool!", "arguments": "{}"}}],
+        }}]}).encode()
+    with pytest.raises(api.ApiError) as bad_err:
+        api.parse_tool_turn_response(cfg, coach_request, bad_native, allow_tools=True)
+    assert bad_err.value.code == "invalid_response"
+
+    # Protocol container normalization (ollama string args -> dict; responses/chat dict args & omitted call_id -> serialized)
+    if protocol == "ollama":
+        str_arg_body = json.dumps({"done": True, "done_reason": "tool_calls", "message": {
+            "role": "assistant", "content": "", "tool_calls": [{"id": "s1", "function": {"name": "analyze_color_zones", "arguments": '{"region": "whole"}'}}],
+        }}).encode()
+        str_parsed = api.parse_tool_turn_response(cfg, coach_request, str_arg_body, allow_tools=True)
+        assert isinstance(str_parsed.raw_assistant_message["raw_message"]["tool_calls"][0]["function"]["arguments"], dict)
+        assert "ollama_string_args" in str_parsed.diagnostics["schema_drift"]
+    elif protocol in ("responses", "chat_completions"):
+        if protocol == "responses":
+            obj_body = json.dumps({"status": "completed", "output": [
+                {"type": "function_call", "name": "analyze_color_zones", "arguments": {"region": "whole"}},
+            ]}).encode()
+        else:
+            obj_body = json.dumps({"choices": [{"finish_reason": "tool_calls", "message": {
+                "role": "assistant", "content": None,
+                "tool_calls": [{"type": "function", "function": {"name": "analyze_color_zones", "arguments": {"region": "whole"}}}],
+            }}]}).encode()
+        obj_parsed = api.parse_tool_turn_response(cfg, coach_request, obj_body, allow_tools=True)
+        assert {"object_tool_arguments", "omitted_call_id"} <= set(obj_parsed.diagnostics["schema_drift"])
+        raw_call = (
+            obj_parsed.raw_assistant_message["raw_output"][0]
+            if protocol == "responses"
+            else obj_parsed.raw_assistant_message["raw_message"]["tool_calls"][0]["function"]
+        )
+        assert isinstance(raw_call["arguments"], str)
+        raw_id = raw_call["call_id"] if protocol == "responses" else obj_parsed.raw_assistant_message["raw_message"]["tool_calls"][0]["id"]
+        assert raw_id == obj_parsed.tool_calls[0].call_id
+
+    # Trailing-empty prefix and chat_completions empty function_call rejected cleanly
+    assert api.parse_tool_turn_response(cfg, coach_request, _wrap_text_body(protocol, '<tool_call>{"name": "functions.", "arguments": {}}</tool_call>'), allow_tools=True).tool_calls == ()
+    if protocol == "chat_completions":
+        empty_fc_body = json.dumps({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "Hi", "function_call": {}}}]}).encode()
+        with pytest.raises(api.ApiError) as fc_err:
+            api.parse_tool_turn_response(cfg, coach_request, empty_fc_body, allow_tools=False)
+        assert fc_err.value.code == "invalid_response"
+
+    # Inline call ID validation + deduplication across multi-call blocks
+    multi_inline = (
+        '<tool_call>{"id": "dup", "name": "analyze_color_zones", "arguments": {"region": "whole"}}</tool_call>'
+        '<tool_call>{"id": "dup", "name": "inspect_raw_headroom", "arguments": {"region": "whole"}}</tool_call>'
+    )
+    multi_resp = api.parse_tool_turn_response(cfg, coach_request, _wrap_text_body(protocol, multi_inline), allow_tools=True)
+    assert len(multi_resp.tool_calls) == 2
+    assert len({c.call_id for c in multi_resp.tool_calls}) == 2
+
+    from photocoach.ollama_client import LocalError, chat_result
+    with pytest.raises(LocalError):
+        chat_result({"done": True, "done_reason": "stop", "message": None}, allow_tool_calls=False)
+
+
+def test_round35_candidate_refinement_context_and_mock_coach():
+    from photocoach.coach import MockCoach, build_request
+    from photocoach.coach_actions import build_candidate_refinement_context
+    from photocoach.state import EditValues, StateStore
+
+    assert "candidate_refinement" in api.COACH_INSTRUCTIONS
+    assert "candidate_refinement" in api.AGENT_INSTRUCTIONS
+
+    store = StateStore()
+    state = store.activate(Path(r"C:\Private\secret_steer.ARW"), "secret-hash-steer-999")
+    prev = np.full((64, 64, 3), 120, dtype=np.uint8)
+    anchor = EditValues(exposure_ev=0.35, highlights=-0.25, vibrance=0.20)
+    cand_ref = build_candidate_refinement_context(
+        "protect_highlights",
+        state.values,
+        anchor,
+        trial_index=2,
+        candidate_score=89.0,
+        candidate_can_apply=True,
+        selected_subset_only=True,
+        target_labels=("Exposure +0.35 EV", "Highlights -0.25"),
+    )
+    req = build_request(
+        state, state, store.events, prev, prev,
+        question="Refine Trial 2 (89.0/100, valid): Keep the look with nuanced highlights.",
+        source_size=(64, 64),
+        candidate_refinement=cand_ref,
+    )
+    ctx = api.request_context(req, include_before=False)
+    assert ctx["candidate_refinement"]["steer_id"] == "protect_highlights"
+    assert ctx["candidate_refinement"]["trial_index"] == 2
+    assert ctx["candidate_refinement"]["selected_subset_only"] is True
+    blob = json.dumps(ctx)
+    assert "secret_steer.ARW" not in blob and "secret-hash-steer-999" not in blob
+
+    mock = MockCoach()
+    fb = mock.analyze(req)
+    assert any("Candidate refinement context (Trial #2, uncommitted)" in line for line in fb.evidence)
+    assert store.current.values == EditValues()

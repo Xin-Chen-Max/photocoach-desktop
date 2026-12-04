@@ -28,6 +28,10 @@ All edits below run through PhotoCoach's non-destructive 16-bit linear/sRGB RAW 
 
 ![Edge-aware luminance-range local masking before and after anti-halo comparison](docs/images/showcase/local-mask-antihalo-before-after.png)
 
+## Current source
+
+The current source supports Schema 15 projects, manual lateral chromatic aberration correction, reusable presets, export sizing and sharpening, and per-channel clipping views. Coach supports region questions, comparison of trial candidates, selective apply, and specific validation feedback before retrying a rejected trial.
+
 ## Download for Windows
 
 [Download PhotoCoach 0.12.1 for Windows 64-bit](https://github.com/Xin-Chen-Max/photocoach-desktop/releases/tag/v0.12.1) ([0.12.0 archive](https://github.com/Xin-Chen-Max/photocoach-desktop/releases/tag/v0.12.0)).
@@ -41,7 +45,7 @@ Extract the whole ZIP and run **PhotoCoach/PhotoCoach.exe**. Keep `_internal` be
 - Crop, straighten, manual lens distortion/vignetting, non-destructive spot removal / healing (`Heal` / `Clone`), and up to four linear, radial, or brush masks with perceptual luminance-range (`Luma min` / `Luma max` / `Range feather`) and edge-aware guided filtering (anti-halo).
 - Calibrated detail engine: sharpening, edge masking, luminance noise reduction, and color noise reduction running before display reduction.
 - Progressive previews, 100% detail inspection, seamless zoom pyramid, histogram, clipping overlays, and a neutral white balance picker.
-- Named snapshots with zoom/pan-preserving A/B comparison, grouped undo/redo, and local Schema 14 projects that preserve full edit history.
+- Named snapshots with zoom/pan-preserving A/B comparison, grouped undo/redo, and local Schema 15 projects that preserve full edit history.
 - Full-resolution JPEG and 16-bit TIFF export with an embedded sRGB profile.
 - Autonomous multimodal coaching agent (Agent v2) with a bounded ReAct state-graph runtime (`observe -> reason -> tool_call -> trial_render -> reflect -> finalize`), default multi-pass **Full Retouch** & **Coach** modes, visual reflexion trial self-repair (including `halo_bleed` anti-halo checks & silhouette isolation), manual **Did it help?** follow-up review, and strict turn/budget limits.
 - Built-in **Local LLM Multi-Model Manager** (`Manage local AI`: curated catalog, VRAM fit detection, Managed/Existing Ollama modes, live download/verification, and darkroom `TrialCompareWidget` split/side-by-side viewer) alongside Cloud Gemini / OpenAI connections.
@@ -49,7 +53,7 @@ Extract the whole ZIP and run **PhotoCoach/PhotoCoach.exe**. Keep `_internal` be
 - Unified multi-protocol tool calling across Gemini (`thoughtSignature` + `$ref` multimodal `FunctionResponse.parts`), OpenAI Responses, Chat Completions, and local Ollama (`qwen3.6:27b`).
 - Read-only Model Context Protocol (MCP `2025-06-18`) stdio server (`photocoach-mcp`) sharing editing and sensor diagnostic tools with external agents.
 - Zero-dependency bilingual BM25 Playbook RAG (24 pipeline-calibrated recipe cards) and privacy-preserving style memory.
-- 25-scenario evaluation and benchmark harness (`photocoach-eval`) measuring reasoning, reflexion recovery, prompt-injection defense, and tool robustness.
+- 65-scenario evaluation and benchmark harness (`photocoach-eval`) measuring reasoning, reflexion recovery, prompt-injection defense, and tool robustness.
 - Reviewed suggestions with visible target values, explicit application, cancellation and stale-response protection.
 - English and Chinese interface controls; documentation is in English.
 

@@ -100,16 +100,17 @@ class SpotEditor(QWidget):
         self.sliders: dict[str, EditSlider] = {}
         self.labels: dict[str, ParameterLabel] = {}
         specs = (
-            ("radius", 3, 150, round(DEFAULT_SPOT_RADIUS * 1000), 2, 10,
-             "Spot size relative to the shorter image edge (0.3% to 15.0%)."),
-            ("feather", 0, 100, round(DEFAULT_SPOT_FEATHER * 100), 1, 10,
-             "Soft transition inside the spot edge: 0% is hard, 100% fades from center."),
-            ("opacity", 0, 100, round(DEFAULT_SPOT_OPACITY * 100), 1, 10,
-             "Blend strength of the selected spot (0% to 100%)."),
+            ("radius", "Spot size", 3, 150, round(DEFAULT_SPOT_RADIUS * 1000), 2, 10,
+             "Spot size relative to the shorter image edge (0.3% to 15.0%). Double-click to reset."),
+            ("feather", "Spot feather", 0, 100, round(DEFAULT_SPOT_FEATHER * 100), 1, 10,
+             "Soft transition inside the spot edge: 0% is hard, 100% fades from center. Double-click to reset."),
+            ("opacity", "Spot opacity", 0, 100, round(DEFAULT_SPOT_OPACITY * 100), 1, 10,
+             "Blend strength of the selected spot (0% to 100%). Double-click to reset."),
         )
-        for key, low, high, default_val, step, page, tip in specs:
+        for key, accessible_name, low, high, default_val, step, page, tip in specs:
             label = ParameterLabel()
             slider = EditSlider(Qt.Orientation.Horizontal)
+            slider.setAccessibleName(accessible_name)
             slider.setRange(low, high)
             slider.setSingleStep(step)
             slider.setPageStep(page)
@@ -118,6 +119,7 @@ class SpotEditor(QWidget):
             slider.sliderPressed.connect(self._on_slider_pressed)
             slider.sliderReleased.connect(self._on_slider_released)
             slider.valueChanged.connect(lambda val, k=key: self._on_slider_changed(k, val))
+            slider.doubleClicked.connect(lambda k=key: self._reset_slider(k))
             self.labels[key] = label
             self.sliders[key] = slider
             layout.addWidget(label)
@@ -250,6 +252,37 @@ class SpotEditor(QWidget):
         if self.values:
             self.changed.emit(())
 
+    def _reset_slider(self, key: str) -> None:
+        self._cap_warning = False
+        defaults = {
+            "radius": (DEFAULT_SPOT_RADIUS, round(DEFAULT_SPOT_RADIUS * 1000), "_tool_radius"),
+            "feather": (DEFAULT_SPOT_FEATHER, round(DEFAULT_SPOT_FEATHER * 100), "_tool_feather"),
+            "opacity": (DEFAULT_SPOT_OPACITY, round(DEFAULT_SPOT_OPACITY * 100), "_tool_opacity"),
+        }
+        if key not in defaults:
+            return
+        default_val, raw_default, attr = defaults[key]
+        slider = self.sliders[key]
+        if slider.isSliderDown():
+            slider.setSliderDown(False)
+            self._on_slider_released()
+        setattr(self, attr, default_val)
+        current = self.selected
+        if current is None:
+            blocked = slider.blockSignals(True)
+            slider.setValue(raw_default)
+            slider.blockSignals(blocked)
+            self._update_label_texts(
+                radius_tenths=self.sliders["radius"].value(),
+                feather_pct=self.sliders["feather"].value(),
+                opacity_pct=self.sliders["opacity"].value(),
+            )
+            self.toolChanged.emit()
+            return
+        if getattr(current, key) != default_val:
+            updated = replace(current, **{key: default_val})
+            self.changed.emit(validate_spots(tuple(updated if s.id == current.id else s for s in self.values)))
+
     def show_cap_warning(self) -> None:
         self._cap_warning = True
         self.hint.setText(tr(
@@ -348,19 +381,19 @@ class SpotEditor(QWidget):
         self.delete_button.setText("删除污点" if zh else "Delete spot")
         self.reset_button.setText("重置污点" if zh else "Reset spots")
         self.sliders["radius"].setToolTip(
-            "污点半径相对于图像短边的比例（0.3% 至 15.0%）。"
+            "污点半径相对于图像短边的比例（0.3% 至 15.0%）。双击滑块恢复默认（2.5%）。"
             if zh
-            else "Spot size relative to the shorter image edge (0.3% to 15.0%)."
+            else "Spot size relative to the shorter image edge (0.3% to 15.0%). Double-click to reset."
         )
         self.sliders["feather"].setToolTip(
-            "污点边缘羽化过渡：0% 为硬边，100% 从中心渐变羽化。"
+            "污点边缘羽化过渡：0% 为硬边，100% 从中心渐变羽化。双击滑块恢复默认（50%）。"
             if zh
-            else "Soft transition inside the spot edge: 0% is hard, 100% fades from center."
+            else "Soft transition inside the spot edge: 0% is hard, 100% fades from center. Double-click to reset."
         )
         self.sliders["opacity"].setToolTip(
-            "当前选中污点的混合不透明度（0% 至 100%）。"
+            "当前选中污点的混合不透明度（0% 至 100%）。双击滑块恢复默认（100%）。"
             if zh
-            else "Blend strength of the selected spot (0% to 100%)."
+            else "Blend strength of the selected spot (0% to 100%). Double-click to reset."
         )
         current = self.selected
         self.set_values(self.values, current.id if current is not None else None)
@@ -443,12 +476,20 @@ class SpotInteraction(QObject):
                 self.hover_pos = None
                 editor.edit_on_photo.setChecked(False)
                 return True
+        if self.drag is not None and kind == QEvent.Type.MouseButtonRelease:
+            self.finish()
+            return True
         if self.drag is not None and (
             kind == QEvent.Type.Wheel
-            or (kind == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Space)
+            or (kind == QEvent.Type.KeyPress and event.key() in (Qt.Key.Key_Space, Qt.Key.Key_Backslash))
         ):
             self.finish()
         if not self.is_active():
+            return False
+        if view.hold_before:
+            if self.hover_pos is not None:
+                self.hover_pos = None
+                view.update()
             return False
         if kind == QEvent.Type.KeyPress and event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
             if self.drag is None and editor.selected is not None:
@@ -540,6 +581,8 @@ class SpotInteraction(QObject):
             return True
 
         if kind == QEvent.Type.MouseMove and self.drag is not None:
+            view._hover_pos = event.position()
+            view._update_hover_sample()
             mode, spot_id, origin_pos, base_spot = self.drag
             self.hover_pos = event.position()
             current = next((s for s in editor.values if s.id == spot_id), None)
@@ -618,7 +661,7 @@ class SpotInteraction(QObject):
             painter.drawEllipse(QPointF(*center), radius_px, radius_px)
 
     def paint(self, painter) -> None:
-        if not self.is_active():
+        if self.view.hold_before or not self.is_active():
             return
         view = self.view
         editor = self.controller.editor
@@ -744,7 +787,11 @@ class SpotController:
 
     def edit_mode_changed(self, enabled: bool) -> None:
         if enabled:
+            if hasattr(self.window, "set_split_compare") and getattr(self.window, "_split_compare", False):
+                self.window.set_split_compare(False)
             self.window.pick_wb.setChecked(False)
+            if hasattr(self.window, "coach_roi_button"):
+                self.window.coach_roi_button.setChecked(False)
             self.window.local_gradients.edit_on_photo.setChecked(False)
             self.window.preview.setFocus()
             self.window.preview.setCursor(Qt.CursorShape.CrossCursor)

@@ -68,6 +68,7 @@ class SnapshotsPanel(QWidget):
         self.list_widget.setAccessibleName("Saved snapshots")
         self.list_widget.setStyleSheet(
             "QListWidget { background:#222222; border:1px solid #3c3c3c; border-radius:4px; }"
+            "QListWidget:focus { border-color:#79afff; }"
             "QListWidget::item { padding:5px 7px; border-radius:2px; }"
             "QListWidget::item:selected { background:#315c91; color:#ffffff; }"
         )

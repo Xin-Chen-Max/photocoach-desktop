@@ -33,14 +33,21 @@ class ColorMixerEditor(QWidget):
         self.color.addItems(COLOR_NAMES)
         body.addWidget(self.color)
         self.sliders, self.labels = [], []
+        axis_tips = {
+            "hue": "Shift hue of the selected color band (-30° to +30°). Double-click to reset.",
+            "saturation": "Adjust saturation of the selected color band (-100 to +100). Double-click to reset.",
+            "lightness": "Adjust HSL lightness of the selected color band (-100 to +100). Double-click to reset.",
+        }
         for axis, limit in zip(AXES, (30, 100, 100)):
             label = ParameterLabel()
             slider = EditSlider(Qt.Orientation.Horizontal)
             slider.setRange(-limit, limit)
             slider.setAccessibleName(f"Color Mixer {axis.title()}")
+            slider.setToolTip(axis_tips[axis])
             slider.sliderPressed.connect(self.gestureStarted)
             slider.sliderReleased.connect(self.gestureEnded)
             slider.valueChanged.connect(lambda value, index=len(self.sliders): self._change(index, value))
+            slider.doubleClicked.connect(lambda index=len(self.sliders): self._reset_axis(index))
             self.labels.append(label)
             self.sliders.append(slider)
             body.addWidget(label)
@@ -74,6 +81,15 @@ class ColorMixerEditor(QWidget):
         self.values = self.values.with_value(self.color.currentIndex(), axis, value)
         self.set_values(self.values)
         self.valuesChanged.emit(self.values)
+
+    def _reset_axis(self, axis: int) -> None:
+        slider = self.sliders[axis]
+        if slider.isSliderDown():
+            slider.setSliderDown(False)
+            self.gestureEnded.emit()
+        color_idx = self.color.currentIndex()
+        if self.values.bands[color_idx][axis] != 0.0:
+            self.resetRequested.emit(self.values.with_value(color_idx, axis, 0.0))
 
     def _reset_color(self):
         bands = list(self.values.bands)

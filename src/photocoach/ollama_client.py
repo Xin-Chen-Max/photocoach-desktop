@@ -659,15 +659,21 @@ def chat_payload(
 
 def chat_result(document: dict[str, Any], *, allow_tool_calls: bool = False) -> dict[str, Any]:
     reasons = ("stop", "tool_calls") if allow_tool_calls else ("stop",)
-    if document.get("done") is not True or document.get("done_reason") not in reasons:
+    message = document.get("message")
+    if not isinstance(message, dict):
+        raise LocalError("response", detail="missing assistant message")
+    tool_calls = message.get("tool_calls")
+    done_reason = document.get("done_reason")
+    if document.get("done") is not True or (
+        done_reason not in reasons
+        and not (allow_tool_calls and isinstance(tool_calls, list) and tool_calls and done_reason in (None, ""))
+    ):
         raise LocalError(
             "response",
-            detail=f"done={document.get('done')}, done_reason={document.get('done_reason')!r}",
+            detail=f"done={document.get('done')}, done_reason={done_reason!r}",
         )
-    message = document.get("message", {})
     if message.get("role") != "assistant":
         raise LocalError("response", detail=f"unexpected role {message.get('role')!r}")
-    tool_calls = message.get("tool_calls")
     content = message.get("content")
     if not allow_tool_calls:
         if not isinstance(content, str) or tool_calls:
@@ -687,7 +693,7 @@ def chat_result(document: dict[str, Any], *, allow_tool_calls: bool = False) -> 
                 not isinstance(fn, dict)
                 or not isinstance(fn.get("name"), str)
                 or not fn["name"].strip()
-                or not isinstance(fn.get("arguments"), (dict, str))
+                or ("arguments" in fn and not isinstance(fn.get("arguments"), (dict, str)))
             ):
                 raise LocalError("response", detail="invalid tool_calls payload")
     elif not isinstance(content, str) or not content.strip():

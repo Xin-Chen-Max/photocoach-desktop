@@ -127,10 +127,14 @@ def test_analyze_color_zones_and_registry_validation():
 
 @pytest.mark.real_raw
 def test_real_raw_active_inspection_is_strictly_readonly():
-    raw_path = Path(r"G:\TestPhotos\7C204108.ARW")
+    from os import environ
+    raw_path = Path(environ.get("PHOTOCOACH_TEST_RAW", "tests/fixtures/sample.ARW"))
     if not raw_path.is_file():
         pytest.skip("Real Sony A7C II sample not present.")
-    before_sha = hashlib.sha256(raw_path.read_bytes()).hexdigest()
+    try:
+        before_sha = hashlib.sha256(raw_path.read_bytes()).hexdigest()
+    except PermissionError:
+        pytest.skip("Real Sony A7C II sample not readable under current permissions.")
     engine = PreviewEngine()
     photo, _ = engine.photo(raw_path, RawOptions())
     store = StateStore()
@@ -238,3 +242,477 @@ def test_build_lighting_rig_isolates_sky_backed_silhouette():
     assert 0.16 <= key["luma_max"] <= 0.42
     assert key["warmth"] <= 0.12
     assert resolve_actions(rig.payload["actions"], state.values, (w, h))
+
+
+def test_render_trial_values_and_inspect_region_100pct_budget_and_isolation(monkeypatch):
+    from concurrent.futures import CancelledError
+    import threading
+    from photocoach.state import EditValues
+
+    decoded = _synthetic_decoded(2400, 1600)
+    store = StateStore()
+    store.activate(Path("C:/private/iso.ARW"), "synthetic-photo-id")
+    snap = store.save_snapshot("Saved Look")
+    store.set_compare_snapshot(snap.id)
+    state_snap = store.current
+    store.set_compare(True)
+    state = store.current
+    before_undo = tuple(store.undo_stack)
+    before_values = state.values
+
+    engine = PreviewEngine()
+    monkeypatch.setattr(engine.cache, "get", lambda *a, **kw: decoded)
+
+    trial_px = engine.render_trial_values(state, EditValues(exposure_ev=0.6), source_size=(2400, 1600))
+    assert max(trial_px.shape[:2]) <= 768
+    snap_px = engine.render_trial_values(state_snap, EditValues(exposure_ev=0.6), source_size=(2400, 1600))
+    assert np.array_equal(trial_px, snap_px)
+    assert store.current is state and store.current.values == before_values and tuple(store.undo_stack) == before_undo
+    base_px = engine.render_trial_values(state, EditValues(), source_size=(2400, 1600))
+    assert not np.array_equal(trial_px, base_px)
+
+    # Boolean / non-finite / out-of-range / non-integer / cancellation guards on inspect_region_100pct
+    for bad_x, bad_y, bad_size in (
+        (True, 0.5, 128),
+        (0.5, False, 128),
+        (0.5, 0.5, True),
+        (0.5, 0.5, np.bool_(True)),
+        (0.5, 0.5, float("nan")),
+        (0.5, 0.5, float("inf")),
+        (0.5, 0.5, None),
+        (0.5, 0.5, "256"),
+        (0.5, 0.5, 128.5),
+        (float("nan"), 0.5, 128),
+        (0.5, float("inf"), 128),
+        (-0.1, 0.5, 128),
+        (0.5, 1.1, 128),
+    ):
+        with pytest.raises(ValueError):
+            engine.inspect_region_100pct(state, bad_x, bad_y, size_px=bad_size)  # type: ignore[arg-type]
+
+    cancel = threading.Event()
+    cancel.set()
+    with pytest.raises(CancelledError):
+        engine.inspect_region_100pct(state, 0.5, 0.5, size_px=128, cancel=cancel)
+    with pytest.raises(CancelledError):
+        engine.render_trial_values(state, EditValues(exposure_ev=0.3), cancel=cancel)
+
+    # ToolContext trial_count & inspected_crops caps, plus center vs corner thresholds
+    req = build_request(state, state, [], trial_px, trial_px, question="Check sharpening and CA.", source_size=(2400, 1600))
+    render_calls = {"n": 0}
+
+    def counted_trial(values):
+        render_calls["n"] += 1
+        delta = max(-50, min(50, int(round(values.exposure_ev * 40))))
+        return np.clip(trial_px.astype(np.int16) + delta, 0, 255).astype(np.uint8)
+
+    reg = build_default_tool_registry()
+    ctx = ToolContext(
+        request=req,
+        state=state,
+        render_trial=counted_trial,
+        render_crop_100pct=lambda x, y, s, apply_current_edits=True: engine.inspect_region_100pct(
+            state, x, y, s, apply_current_edits=apply_current_edits
+        ),
+        max_trials=2,
+    )
+
+    wf = {
+        "version": 1, "decision": "recommend", "objective": "Test trial caps.",
+        "findings": [{"region": "center", "observation": "Dim.", "interpretation": "Test.",
+                      "category": "technical", "confidence": "medium"}],
+        "checks": [{"region": "whole", "metric": "visual", "direction": "visual", "expectation": "Check visually."}],
+        "uncertainty": "Reduced preview.",
+    }
+    # Blocked policy call (detail_requires_100pct) does not increment trial_count or invoke render_trial
+    blocked_det = reg.execute(ToolCall("t0", "propose_and_preview_trial", {
+        "actions": [{"operation": "set", "parameter": "detail.sharpening", "value": 30}], "workflow": wf,
+    }), ctx)
+    assert blocked_det.ok and blocked_det.payload["rendered"] is False and ctx.trial_count == 0 and render_calls["n"] == 0
+
+    # Blocked over-budget (>18 actions) and no-op proposals do not increment trial_count
+    too_many = [{"operation": "set", "parameter": "exposure_ev", "value": 0.1}] + [
+        {"operation": "set", "parameter": "contrast", "value": 0.1}
+    ] * 18
+    r_many = reg.execute(ToolCall("t0b", "propose_and_preview_trial", {"actions": too_many, "workflow": wf}), ctx)
+    assert not r_many.ok and r_many.error == "too_many_actions" and ctx.trial_count == 0
+    r_noop = reg.execute(ToolCall("t0c", "propose_and_preview_trial", {
+        "actions": [{"operation": "set", "parameter": "exposure_ev", "value": 0.0}], "workflow": wf,
+    }), ctx)
+    assert not r_noop.ok and r_noop.error == "no_op" and ctx.trial_count == 0 and render_calls["n"] == 0
+
+    # Center crops set inspected_100pct without unlocking corner CA; 5th crop caps inspected_crops at 4
+    for i in range(4):
+        c_res = reg.execute(ToolCall(f"c{i}", "inspect_region_100pct", {"x_norm": 0.5, "y_norm": 0.5, "size_px": 128}), ctx)
+        assert c_res.ok and not c_res.images[0].pixels.flags.writeable
+    assert ctx.inspected_100pct is True and ctx.inspected_corner_100pct is False and len(ctx.inspected_crops) == 4
+    c_corner = reg.execute(ToolCall("c4", "inspect_region_100pct", {"x_norm": 0.08, "y_norm": 0.10, "size_px": 128}), ctx)
+    assert c_corner.ok and ctx.inspected_corner_100pct is True and len(ctx.inspected_crops) == 4
+
+    # 2 valid trials consume budget; 3rd returns trial_limit without extra render
+    for idx, ev in enumerate((0.2, 0.4), 1):
+        tr = reg.execute(ToolCall(f"tr{idx}", "propose_and_preview_trial", {
+            "actions": [{"operation": "set", "parameter": "exposure_ev", "value": ev}], "workflow": wf,
+        }), ctx)
+        assert tr.ok and tr.payload["can_apply"] is True and tr.payload["trial_index"] == idx
+    assert ctx.trial_count == 2
+    before_calls = render_calls["n"]
+    over = reg.execute(ToolCall("tr3", "propose_and_preview_trial", {
+        "actions": [{"operation": "set", "parameter": "exposure_ev", "value": 0.6}], "workflow": wf,
+    }), ctx)
+    assert not over.ok and over.error == "trial_limit" and render_calls["n"] == before_calls
+
+
+def test_tool_registry_argument_fuzz_rejects_invalid_inputs_safely():
+    store = StateStore()
+    state = store.activate(Path("fuzz.ARW"), "fuzz-id")
+    preview = np.full((32, 48, 3), 90, dtype=np.uint8)
+    req = build_request(state, state, [], preview, preview, question="Fuzz tools", source_size=(48, 32))
+    reg = build_default_tool_registry()
+    ctx = ToolContext(request=req, state=state, render_trial=lambda _: preview,
+                      render_crop_100pct=lambda *a, **k: (preview, {}), inspect_cfa=lambda *a, **k: {})
+
+    for spec in reg.specs():
+        for top_bad in ([], "str", 123, None):
+            out = reg.execute(ToolCall("f", spec.name, top_bad), ctx)  # type: ignore[arg-type]
+            assert not out.ok and out.error == "invalid_arguments"
+
+    fuzz_cases = {
+        "inspect_region_100pct": [
+            {}, {"x_norm": 0.5}, {"x_norm": 0.5, "y_norm": 0.5, "size_px": 64},
+            {"x_norm": 0.5, "y_norm": 0.5, "size_px": True}, {"x_norm": 0.5, "y_norm": 0.5, "apply_current_edits": "yes"},
+        ],
+        "inspect_raw_headroom": [
+            {"x_norm": -0.1}, {"y_norm": float("inf")}, {"patch_px": 8}, {"patch_px": 256}, {"unknown": 1},
+        ],
+        "analyze_color_zones": [
+            {"region": "invalid_zone"}, {"region": 123}, {"region": "whole", "extra": True},
+        ],
+        "detect_scene_lighting_anchors": [
+            {"unexpected": 1},
+        ],
+        "build_lighting_rig": [
+            {}, {"recipe": "laser_beam"}, {"recipe": "spotlight", "subject_id": 0},
+            {"recipe": "spotlight", "target_box": [0.1, 0.2, 0.3]}, {"recipe": "spotlight", "strength": "extreme"},
+        ],
+        "search_editing_playbook": [
+            {}, {"query": ""}, {"query": "q" * 301}, {"query": "shadows", "top_k": True}, {"query": "shadows", "top_k": 9},
+        ],
+        "propose_and_preview_trial": [
+            {}, {"actions": "not-a-list", "workflow": {}}, {"actions": [], "workflow": {"extra": 1}},
+        ],
+        "inspect_region_diagnostics": [
+            {"box": [0.1, 0.2, 0.3]},
+            {"box": [-0.1, 0.2, 0.5, 0.6]},
+            {"box": [0.1, 0.2, 0.5, 0.6], "include_overlay": "yes"},
+            {"box": [0.1, 0.2, 0.5, 0.6], "extra": 1},
+        ],
+    }
+    for name, bad_list in fuzz_cases.items():
+        for bad in bad_list:
+            out = reg.execute(ToolCall("fuzz", name, bad), ctx)
+            assert not out.ok and out.error == "invalid_arguments", (name, bad, out)
+    assert store.current is state
+
+
+def test_validate_coach_roi_and_nearest_grid_region():
+    from photocoach.coach import (
+        MIN_COACH_ROI_SPAN,
+        nearest_grid_region,
+        selected_region_context,
+        validate_coach_roi,
+    )
+
+    assert validate_coach_roi(None) is None
+    assert validate_coach_roi((0.2, 0.3, 0.6, 0.7)) == (0.2, 0.3, 0.6, 0.7)
+    for bad in (
+        [],
+        [0.1, 0.2, 0.3],
+        (True, 0.2, 0.6, 0.7),
+        (float("nan"), 0.2, 0.6, 0.7),
+        (float("inf"), 0.2, 0.6, 0.7),
+        (-0.01, 0.2, 0.6, 0.7),
+        (0.1, 0.2, 1.01, 0.7),
+        (0.6, 0.2, 0.4, 0.7),
+        (0.2, 0.2, 0.2 + MIN_COACH_ROI_SPAN * 0.5, 0.7),
+    ):
+        with pytest.raises(ValueError):
+            validate_coach_roi(bad)
+
+    assert nearest_grid_region((0.05, 0.05, 0.25, 0.25)) == "top_left"
+    assert nearest_grid_region((0.40, 0.40, 0.60, 0.60)) == "center"
+    assert nearest_grid_region((0.75, 0.75, 0.95, 0.95)) == "bottom_right"
+
+    ctx = selected_region_context((0.25, 0.20, 0.75, 0.70))
+    assert ctx["coordinate_space"] == "normalized_current_preview"
+    assert ctx["box"] == [0.25, 0.2, 0.75, 0.7]
+    assert ctx["center"] == [0.5, 0.45]
+    assert ctx["size"] == [0.5, 0.5]
+    assert ctx["area_fraction"] == 0.25
+    assert ctx["nearest_grid_region"] == "center"
+
+
+def test_analyze_region_diagnostics_metrics_and_edge_cases():
+    import numpy as np
+
+    from photocoach.agent_tools import analyze_region_diagnostics
+
+    # 1) Twilight dark silhouette against smooth twilight backdrop -> halo_risk == "high"
+    twilight = np.full((100, 100, 3), [60, 68, 86], dtype=np.uint8)
+    twilight[35:85, 34:66] = [14, 14, 16]
+    before_twilight = np.full((100, 100, 3), [52, 60, 78], dtype=np.uint8)
+    before_twilight[35:85, 34:66] = [8, 8, 10]
+
+    diag = analyze_region_diagnostics(
+        twilight,
+        (0.34, 0.35, 0.66, 0.85),
+        before_pixels=before_twilight,
+        geometry_aligned=True,
+    )
+    patch_srgb = twilight[35:85, 34:66].astype(np.float32) / 255.0
+    patch_lin = np.where(patch_srgb <= 0.04045, patch_srgb / 12.92, ((patch_srgb + 0.055) / 1.055) ** 2.4)
+    expected_lin = float(np.mean(0.2126 * patch_lin[..., 0] + 0.7152 * patch_lin[..., 1] + 0.0722 * patch_lin[..., 2]))
+    expected_perc = float(expected_lin ** (1.0 / 2.2))
+    assert diag["halo_risk"] == "high"
+    assert diag["backdrop_ring"]["available"] is True
+    assert diag["backdrop_ring"]["contrast_delta_perceptual"] < -0.10
+    assert diag["luminance_linear"]["mean"] == pytest.approx(expected_lin, abs=0.002)
+    assert diag["luminance_perceptual"]["mean"] == pytest.approx(expected_perc, abs=0.002)
+    assert diag["mask_anchors"]["suggested_edge_aware"] is True
+    assert diag["mask_anchors"]["suggested_luma_max"] <= 0.20
+    assert "before_delta" in diag and diag["before_delta"] is not None
+
+    # 2) Highlight channel clipping + dominant hue bands + unaligned before suppression
+    clipped = np.full((80, 100, 3), [64, 128, 254], dtype=np.uint8)
+    clipped[10:40, 20:70] = [255, 184, 255]
+    diag_clip = analyze_region_diagnostics(
+        clipped,
+        (0.20, 0.125, 0.70, 0.50),
+        before_pixels=twilight,
+        geometry_aligned=False,
+    )
+    assert diag_clip["channel_clipping"]["r"]["ceiling_fraction"] > 0.95
+    assert diag_clip["channel_clipping"]["b"]["ceiling_fraction"] > 0.95
+    assert diag_clip["dominant_hue_bands"]
+    assert diag_clip["lab_mean"] and len(diag_clip["lab_mean"]) == 3
+    assert "before_delta" not in diag_clip
+
+    # 3) Full-frame ROI yields empty backdrop ring cleanly; 4x4 raster survives narrow edge slice
+    full_diag = analyze_region_diagnostics(twilight, (0.0, 0.0, 1.0, 1.0))
+    assert full_diag["backdrop_ring"]["available"] is False
+    assert full_diag["backdrop_ring"]["pixels"] == 0
+    tiny = np.full((4, 4, 3), 80, dtype=np.uint8)
+    tiny_diag = analyze_region_diagnostics(tiny, (0.95, 0.0, 1.0, 0.05))
+    assert tiny_diag["pixels"] >= 1
+
+
+def test_inspect_region_diagnostics_tool_contract_and_overlay():
+    from pathlib import Path
+    import numpy as np
+
+    from photocoach.agent_tools import ToolCall, ToolContext, build_default_tool_registry
+    from photocoach.coach import build_request
+    from photocoach.state import StateStore
+
+    reg = build_default_tool_registry()
+    spec = next(s for s in reg.specs() if s.name == "inspect_region_diagnostics")
+    assert spec.read_only is True
+    assert spec.consumes_trial is False
+
+    store = StateStore()
+    state = store.activate(Path("synthetic.ARW"), "photo-a")
+    preview = np.full((96, 128, 3), [82, 97, 112], dtype=np.uint8)
+    preview[24:72, 40:88] = [191, 140, 89]
+
+    req_no_roi = build_request(state, state, [], preview, preview, question="Check this area")
+    ctx_no_roi = ToolContext(state=state, request=req_no_roi)
+    missing = reg.execute(ToolCall("t1", "inspect_region_diagnostics", {}), ctx_no_roi)
+    assert not missing.ok and missing.error == "missing_box"
+
+    for bad_box in ([0.5, 0.2, 0.5, 0.6], [0.1, 0.2, 0.11, 0.6]):
+        invalid = reg.execute(ToolCall("t_bad", "inspect_region_diagnostics", {"box": bad_box}), ctx_no_roi)
+        assert not invalid.ok and invalid.error == "invalid_box"
+
+    explicit = reg.execute(
+        ToolCall("t2", "inspect_region_diagnostics", {"box": [0.3125, 0.25, 0.6875, 0.75]}),
+        ctx_no_roi,
+    )
+    assert explicit.ok and explicit.payload["source"] == "explicit_box"
+    assert not explicit.images
+
+    req_roi = build_request(
+        state, state, [], preview, preview, question="Why is this dull?", roi=(0.3125, 0.25, 0.6875, 0.75)
+    )
+    ctx_roi = ToolContext(state=state, request=req_roi)
+    overlay = reg.execute(
+        ToolCall("t3", "inspect_region_diagnostics", {"include_overlay": True}),
+        ctx_roi,
+    )
+    assert overlay.ok and overlay.payload["source"] == "user_canvas_roi"
+    assert len(overlay.images) == 1
+    assert overlay.images[0].pixels.dtype == np.uint8 and overlay.images[0].pixels.ndim == 3
+    assert overlay.images[0].pixels.shape[2] == 3
+    assert max(overlay.images[0].pixels.shape[:2]) <= 512
+    assert state.revision == 0
+
+    # Tiny 2x2 preview must still succeed with include_overlay=True without PIL rectangle bounds error
+    tiny_px = np.full((2, 2, 3), 120, dtype=np.uint8)
+    tiny_req = build_request(state, state, [], tiny_px, tiny_px, question="Check tiny preview", roi=(0.0, 0.0, 1.0, 1.0))
+    tiny_out = reg.execute(ToolCall("t4", "inspect_region_diagnostics", {"include_overlay": True}), ToolContext(state=state, request=tiny_req))
+    assert tiny_out.ok and len(tiny_out.images) == 1 and tiny_out.images[0].pixels.shape == (2, 2, 3)
+
+
+def test_propose_trial_mask_bounds_guard_and_safe_coercion():
+    from pathlib import Path
+    import numpy as np
+
+    from photocoach.agent_tools import ToolCall, ToolContext, build_default_tool_registry
+    from photocoach.coach import build_request
+    from photocoach.state import StateStore
+
+    reg = build_default_tool_registry()
+    store = StateStore()
+    state = store.activate(Path("synthetic.ARW"), "photo-mask-guard")
+    preview = np.full((64, 96, 3), 90, dtype=np.uint8)
+    req = build_request(state, state, [], preview, preview, question="Dodge the sky cleanly")
+
+    render_calls = 0
+
+    def render_trial(values):
+        nonlocal render_calls
+        render_calls += 1
+        return preview.copy()
+
+    ctx = ToolContext(state=state, request=req, render_trial=render_trial, max_trials=5)
+    wf = {
+        "version": 1, "decision": "recommend", "objective": "Guard local mask geometry.",
+        "findings": [{"region": "whole", "observation": "Bright sky.", "interpretation": "Linear grad.", "category": "technical", "confidence": "medium"}],
+        "checks": [{"region": "whole", "metric": "visual", "direction": "visual", "expectation": "Balanced."}],
+        "uncertainty": "Reduced preview.",
+    }
+
+    def _mask(kind: str, name: str, start, end, **overrides):
+        doc = {
+            "operation": "create_mask",
+            "kind": kind,
+            "name": name,
+            "start": start,
+            "end": end,
+            "exposure_ev": -0.35,
+            "warmth": 0.0,
+            "highlights": -0.1,
+            "shadows": 0.0,
+            "inverted": False,
+            "angle": 0.0,
+            "feather": 0.0,
+            "luma_min": 0.0,
+            "luma_max": 1.0,
+            "luma_feather": 0.15,
+            "edge_aware": False,
+        }
+        doc.update(overrides)
+        return doc
+
+    bad_masks = [
+        _mask("linear", "PixelCoords", [420, 120], [900, 540]),
+        _mask("linear", "FarOvershoot", [-0.45, 0.1], [0.5, 0.8]),
+        _mask("radial", "Collapsed", [0.5, 0.5], [0.501, 0.501], feather=0.5),
+        _mask("radial", "HugeAngle", [0.25, 0.25], [0.75, 0.75], angle=185.0, feather=0.5),
+    ]
+    for idx, bad_mask in enumerate(bad_masks):
+        res = reg.execute(
+            ToolCall(f"bad_{idx}", "propose_and_preview_trial", {"actions": [bad_mask], "workflow": wf}),
+            ctx,
+        )
+        assert not res.ok and res.error == "mask_bounds"
+        assert res.payload["code"] == "mask_bounds"
+        assert res.payload["invalid_field"] and res.payload["recovery_hint"]
+    assert render_calls == 0
+
+    mild_actions = [
+        _mask(
+            "linear", "Clamped Sky", [-0.08, 0.04], [1.06, 0.52],
+            angle=12.0, feather=0.25, luma_min=0.70, luma_max=0.25,
+        ),
+        _mask(
+            "radial", "Clamped Subject", [0.22, 0.28], [0.78, 0.72],
+            exposure_ev=0.25, highlights=0.0, angle=-105.0, feather=0.5, luma_min=0.60, luma_max=0.20,
+        ),
+    ]
+    ok_res = reg.execute(
+        ToolCall("ok_mild", "propose_and_preview_trial", {"actions": mild_actions, "workflow": wf}),
+        ctx,
+    )
+    assert ok_res.ok and render_calls >= 1
+    coercions = ok_res.payload.get("mask_coercions") or []
+    assert len(coercions) >= 6
+    coerced = ok_res.payload.get("coerced_actions") or []
+    assert coerced[0]["start"] == [0.0, 0.04] and coerced[0]["end"] == [1.0, 0.52]
+    assert coerced[0]["luma_min"] == 0.25 and coerced[0]["luma_max"] == 0.7
+    assert coerced[0]["angle"] == 0.0 and coerced[0]["feather"] == 0.0
+    assert coerced[1]["angle"] == -90.0
+    assert coerced[1]["luma_min"] == 0.2 and coerced[1]["luma_max"] == 0.6
+
+
+def test_inspect_presets_and_snapshots_read_only_redaction_and_filtering():
+    import json
+    from pathlib import Path
+    import numpy as np
+
+    from photocoach.agent_tools import ToolCall, ToolContext, build_default_tool_registry
+    from photocoach.coach import build_request
+    from photocoach.presets import create_preset
+    from photocoach.snapshots import EditSnapshot
+    from photocoach.state import EditValues, StateStore
+
+    reg = build_default_tool_registry()
+    spec = next(s for s in reg.specs() if s.name == "inspect_presets_and_snapshots")
+    assert spec.read_only is True
+    assert spec.consumes_trial is False
+
+    store = StateStore()
+    state = store.activate(Path(r"C:\Private\Shoot\7C209999.ARW"), "d" * 64)
+    store.set_parameter("exposure_ev", 0.20)
+    _, presets_list = create_preset(
+        (),
+        r"C:\Private\7C209999.ARW sk-secret123456 " + "a" * 34,
+        EditValues(exposure_ev=0.35, contrast=0.10),
+    )
+    snap1 = store.save_snapshot(r"/Users/alice/Base_7C209999.ARW bearer abcdef1234567890123456")
+    store.set_parameter("contrast", 0.25)
+    snap2 = store.save_snapshot("Golden Boost")
+    store.set_compare_snapshot(snap1.id)
+    state = store.current
+    assert state is not None
+    rev_before = state.revision
+
+    px = np.full((32, 48, 3), 100, dtype=np.uint8)
+    req = build_request(state, state, store.events, px, px, question="Which preset or snapshot fits?")
+    ctx = ToolContext(state=state, request=req, user_presets=presets_list, snapshots=store.snapshots)
+
+    all_out = reg.execute(ToolCall("inv1", "inspect_presets_and_snapshots", {"scope": "all"}), ctx)
+    assert all_out.ok
+    assert all_out.payload["presets"]["builtin_count"] == 5
+    assert all_out.payload["presets"]["user_count"] == 1
+    assert all_out.payload["snapshots"]["count"] == 2
+    assert all_out.payload["snapshots"]["compare_active"] is True
+    snap_items = all_out.payload["snapshots"]["items"]
+    assert snap_items[0]["is_compare_target"] is True
+    assert snap_items[0]["diff_fields"] == ["contrast"]
+
+    blob = json.dumps(all_out.payload)
+    for secret in ("7C209999.ARW", "sk-secret", "Private", "alice", "d" * 32, "a" * 32, "abcdef1234567890123456"):
+        assert secret not in blob
+
+    limited = reg.execute(
+        ToolCall("inv2", "inspect_presets_and_snapshots", {
+            "scope": "presets", "include_builtin": False, "include_user": True, "max_items": 1,
+        }),
+        ctx,
+    )
+    assert limited.ok
+    assert "snapshots" not in limited.payload
+    assert limited.payload["presets"]["builtin"] == []
+    assert len(limited.payload["presets"]["user"]) == 1
+    assert store.current is state and store.current.revision == rev_before
+    assert store.snapshots == [snap1, snap2]

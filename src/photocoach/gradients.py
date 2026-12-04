@@ -259,16 +259,72 @@ class RenderGeometry:
         return replace(self,rect=(l,t+(b-t)*top/height,r,t+(b-t)*bottom/height),
                        target_size=(self.target_size[0],bottom-top))
 
-    def source_grid(self):
+    def subrect(self, left: int, top: int, right: int, bottom: int) -> "RenderGeometry":
+        """Return a sub-geometry spanning [left:right, top:bottom] inside target_size."""
+        tw, th = self.target_size
+        if (
+            isinstance(left, bool) or isinstance(top, bool)
+            or isinstance(right, bool) or isinstance(bottom, bool)
+            or not (0 <= left < right <= tw and 0 <= top < bottom <= th)
+        ):
+            raise ValueError("Subregion is outside the sample grid.")
+        l, t, r, b = self.rect
+        dx = (r - l) / tw
+        dy = (b - t) / th
+        return replace(
+            self,
+            rect=(
+                l if left == 0 else l + dx * left,
+                t if top == 0 else t + dy * top,
+                r if right == tw else l + dx * right,
+                b if bottom == th else t + dy * bottom,
+            ),
+            target_size=(right - left, bottom - top),
+        )
+
+    def source_grid(self, *, scratch=None, out=None):
         """Original pixel-center coordinates, before decoder-resolution scaling."""
-        l,t,r,b=self.rect; tw,th=self.target_size
-        cl,ct,_,_=crop_bounds(self.source_size,self.composition)
-        cw,ch=canvas_size(self.source_size,self.composition.angle)
-        x=cl+l+(np.arange(tw,dtype=np.float64)+.5)*(r-l)/tw-cw/2
-        y=ct+t+(np.arange(th,dtype=np.float64)+.5)*(b-t)/th-ch/2
-        a=math.radians(self.composition.angle); c,s=math.cos(a),math.sin(a)
-        return map_to_source(c*x[None,:]+s*y[:,None]+self.source_size[0]/2,
-                -s*x[None,:]+c*y[:,None]+self.source_size[1]/2,self.source_size,self.distortion)
+        l, t, r, b = self.rect
+        tw, th = self.target_size
+        cl, ct, _, _ = crop_bounds(self.source_size, self.composition)
+        cw, ch = canvas_size(self.source_size, self.composition.angle)
+        x = cl + l + (np.arange(tw, dtype=np.float64) + .5) * (r - l) / tw - cw / 2
+        y = ct + t + (np.arange(th, dtype=np.float64) + .5) * (b - t) / th - ch / 2
+        a = math.radians(self.composition.angle)
+        c, s = math.cos(a), math.sin(a)
+        out_x, out_y = (None, None) if out is None else out
+        if scratch is not None and self.distortion:
+            shape = (th, tw)
+            gx = scratch.get("map_gx", shape, np.float64)
+            gy = scratch.get("map_gy", shape, np.float64)
+            np.add((c * x)[None, :], (s * y)[:, None], out=gx)
+            gx += self.source_size[0] / 2
+            np.add((-s * x)[None, :], (c * y)[:, None], out=gy)
+            gy += self.source_size[1] / 2
+            return map_to_source(
+                gx, gy, self.source_size, self.distortion,
+                out_x=out_x, out_y=out_y, scratch=scratch,
+            )
+        if out is not None and not self.distortion:
+            np.add((c * x)[None, :], (s * y)[:, None], out=out_x)
+            out_x += self.source_size[0] / 2
+            np.add((-s * x)[None, :], (c * y)[:, None], out=out_y)
+            out_y += self.source_size[1] / 2
+            return out_x, out_y
+        rx, ry = map_to_source(
+            c * x[None, :] + s * y[:, None] + self.source_size[0] / 2,
+            -s * x[None, :] + c * y[:, None] + self.source_size[1] / 2,
+            self.source_size,
+            self.distortion,
+        )
+        if out is not None:
+            np.copyto(out_x, rx)
+            np.copyto(out_y, ry)
+            return out_x, out_y
+        return rx, ry
+
+
+_DEFAULT_SOURCE_GRID = RenderGeometry.source_grid
 
 
 def source_point(point,source_size,composition,*,inverse=False,distortion=0.):
@@ -286,17 +342,38 @@ def source_point(point,source_size,composition,*,inverse=False,distortion=0.):
     return map_to_source(c*x+s*y+source_size[0]/2,-s*x+c*y+source_size[1]/2,source_size,distortion)
 
 
-def _brush_weight_strip(gradient: BrushMask, sx: np.ndarray, sy: np.ndarray, source_size: tuple[int, int]) -> np.ndarray:
+def _brush_weight_strip(
+    gradient: BrushMask,
+    sx: np.ndarray,
+    sy: np.ndarray,
+    source_size: tuple[int, int],
+    *,
+    scratch=None,
+    out: np.ndarray | None = None,
+) -> np.ndarray:
     """Evaluate a BrushMask on one bounded row strip in original-pixel coordinates."""
     w, h = source_size
     ref = float(min(w, h))
-    sx_f = np.asarray(sx, dtype=np.float32)
-    sy_f = np.asarray(sy, dtype=np.float32)
+    shape = sx.shape
+    if scratch is not None:
+        sx_f = scratch.get("gb_sxf", shape, np.float32)
+        sy_f = scratch.get("gb_syf", shape, np.float32)
+        np.copyto(sx_f, sx, casting="unsafe")
+        np.copyto(sy_f, sy, casting="unsafe")
+    else:
+        sx_f = np.asarray(sx, dtype=np.float32)
+        sy_f = np.asarray(sy, dtype=np.float32)
     sx_min = float(sx_f.min())
     sx_max = float(sx_f.max())
     sy_min = float(sy_f.min())
     sy_max = float(sy_f.max())
-    weight = np.zeros(sx_f.shape, dtype=np.float32)
+    if out is None:
+        weight = np.zeros(sx_f.shape, dtype=np.float32)
+    else:
+        weight = out
+        weight.fill(np.float32(0.0))
+    mask_box = scratch.get("gb_box", shape, np.bool_) if scratch is not None else np.empty(shape, dtype=np.bool_)
+    tmp_box = scratch.get("gb_tmpb", shape, np.bool_) if scratch is not None else np.empty(shape, dtype=np.bool_)
     for stroke in gradient.strokes:
         r_px = np.float32(max(1e-6, stroke.radius * ref))
         r_px2 = np.float32(r_px * r_px)
@@ -307,12 +384,13 @@ def _brush_weight_strip(gradient: BrushMask, sx: np.ndarray, sy: np.ndarray, sou
         y0, y1 = min(py) - pad, max(py) + pad
         if sx_max < x0 or sx_min > x1 or sy_max < y0 or sy_min > y1:
             continue
-        mask_box = (
-            (sx_f >= np.float32(x0))
-            & (sx_f <= np.float32(x1))
-            & (sy_f >= np.float32(y0))
-            & (sy_f <= np.float32(y1))
-        )
+        np.greater_equal(sx_f, np.float32(x0), out=mask_box)
+        np.less_equal(sx_f, np.float32(x1), out=tmp_box)
+        mask_box &= tmp_box
+        np.greater_equal(sy_f, np.float32(y0), out=tmp_box)
+        mask_box &= tmp_box
+        np.less_equal(sy_f, np.float32(y1), out=tmp_box)
+        mask_box &= tmp_box
         rows_any = np.any(mask_box, axis=1)
         if not rows_any.any():
             continue
@@ -323,15 +401,24 @@ def _brush_weight_strip(gradient: BrushMask, sx: np.ndarray, sy: np.ndarray, sou
         c_hi = int(len(cols_any) - np.argmax(cols_any[::-1]))
         sub_sx = sx_f[r_lo:r_hi, c_lo:c_hi]
         sub_sy = sy_f[r_lo:r_hi, c_lo:c_hi]
+        sub_shape = sub_sx.shape
         sub_sx_min = float(sub_sx.min())
         sub_sx_max = float(sub_sx.max())
         sub_sy_min = float(sub_sy.min())
         sub_sy_max = float(sub_sy.max())
-        min_d2 = np.full(sub_sx.shape, np.inf, dtype=np.float32)
-        dx = np.empty(sub_sx.shape, dtype=np.float32)
-        dy = np.empty(sub_sx.shape, dtype=np.float32)
-        t_buf = np.empty(sub_sx.shape, dtype=np.float32)
-        d2 = np.empty(sub_sx.shape, dtype=np.float32)
+        if scratch is not None:
+            min_d2 = scratch.get("gb_md2", sub_shape, np.float32)
+            dx = scratch.get("gb_dx", sub_shape, np.float32)
+            dy = scratch.get("gb_dy", sub_shape, np.float32)
+            t_buf = scratch.get("gb_tb", sub_shape, np.float32)
+            d2 = scratch.get("gb_d2", sub_shape, np.float32)
+            min_d2.fill(np.inf)
+        else:
+            min_d2 = np.full(sub_shape, np.inf, dtype=np.float32)
+            dx = np.empty(sub_shape, dtype=np.float32)
+            dy = np.empty(sub_shape, dtype=np.float32)
+            t_buf = np.empty(sub_shape, dtype=np.float32)
+            d2 = np.empty(sub_shape, dtype=np.float32)
         if len(px) == 1:
             ax, ay = np.float32(px[0]), np.float32(py[0])
             np.subtract(sub_sx, ax, out=dx)
@@ -397,74 +484,280 @@ def _brush_weight_strip(gradient: BrushMask, sx: np.ndarray, sy: np.ndarray, sou
     return weight
 
 
-def gradient_weight(gradient,geometry,grid=None):
-    sx,sy=geometry.source_grid() if grid is None else grid
-    w,h=geometry.source_size
-    if isinstance(gradient,BrushMask):
-        if sx.shape[0]<=128:
-            return _brush_weight_strip(gradient,sx,sy,(w,h))
-        weight=np.empty(sx.shape,dtype=np.float32)
-        for top in range(0,sx.shape[0],128):
-            bottom=min(sx.shape[0],top+128)
-            weight[top:bottom]=_brush_weight_strip(gradient,sx[top:bottom],sy[top:bottom],(w,h))
-        return weight
-    if isinstance(gradient,RadialGradient):
-        cx=(gradient.start[0]+gradient.end[0])*w/2
-        cy=(gradient.start[1]+gradient.end[1])*h/2
-        rx=abs(gradient.end[0]-gradient.start[0])*w/2
-        ry=abs(gradient.end[1]-gradient.start[1])*h/2
-        dx,dy=sx-cx,sy-cy
-        if gradient.angle:
-            rad=math.radians(gradient.angle)
-            ca,sa=math.cos(rad),math.sin(rad)
-            dx,dy=ca*dx+sa*dy,-sa*dx+ca*dy
-        radius=np.sqrt((dx/rx)**2+(dy/ry)**2)
-        if gradient.feather:
-            t=np.clip((radius-(1-gradient.feather))/gradient.feather,0,1).astype(np.float32)
-            weight=np.clip(
-                np.float32(1)-t*t*t*(t*(np.float32(6)*t-np.float32(15))+np.float32(10)),
-                np.float32(0),
-                np.float32(1),
+def gradient_weight(gradient, geometry, grid=None, *, scratch=None, out=None):
+    sx, sy = (geometry.source_grid(scratch=scratch) if grid is None else grid)
+    w, h = geometry.source_size
+    if isinstance(gradient, BrushMask):
+        if sx.shape[0] <= 296:
+            return _brush_weight_strip(gradient, sx, sy, (w, h), scratch=scratch, out=out)
+        weight = np.empty(sx.shape, dtype=np.float32) if out is None else out
+        for top in range(0, sx.shape[0], 128):
+            bottom = min(sx.shape[0], top + 128)
+            _brush_weight_strip(
+                gradient, sx[top:bottom], sy[top:bottom], (w, h),
+                scratch=scratch, out=weight[top:bottom],
             )
+        return weight
+    if isinstance(gradient, RadialGradient):
+        cx = (gradient.start[0] + gradient.end[0]) * w / 2
+        cy = (gradient.start[1] + gradient.end[1]) * h / 2
+        rx = abs(gradient.end[0] - gradient.start[0]) * w / 2
+        ry = abs(gradient.end[1] - gradient.start[1]) * h / 2
+        shape = sx.shape
+        if scratch is not None:
+            weight = np.empty(shape, dtype=np.float32) if out is None else out
+            has_rot = bool(gradient.angle)
+            if has_rot:
+                rad = math.radians(gradient.angle)
+                ca, sa = math.cos(rad), math.sin(rad)
+            sub_h = 64
+            for st in range(0, shape[0], sub_h):
+                en = min(shape[0], st + sub_h)
+                ch_shape = (en - st, shape[1])
+                dx = scratch.get("gw_dx", ch_shape, np.float64)
+                dy = scratch.get("gw_dy", ch_shape, np.float64)
+                tmp64 = scratch.get("gw_tmp64", ch_shape, np.float64)
+                np.subtract(sx[st:en], cx, out=dx)
+                np.subtract(sy[st:en], cy, out=dy)
+                if has_rot:
+                    # Preserve exact ca*dx + sa*dy and -sa*dx + ca*dy without extra full allocations.
+                    dx_rot = scratch.get("gw_dxr", ch_shape, np.float64)
+                    np.multiply(ca, dx, out=dx_rot)
+                    np.multiply(sa, dy, out=tmp64)
+                    dx_rot += tmp64
+                    np.multiply(-sa, dx, out=dx)
+                    np.multiply(ca, dy, out=tmp64)
+                    dx += tmp64
+                    dy, dx = dx, dx_rot
+                dx /= rx
+                dx *= dx
+                dy /= ry
+                dy *= dy
+                dx += dy
+                np.sqrt(dx, out=dx)
+                radius = dx
+                w_sub = weight[st:en]
+                if gradient.feather:
+                    t = scratch.get("gw_t", ch_shape, np.float32)
+                    tmp32 = scratch.get("gw_t32", ch_shape, np.float32)
+                    radius -= (1 - gradient.feather)
+                    radius /= gradient.feather
+                    np.clip(radius, 0, 1, out=radius)
+                    np.copyto(t, radius, casting="unsafe")
+                    np.multiply(np.float32(6), t, out=tmp32)
+                    tmp32 -= np.float32(15)
+                    tmp32 *= t
+                    tmp32 += np.float32(10)
+                    np.multiply(t, t, out=w_sub)
+                    w_sub *= t
+                    w_sub *= tmp32
+                    np.subtract(np.float32(1), w_sub, out=w_sub)
+                    np.clip(w_sub, np.float32(0), np.float32(1), out=w_sub)
+                else:
+                    mask_r = scratch.get("gw_m", ch_shape, np.bool_)
+                    np.less_equal(radius, 1, out=mask_r)
+                    np.copyto(w_sub, mask_r, casting="unsafe")
         else:
-            weight=(radius<=1).astype(np.float32)
-        return np.float32(1)-weight if gradient.inverted else weight
-    ax,ay=gradient.start[0]*w,gradient.start[1]*h
-    dx,dy=(gradient.end[0]-gradient.start[0])*w,(gradient.end[1]-gradient.start[1])*h
-    t=np.clip(((sx-ax)*dx+(sy-ay)*dy)/(dx*dx+dy*dy),0,1).astype(np.float32)
-    t=t*t*(np.float32(3)-np.float32(2)*t)
-    return t if gradient.inverted else np.float32(1)-t
+            dx, dy = sx - cx, sy - cy
+            if gradient.angle:
+                rad = math.radians(gradient.angle)
+                ca, sa = math.cos(rad), math.sin(rad)
+                dx, dy = ca * dx + sa * dy, -sa * dx + ca * dy
+            radius = np.sqrt((dx / rx) ** 2 + (dy / ry) ** 2)
+            if gradient.feather:
+                t = np.clip((radius - (1 - gradient.feather)) / gradient.feather, 0, 1).astype(np.float32)
+                weight = np.clip(
+                    np.float32(1) - t * t * t * (t * (np.float32(6) * t - np.float32(15)) + np.float32(10)),
+                    np.float32(0),
+                    np.float32(1),
+                )
+            else:
+                weight = (radius <= 1).astype(np.float32)
+            if out is not None:
+                np.copyto(out, weight)
+                weight = out
+        if gradient.inverted:
+            np.subtract(np.float32(1), weight, out=weight)
+        return weight
+    ax, ay = gradient.start[0] * w, gradient.start[1] * h
+    dx, dy = (gradient.end[0] - gradient.start[0]) * w, (gradient.end[1] - gradient.start[1]) * h
+    denom_len2 = dx * dx + dy * dy
+    if scratch is not None:
+        shape = sx.shape
+        weight = np.empty(shape, dtype=np.float32) if out is None else out
+        sub_h = 64
+        for st in range(0, shape[0], sub_h):
+            en = min(shape[0], st + sub_h)
+            ch_shape = (en - st, shape[1])
+            gx_s = scratch.get("gw_dx", ch_shape, np.float64)
+            gy_s = scratch.get("gw_dy", ch_shape, np.float64)
+            t = scratch.get("gw_t", ch_shape, np.float32)
+            tmp32 = scratch.get("gw_t32", ch_shape, np.float32)
+            w_sub = weight[st:en]
+            np.subtract(sx[st:en], ax, out=gx_s)
+            gx_s *= dx
+            np.subtract(sy[st:en], ay, out=gy_s)
+            gy_s *= dy
+            gx_s += gy_s
+            gx_s /= denom_len2
+            np.clip(gx_s, 0, 1, out=gx_s)
+            np.copyto(t, gx_s, casting="unsafe")
+            np.multiply(np.float32(2), t, out=tmp32)
+            np.subtract(np.float32(3), tmp32, out=tmp32)
+            np.multiply(t, t, out=w_sub)
+            w_sub *= tmp32
+            if not gradient.inverted:
+                np.subtract(np.float32(1), w_sub, out=w_sub)
+        return weight
+    t = np.clip(((sx - ax) * dx + (sy - ay) * dy) / denom_len2, 0, 1).astype(np.float32)
+    t = t * t * (np.float32(3) - np.float32(2) * t)
+    res = t if gradient.inverted else np.float32(1) - t
+    if out is not None:
+        np.copyto(out, res)
+        return out
+    return res
 
 
-def perceptual_luma_guide(linear_rgb: np.ndarray, global_ev: float = 0.0) -> np.ndarray:
+def perceptual_luma_guide(
+    linear_rgb: np.ndarray,
+    global_ev: float = 0.0,
+    *,
+    scratch=None,
+    out: np.ndarray | None = None,
+) -> np.ndarray:
     """Approximate perceptual luminance [0, 1] in linear-light working space for mask gating."""
     scale = np.float32(2.0 ** global_ev)
-    y = (
+    shape = linear_rgb.shape[:2]
+    y = np.empty(shape, dtype=np.float32) if out is None else out
+    if scratch is not None:
+        sub_h = 64
+        for st in range(0, shape[0], sub_h):
+            en = min(shape[0], st + sub_h)
+            ch_shape = (en - st, shape[1])
+            tmp = scratch.get("gm_tmp", ch_shape, np.float32)
+            ys = y[st:en]
+            rs = linear_rgb[st:en]
+            np.multiply(np.float32(0.2126), rs[..., 0], out=ys)
+            np.multiply(np.float32(0.7152), rs[..., 1], out=tmp)
+            ys += tmp
+            np.multiply(np.float32(0.0722), rs[..., 2], out=tmp)
+            ys += tmp
+            ys *= scale
+            np.clip(ys, np.float32(0.0), np.float32(1.0), out=ys)
+            np.power(ys, np.float32(1.0 / 2.2), out=ys)
+        return y
+    y[:] = (
         np.float32(0.2126) * linear_rgb[..., 0]
         + np.float32(0.7152) * linear_rgb[..., 1]
         + np.float32(0.0722) * linear_rgb[..., 2]
     ) * scale
     np.clip(y, np.float32(0.0), np.float32(1.0), out=y)
-    return np.power(y, np.float32(1.0 / 2.2)).astype(np.float32, copy=False)
+    np.power(y, np.float32(1.0 / 2.2), out=y)
+    return y
 
 
-def _luma_range_weight(guide_l: np.ndarray, luma_min: float, luma_max: float, luma_feather: float) -> np.ndarray:
+def _luma_range_weight(
+    guide_l: np.ndarray,
+    luma_min: float,
+    luma_max: float,
+    luma_feather: float,
+    *,
+    scratch=None,
+    out: np.ndarray | None = None,
+) -> np.ndarray:
     """Smooth perceptual luminance gating window in [0, 1]."""
-    out = np.ones(guide_l.shape, dtype=np.float32)
+    shape = guide_l.shape
+    res = np.empty(shape, dtype=np.float32) if out is None else out
     feather = float(luma_feather)
+    if scratch is not None:
+        sub_h = 64
+        for st in range(0, shape[0], sub_h):
+            en = min(shape[0], st + sub_h)
+            ch_shape = (en - st, shape[1])
+            g_sub = guide_l[st:en]
+            o_sub = res[st:en]
+            o_sub.fill(np.float32(1.0))
+            t_buf = scratch.get("gm_t", ch_shape, np.float32)
+            tmp = scratch.get("gm_tmp", ch_shape, np.float32)
+            if luma_min > 0.0:
+                if feather > 1e-6:
+                    np.subtract(g_sub, np.float32(luma_min - feather), out=t_buf)
+                    t_buf /= np.float32(feather)
+                    np.clip(t_buf, np.float32(0.0), np.float32(1.0), out=t_buf)
+                    np.multiply(np.float32(2.0), t_buf, out=tmp)
+                    np.subtract(np.float32(3.0), tmp, out=tmp)
+                    t_buf *= t_buf
+                    t_buf *= tmp
+                    o_sub *= t_buf
+                else:
+                    o_sub *= (g_sub >= np.float32(luma_min)).astype(np.float32)
+            if luma_max < 1.0:
+                if feather > 1e-6:
+                    np.subtract(np.float32(luma_max + feather), g_sub, out=t_buf)
+                    t_buf /= np.float32(feather)
+                    np.clip(t_buf, np.float32(0.0), np.float32(1.0), out=t_buf)
+                    np.multiply(np.float32(2.0), t_buf, out=tmp)
+                    np.subtract(np.float32(3.0), tmp, out=tmp)
+                    t_buf *= t_buf
+                    t_buf *= tmp
+                    o_sub *= t_buf
+                else:
+                    o_sub *= (g_sub <= np.float32(luma_max)).astype(np.float32)
+        return res
+    res.fill(np.float32(1.0))
+    t_buf = np.empty(shape, dtype=np.float32)
+    tmp = np.empty(shape, dtype=np.float32)
     if luma_min > 0.0:
         if feather > 1e-6:
-            t = np.clip((guide_l - np.float32(luma_min - feather)) / np.float32(feather), np.float32(0.0), np.float32(1.0))
-            out *= t * t * (np.float32(3.0) - np.float32(2.0) * t)
+            np.subtract(guide_l, np.float32(luma_min - feather), out=t_buf)
+            t_buf /= np.float32(feather)
+            np.clip(t_buf, np.float32(0.0), np.float32(1.0), out=t_buf)
+            np.multiply(np.float32(2.0), t_buf, out=tmp)
+            np.subtract(np.float32(3.0), tmp, out=tmp)
+            t_buf *= t_buf
+            t_buf *= tmp
+            res *= t_buf
         else:
-            out *= (guide_l >= np.float32(luma_min)).astype(np.float32)
+            res *= (guide_l >= np.float32(luma_min)).astype(np.float32)
     if luma_max < 1.0:
         if feather > 1e-6:
-            t = np.clip((np.float32(luma_max + feather) - guide_l) / np.float32(feather), np.float32(0.0), np.float32(1.0))
-            out *= t * t * (np.float32(3.0) - np.float32(2.0) * t)
+            np.subtract(np.float32(luma_max + feather), guide_l, out=t_buf)
+            t_buf /= np.float32(feather)
+            np.clip(t_buf, np.float32(0.0), np.float32(1.0), out=t_buf)
+            np.multiply(np.float32(2.0), t_buf, out=tmp)
+            np.subtract(np.float32(3.0), tmp, out=tmp)
+            t_buf *= t_buf
+            t_buf *= tmp
+            res *= t_buf
         else:
-            out *= (guide_l <= np.float32(luma_max)).astype(np.float32)
-    return out
+            res *= (guide_l <= np.float32(luma_max)).astype(np.float32)
+    return res
+
+
+def _prepare_guided_mask_guide(
+    guide_l: np.ndarray,
+    radius: int = MASK_EDGE_RADIUS,
+    eps: float = MASK_EDGE_EPS,
+    *,
+    scratch=None,
+    mean_out: np.ndarray | None = None,
+    denom_out: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Precompute shared luminance guide statistics once per strip across active edge-aware masks."""
+    from .detail import _box_mean_plane
+
+    guide = np.asarray(guide_l, dtype=np.float32)
+    shape = guide.shape
+    mean_i = _box_mean_plane(guide, radius, scratch=scratch, out=mean_out)
+    tmp = scratch.get("gf_tmp", shape, np.float32) if scratch is not None else np.empty(shape, dtype=np.float32)
+    np.multiply(guide, guide, out=tmp)
+    denom = np.empty(shape, dtype=np.float32) if denom_out is None else denom_out
+    _box_mean_plane(tmp, radius, scratch=scratch, out=denom)
+    np.multiply(mean_i, mean_i, out=tmp)
+    denom -= tmp
+    np.maximum(denom, np.float32(0.0), out=denom)
+    denom += np.float32(eps)
+    return guide, mean_i, denom
 
 
 def _guided_filter_mask(
@@ -472,53 +765,179 @@ def _guided_filter_mask(
     guide_l: np.ndarray,
     radius: int = MASK_EDGE_RADIUS,
     eps: float = MASK_EDGE_EPS,
+    *,
+    scratch=None,
+    precomputed_guide: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
+    out: np.ndarray | None = None,
 ) -> np.ndarray:
     """Edge-aware mask refinement guided by perceptual image luminance."""
-    from .detail import _box_mean_stack
-    guide = np.asarray(guide_l, dtype=np.float32)
+    from .detail import _box_mean_plane
+
     w = np.asarray(weight, dtype=np.float32)
-    stack = np.stack((guide, w, guide * w, guide * guide), axis=0)
-    mean_i, mean_p, mean_ip, mean_ii = _box_mean_stack(stack, radius)
-    var_i = np.maximum(mean_ii - mean_i * mean_i, np.float32(0.0))
-    cov_ip = mean_ip - mean_i * mean_p
-    a = cov_ip / (var_i + np.float32(eps))
-    b = mean_p - a * mean_i
-    mean_a, mean_b = _box_mean_stack(np.stack((a, b), axis=0), radius)
-    return np.clip(mean_a * guide + mean_b, np.float32(0.0), np.float32(1.0)).astype(np.float32, copy=False)
+    shape = w.shape
+    if precomputed_guide is None:
+        if guide_l is None or np.asarray(guide_l).shape != shape:
+            raise ValueError("Guided mask filter requires a luminance guide matching mask shape.")
+    dst = np.empty(shape, dtype=np.float32) if out is None else out
+    if w.size > 0:
+        w_min = float(w.min())
+        w_max = float(w.max())
+        if w_min == 0.0 and w_max == 0.0:
+            dst.fill(np.float32(0.0))
+            return dst
+        k_val = np.float32(2 * radius + 1)
+        if w_min == 1.0 and w_max == 1.0 and k_val * np.float32(1.0 / (2 * radius + 1)) == np.float32(1.0):
+            dst.fill(np.float32(1.0))
+            return dst
+
+    if precomputed_guide is None:
+        guide, mean_i, denom = _prepare_guided_mask_guide(guide_l, radius, eps, scratch=scratch)
+    else:
+        guide, mean_i, denom = precomputed_guide
+    if scratch is not None:
+        mean_p = scratch.get("gf_mp", shape, np.float32)
+        mean_ip = scratch.get("gf_mip", shape, np.float32)
+        a = scratch.get("gf_a", shape, np.float32)
+        b = scratch.get("gf_b", shape, np.float32)
+        tmp = scratch.get("gf_tmp", shape, np.float32)
+    else:
+        mean_p = np.empty(shape, dtype=np.float32)
+        mean_ip = np.empty(shape, dtype=np.float32)
+        a = np.empty(shape, dtype=np.float32)
+        b = np.empty(shape, dtype=np.float32)
+        tmp = np.empty(shape, dtype=np.float32)
+    _box_mean_plane(w, radius, scratch=scratch, out=mean_p)
+    np.multiply(guide, w, out=tmp)
+    _box_mean_plane(tmp, radius, scratch=scratch, out=mean_ip)
+    np.multiply(mean_i, mean_p, out=tmp)
+    np.subtract(mean_ip, tmp, out=a)
+    a /= denom
+    np.multiply(a, mean_i, out=tmp)
+    np.subtract(mean_p, tmp, out=b)
+    mean_a = mean_p
+    mean_b = mean_ip
+    _box_mean_plane(a, radius, scratch=scratch, out=mean_a)
+    _box_mean_plane(b, radius, scratch=scratch, out=mean_b)
+    np.multiply(mean_a, guide, out=dst)
+    dst += mean_b
+    np.clip(dst, np.float32(0.0), np.float32(1.0), out=dst)
+    return dst
 
 
-def effective_mask_weight(gradient, geometry, grid=None, guide_l=None) -> np.ndarray:
+def effective_mask_weight(
+    gradient,
+    geometry,
+    grid=None,
+    guide_l=None,
+    *,
+    scratch=None,
+    precomputed_guide=None,
+    out: np.ndarray | None = None,
+) -> np.ndarray:
     """Evaluate spatial geometry plus optional luminance range and edge-aware snapping."""
-    weight = gradient_weight(gradient, geometry, grid)
+    weight = gradient_weight(gradient, geometry, grid, scratch=scratch, out=out)
     if guide_l is not None:
+        if weight.size > 0 and float(weight.min()) == 0.0 and float(weight.max()) == 0.0:
+            return weight
         if gradient.has_luma_range:
-            weight = (weight * _luma_range_weight(guide_l, gradient.luma_min, gradient.luma_max, gradient.luma_feather)).astype(np.float32, copy=False)
+            lw = scratch.get("gm_lw", weight.shape, np.float32) if scratch is not None else None
+            lw_res = _luma_range_weight(
+                guide_l, gradient.luma_min, gradient.luma_max, gradient.luma_feather,
+                scratch=scratch, out=lw,
+            )
+            weight *= lw_res
         if gradient.edge_aware:
-            weight = _guided_filter_mask(weight, guide_l)
+            weight = _guided_filter_mask(
+                weight, guide_l, scratch=scratch, precomputed_guide=precomputed_guide, out=weight,
+            )
     return weight
 
 
-def local_mask_fields(gradients, geometry, highlights, shadows, grid=None, guide_l=None):
+def local_mask_fields(
+    gradients,
+    geometry,
+    highlights,
+    shadows,
+    grid=None,
+    guide_l=None,
+    *,
+    scratch=None,
+    reuse_outputs: bool = False,
+):
     """Evaluate tone fields and warmth field together so each active mask runs once."""
-    grid = geometry.source_grid() if grid is None else grid
+    grid = geometry.source_grid(scratch=scratch) if grid is None else grid
     shape = (geometry.target_size[1], geometry.target_size[0])
-    ev = np.zeros(shape, np.float32)
-    hl = np.full(shape, highlights, np.float32)
-    sh = np.full(shape, shadows, np.float32)
+    if reuse_outputs and scratch is not None:
+        ev = scratch.get("lmf_ev", shape, np.float32)
+        ev.fill(np.float32(0.0))
+        hl = scratch.get("lmf_hl", shape, np.float32)
+        hl.fill(np.float32(highlights))
+        sh = scratch.get("lmf_sh", shape, np.float32)
+        sh.fill(np.float32(shadows))
+        w_buf = scratch.get("lmf_w", shape, np.float32)
+    else:
+        ev = np.zeros(shape, np.float32)
+        hl = np.full(shape, highlights, np.float32)
+        sh = np.full(shape, shadows, np.float32)
+        w_buf = scratch.get("lmf_w", shape, np.float32) if scratch is not None else None
     wf = None
+    precomputed = None
+    acc_tmp = scratch.get("gm_acc", shape, np.float32) if scratch is not None else np.empty(shape, np.float32)
+    k_edge = np.float32(2 * MASK_EDGE_RADIUS + 1)
+    edge_ones_exact = k_edge * np.float32(1.0 / (2 * MASK_EDGE_RADIUS + 1)) == np.float32(1.0)
     for g in gradients:
-        if g.active:
-            weight = effective_mask_weight(g, geometry, grid, guide_l=guide_l)
-            if g.exposure_ev:
-                ev += weight * np.float32(g.exposure_ev)
-            if g.highlights:
-                hl += weight * np.float32(g.highlights)
-            if g.shadows:
-                sh += weight * np.float32(g.shadows)
-            if g.warmth:
-                if wf is None:
+        if not g.active:
+            continue
+        weight = gradient_weight(g, geometry, grid, scratch=scratch, out=w_buf)
+        if weight.size > 0:
+            w_min = float(weight.min())
+            w_max = float(weight.max())
+            if w_min == 0.0 and w_max == 0.0:
+                if not reuse_outputs and g.warmth and wf is None:
                     wf = np.zeros(shape, np.float32)
-                wf += weight * np.float32(g.warmth)
+                continue
+            if guide_l is not None:
+                if g.has_luma_range:
+                    lw_buf = scratch.get("gm_lw", shape, np.float32) if scratch is not None else None
+                    lw_res = _luma_range_weight(
+                        guide_l, g.luma_min, g.luma_max, g.luma_feather,
+                        scratch=scratch, out=lw_buf,
+                    )
+                    weight *= lw_res
+                    w_min = float(weight.min())
+                    w_max = float(weight.max())
+                    if w_min == 0.0 and w_max == 0.0:
+                        if not reuse_outputs and g.warmth and wf is None:
+                            wf = np.zeros(shape, np.float32)
+                        continue
+                if g.edge_aware and not (w_min == 1.0 and w_max == 1.0 and edge_ones_exact):
+                    if precomputed is None:
+                        precomputed = _prepare_guided_mask_guide(
+                            guide_l, scratch=scratch,
+                            mean_out=scratch.get("gmg_mi", shape, np.float32) if scratch is not None else None,
+                            denom_out=scratch.get("gmg_dn", shape, np.float32) if scratch is not None else None,
+                        )
+                    weight = _guided_filter_mask(
+                        weight, guide_l, scratch=scratch, precomputed_guide=precomputed, out=weight,
+                    )
+        if g.exposure_ev:
+            np.multiply(weight, np.float32(g.exposure_ev), out=acc_tmp)
+            ev += acc_tmp
+        if g.highlights:
+            np.multiply(weight, np.float32(g.highlights), out=acc_tmp)
+            hl += acc_tmp
+        if g.shadows:
+            np.multiply(weight, np.float32(g.shadows), out=acc_tmp)
+            sh += acc_tmp
+        if g.warmth:
+            if wf is None:
+                if reuse_outputs and scratch is not None:
+                    wf = scratch.get("lmf_wf", shape, np.float32)
+                    wf.fill(np.float32(0.0))
+                else:
+                    wf = np.zeros(shape, np.float32)
+            np.multiply(weight, np.float32(g.warmth), out=acc_tmp)
+            wf += acc_tmp
     np.clip(hl, -1, 1, out=hl)
     np.clip(sh, -1, 1, out=sh)
     if wf is not None:
@@ -554,16 +973,83 @@ def warmth_field(gradients,geometry,grid=None,guide_l=None):
     return wf
 
 
+CLIPPING_OVERLAY_MODES = ("combined", "rgb")
+COMBINED_CLIPPING_HIGH_RGBA = (255, 70, 70, 170)
+COMBINED_CLIPPING_BLACK_RGBA = (65, 115, 255, 170)
+CHANNEL_CLIPPING_BLACK_RGBA = (76, 68, 248, 190)
+# Index bitmask: (R == 255) << 2 | (G == 255) << 1 | (B == 255).
+# Bitmask 7 (all 255) uses dark charcoal-slate so pure-white blowout contrasts cleanly.
+CHANNEL_CLIPPING_HIGHLIGHT_LUT = np.array(
+    [
+        (0, 0, 0, 0),        # 0: none
+        (56, 176, 255, 185),  # 1: B
+        (56, 224, 104, 185),  # 2: G
+        (54, 228, 234, 190),  # 3: G + B (cyan)
+        (255, 68, 68, 185),   # 4: R
+        (242, 82, 232, 190),  # 5: R + B (magenta)
+        (255, 206, 44, 190),  # 6: R + G (yellow)
+        (48, 48, 56, 205),    # 7: R + G + B (neutral ceiling)
+    ],
+    dtype=np.uint8,
+)
+CHANNEL_CLIPPING_HIGHLIGHT_LUT.setflags(write=False)
+
+
+def clipping_overlay_rgba(
+    pixels: np.ndarray,
+    *,
+    mode: str = "combined",
+    check_budget: bool = False,
+) -> np.ndarray:
+    """Compute a read-only RGBA SDR clipping overlay from an H x W x 3 uint8 image."""
+    if (
+        not isinstance(pixels, np.ndarray)
+        or pixels.ndim != 3
+        or pixels.shape[2] != 3
+        or pixels.dtype != np.uint8
+        or pixels.shape[0] < 1
+        or pixels.shape[1] < 1
+    ):
+        raise ValueError("Clipping overlay input must be a non-empty H x W x 3 uint8 RGB array.")
+    if mode not in CLIPPING_OVERLAY_MODES:
+        raise ValueError(f"Unsupported clipping overlay mode: {mode!r}")
+    if check_budget and pixels.nbytes * 7 / 3 + 1600 * 1600 * 3 > 64 * 1024 ** 2:
+        raise MemoryError("Overlay exceeds display memory budget; zoom in or resize the window.")
+    h, w = pixels.shape[:2]
+    result = np.zeros((h, w, 4), np.uint8)
+    for top in range(0, h, 128):
+        bottom = min(h, top + 128)
+        block = result[top:bottom]
+        image = pixels[top:bottom]
+        if mode == "combined":
+            block[np.any(image == 255, axis=2)] = COMBINED_CLIPPING_HIGH_RGBA
+            block[np.all(image == 0, axis=2)] = COMBINED_CLIPPING_BLACK_RGBA
+        else:
+            r, g, b = image[..., 0], image[..., 1], image[..., 2]
+            code = (
+                ((r == 255).astype(np.uint8) << 2)
+                | ((g == 255).astype(np.uint8) << 1)
+                | (b == 255).astype(np.uint8)
+            )
+            block[:] = CHANNEL_CLIPPING_HIGHLIGHT_LUT[code]
+            block[(r | g | b) == 0] = CHANNEL_CLIPPING_BLACK_RGBA
+    result.setflags(write=False)
+    return result
+
+
 @dataclass(frozen=True)
 class OverlaySpec:
     mode: str
     gradient: LinearGradient | None = None
+    channel_mode: str = "combined"
 
 
 def overlay_pixels(pixels,geometry,spec):
     """One bounded display-only RGBA overlay; never part of image processing."""
     if spec is None:
         return None
+    if spec.mode == "clipping":
+        return clipping_overlay_rgba(pixels, mode=spec.channel_mode, check_budget=True)
     if pixels.nbytes*7/3+1600*1600*3>64*1024**2:
         raise MemoryError("Overlay exceeds display memory budget; zoom in or resize the window.")
     h,w=pixels.shape[:2]
@@ -572,11 +1058,7 @@ def overlay_pixels(pixels,geometry,spec):
     edge_halo = MASK_EDGE_HALO_PX if (uses_guide and spec.gradient.edge_aware) else 0
     for top in range(0,h,128):
         bottom=min(h,top+128); block=result[top:bottom]
-        if spec.mode=="clipping":
-            image=pixels[top:bottom]
-            block[np.any(image==255,axis=2)]=(255,70,70,170)
-            block[np.all(image==0,axis=2)]=(65,115,255,170)
-        elif spec.mode=="mask" and spec.gradient:
+        if spec.mode=="mask" and spec.gradient:
             if uses_guide:
                 p_top = max(0, top - edge_halo)
                 p_bottom = min(h, bottom + edge_halo)

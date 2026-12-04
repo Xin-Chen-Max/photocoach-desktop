@@ -176,7 +176,7 @@ def test_legacy_history_migration_is_complete_strict_and_read_only(tmp_path, ver
     original = copy.deepcopy(data)
     upgraded = upgrade_project(data)
     undo, redo = validate_project(upgraded)
-    assert data == original and upgraded["schema_version"] == 14
+    assert data == original and upgraded["schema_version"] == 15
     assert undo == store.undo_stack and redo == store.redo_stack
     bad = copy.deepcopy(data)
     bad["state"]["parameters"]["color_mixer"] = {}
@@ -195,7 +195,7 @@ def test_ten_edits_history_restore_and_ai_context(tmp_path):
     write_project(target, snapshot_project(store))
     loaded = read_project(target)
     assert loaded.current.values == final and loaded.undo_stack == store.undo_stack
-    assert json.loads(target.read_text())["schema_version"] == 14
+    assert json.loads(target.read_text())["schema_version"] == 15
     pixels = np.zeros((4, 6, 3), np.uint8)
     request = build_request(store.current, before, store.events, pixels, pixels)
     assert request.parameters["color_mixer"]["yellow"]["lightness"] == 10
@@ -240,3 +240,59 @@ def test_widget_passive_selection_gesture_resets_baseline_and_locate(tmp_path, m
     w._settle_timer.stop(); w._render_timer.stop(); w._detail_timer.stop()
     w._close_approved = True
     w.close()
+
+
+def test_round27_sector_lut_boundaries_wide_chunks_and_hue_unchanged_parity():
+    from photocoach.color_mixer import CENTERS, _SECTOR_TO_BAND
+    from photocoach.scratch import Scratch
+    from reference_pipeline import reference_apply_color_mixer
+
+    # Exhaustive +-20 ULP probes around every band center & 1.0 must match searchsorted(CENTERS).
+    probes = [np.float32(0.0)]
+    for center in CENTERS:
+        v = np.float32(center)
+        for step in range(20):
+            lo, hi = v, v
+            for _ in range(step):
+                lo = np.nextafter(lo, np.float32(-1.0))
+                hi = np.nextafter(hi, np.float32(2.0))
+            probes.extend((lo, hi))
+    probe_arr = np.array(probes, dtype=np.float32)
+    probe_arr = probe_arr[(probe_arr >= 0.0) & (probe_arr <= 1.0)]
+    ref_idx = np.minimum(np.searchsorted(CENTERS, probe_arr, side="right") - 1, 7)
+    idx12 = np.clip((probe_arr * np.float32(12.0)).astype(np.intp), 0, 12)
+    np.testing.assert_array_equal(_SECTOR_TO_BAND[idx12], ref_idx)
+
+    # Empty array is an immediate no-op.
+    empty = np.zeros((0, 16, 3), dtype=np.float32)
+    apply_color_mixer(empty, ColorMixer().with_value(0, 1, 25.0))
+
+    # Wide (> 2048 px) and tiled (> 131072 px) arrays stay 0-ULP bit-exact for both hue_changed=False and True.
+    rng = np.random.default_rng(2701)
+    wide = rng.uniform(0.0, 1.0, (96, 2213, 3)).astype(np.float32)
+    wide[0, :7, :] = [
+        [0.0, 0.0, 0.0],
+        [1.0, 1.0, 1.0],
+        [0.9, 0.1, 0.1 - 1e-7],
+        [0.9, 0.1 - 1e-7, 0.1],
+        [1.0, 1.0 - 1e-7, 1.0 - 2e-7],
+        [0.0, 1e-7, 2e-7],
+        [1.0, 0.0, 1e-10],  # internal hue rounds to np.float32(1.0)
+    ]
+    mixers = (
+        ColorMixer().with_value(2, 2, 20.0).with_value(5, 1, -30.0),  # hue_changed=False
+        ColorMixer().with_value(0, 1, 25.0),  # single axis, hue_changed=False
+        ColorMixer((
+            (18.0, 45.0, -30.0), (-22.0, -50.0, 40.0), (10.0, 35.0, -25.0), (-15.0, 20.0, 30.0),
+            (25.0, -60.0, 15.0), (-18.0, 50.0, -35.0), (12.0, -25.0, 20.0), (-28.0, 75.0, -45.0),
+        )),  # all 8 bands x 3 axes, hue_changed=True
+    )
+    sc = Scratch()
+    for mx in mixers:
+        expected = wide.copy()
+        reference_apply_color_mixer(expected, mx)
+        actual = wide.copy()
+        with np.errstate(all="raise", under="ignore"):
+            apply_color_mixer(actual, mx, scratch=sc)
+        np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32))
+

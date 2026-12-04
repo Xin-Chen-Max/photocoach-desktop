@@ -16,8 +16,10 @@ from .gradients import LinearGradient, RadialGradient, gradient_from_dict
 from .snapshots import EditSnapshot, validate_snapshots
 
 MAX_PROJECT_BYTES = 64 * 1024 * 1024
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 15
 _V14_MASK_KEYS = frozenset(("luma_min", "luma_max", "luma_feather", "edge_aware"))
+_LEGACY_LENS_KEYS = frozenset(("distortion", "vignetting_ev"))
+_V15_LENS_KEYS = frozenset(("ca_red", "ca_blue"))
 
 
 class SourceMissing(FileNotFoundError):
@@ -51,7 +53,7 @@ def _require(condition: bool, message="Project state and operation history disag
 
 
 def upgrade_project(data: dict) -> dict:
-    """Normalize only known v1–v13 contracts, without writing the source project.
+    """Normalize only known v1–v14 contracts, without writing the source project.
 
     Old history is enriched with neutral defaults for newer controls. The rest is still validated
     by full audit replay. New-schema files never get missing parameters filled in.
@@ -92,9 +94,17 @@ def upgrade_project(data: dict) -> dict:
     if version == 1:
         additions.update(highlights=0.0, shadows=0.0)
     legacy_keys = set(EditValues().to_dict()) - set(additions)
+
+    def upgrade_lens(lens_dict):
+        _require(isinstance(lens_dict, dict), "Invalid legacy lens correction parameters.")
+        if _V15_LENS_KEYS & set(lens_dict):
+            raise ValueError("Legacy project cannot carry v15 chromatic aberration fields.")
+        _require(set(lens_dict) == _LEGACY_LENS_KEYS, "Invalid legacy lens correction parameters.")
+        return {**lens_dict, "ca_red": 0.0, "ca_blue": 0.0}
+
     def parameters(value):
-        _require(isinstance(value, dict) and legacy_keys <= set(value) <= (legacy_keys | ({"detail"} if version in (8, 9, 10, 11, 12, 13) else set())), "Invalid legacy editing parameters.")
-        if isinstance(value.get("local_gradients"), list):
+        _require(isinstance(value, dict) and legacy_keys <= set(value) <= (legacy_keys | ({"detail"} if version in range(8, SCHEMA_VERSION) else set())), "Invalid legacy editing parameters.")
+        if version <= 13 and isinstance(value.get("local_gradients"), list):
             if any(isinstance(gradient, dict) and (_V14_MASK_KEYS & set(gradient)) for gradient in value["local_gradients"]):
                 raise ValueError("Legacy project cannot carry v14 mask range/edge fields.")
         if version == 6:
@@ -108,11 +118,14 @@ def upgrade_project(data: dict) -> dict:
                     RadialGradient.from_dict(gradient)
                 else:
                     LinearGradient.from_dict(gradient)
-        elif version in (12, 13):
+        elif version in (12, 13, 14):
             _require(isinstance(value['local_gradients'], list), 'Invalid legacy gradient collection.')
             for gradient in value['local_gradients']:
                 gradient_from_dict(gradient)
-        return dict(value, **copy.deepcopy(additions))
+        upgraded = dict(value, **copy.deepcopy(additions))
+        if version >= 8:
+            upgraded["lens_corrections"] = upgrade_lens(value["lens_corrections"])
+        return upgraded
     def entry(item):
         item["before"] = parameters(item["before"])
         item["after"] = parameters(item["after"])
@@ -130,6 +143,9 @@ def upgrade_project(data: dict) -> dict:
             event["edit_after"] = parameters(event["edit_after"])
             if event["parameter"] == "all":
                 event["before"], event["after"] = parameters(event["before"]), parameters(event["after"])
+            elif version >= 8 and event["parameter"] == "lens_corrections":
+                event["before"] = upgrade_lens(event["before"])
+                event["after"] = upgrade_lens(event["after"])
             if event["history_entry"] is not None:
                 entry(event["history_entry"])
         for item in data["history"]["undo"] + data["history"]["redo"]:

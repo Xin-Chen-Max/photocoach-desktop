@@ -1,24 +1,423 @@
 """Bounded local trace logging and optional OpenTelemetry span export."""
 from __future__ import annotations
 
+from html import escape
 import json
+import math
 import os
 from pathlib import Path
 import re
 import tempfile
-from typing import Any
+from typing import Any, Iterable
+
+import numpy as np
+
+
+_FORBIDDEN_TRACE_KEYS = frozenset({
+    "photo_id",
+    "photoid",
+    "session_id",
+    "sessionid",
+    "request_id",
+    "requestid",
+    "source_path",
+    "sourcepath",
+    "source_file",
+    "file_path",
+    "raw_path",
+    "path",
+    "api_key",
+    "apikey",
+    "authorization",
+    "x-goog-api-key",
+    "token",
+    "access_token",
+    "auth_token",
+    "secret",
+    "secret_key",
+    "credential",
+    "password",
+    "thinking",
+    "raw_thinking",
+    "thought",
+    "thoughts",
+    "reasoning",
+    "reasoning_content",
+})
+_AUTHORIZATION_PATTERN = re.compile(
+    r"(?i)(\bauthorization\s*[:=]\s*(?:(?:Basic|Bearer|Token|ApiKey)\s+)?)(?!(?:(?:Basic|Bearer|Token|ApiKey)\s+)?\[redacted(?:-[a-z]+)?\](?=$|[\s\"'&,;)}\]]))(?:\"[^\"\r\n]+\"|'[^'\r\n]+'|[^\s\"'&,;)}\]]+)"
+)
+_SECRET_KV_PATTERN = re.compile(
+    r"(?i)(\b(?:api_key|apikey|access_token|auth_token|token|secret_key|secret|credential|password|x-goog-api-key)\s*[:=]\s*|(?<=[?&])key=)(?!\[redacted(?:-[a-z]+)?\](?=$|[\s\"'&,;)}\]]))(?:\"[^\"\r\n]+\"|'[^'\r\n]+'|[^\s\"'&,;)}\]]+)"
+)
+_KEY_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b"),
+    re.compile(r"\bAIza[0-9A-Za-z_-]{12,}\b"),
+    re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}(?=$|[\s\"'<>,;)\]])"),
+)
+_FULL_PATH_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?<=\")(?:[A-Za-z]:[\\/]|\\\\[^\s\\/:\"'<>|]+[\\/]|/(?:Users|home|etc|var|tmp|mnt|Volumes|opt|media|srv|root)/|~/)[^\"\r\n]+(?=\")"),
+    re.compile(r"(?<=')(?:[A-Za-z]:[\\/]|\\\\[^\s\\/:\"'<>|]+[\\/]|/(?:Users|home|etc|var|tmp|mnt|Volumes|opt|media|srv|root)/|~/)[^'\r\n]+(?=')"),
+    re.compile(r"(?<![A-Za-z0-9_])(?:[A-Za-z]:[\\/]|\\\\[^\s\\/:\"'<>|]+[\\/])[^\r\n:\"'<>|]{0,220}?\.[A-Za-z0-9]{1,12}(?=$|[\s\"')\],;:.!?])"),
+    re.compile(r"(?<![A-Za-z0-9_])/(?:Users|home|etc|var|tmp|mnt|Volumes|opt|media|srv|root)/[^\r\n:\"'<>|]{0,220}?\.[A-Za-z0-9]{1,12}(?=$|[\s\"')\],;:.!?])"),
+    re.compile(r"(?<![A-Za-z0-9_])~/[^\r\n:\"'<>|]{0,220}?\.[A-Za-z0-9]{1,12}(?=$|[\s\"')\],;:.!?])"),
+)
+_FALLBACK_PATH_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?<![A-Za-z0-9_])(?:[A-Za-z]:[\\/]|\\\\[^\s\\/:\"'<>|]+[\\/])(?:[^\r\n\\/:\"'<>|]+[\\/])*[^\s\"'<>|]+"),
+    re.compile(r"(?<![A-Za-z0-9_])/(?:Users|home|etc|var|tmp|mnt|Volumes|opt|media|srv|root)/(?:[^\r\n\\/:\"'<>|]+/)*[^\s\"'<>|]+"),
+    re.compile(r"(?<![A-Za-z0-9_])~/(?:[^\r\n\\/:\"'<>|]+/)*[^\s\"'<>|]+"),
+    re.compile(r"(?i)[^\s/\\:\"'<>|\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]+\.(?:arw|nef|dng|cr2|cr3|raf|orf|rw2|photocoach)(?![A-Za-z0-9_])"),
+)
+_HEX_HASH_PATTERN = re.compile(r"(?i)\b[0-9a-f]{32,}\b")
+
+
+def _collect_path_literals(path: Path, literals: set[str]) -> None:
+    candidates: list[Path] = [path]
+    candidates.extend(p for p in path.parents if len(p.parts) > 1)
+    for candidate in candidates:
+        raw_str = str(candidate)
+        posix_str = candidate.as_posix()
+        if len(raw_str) >= 4 and (
+            candidate.is_absolute()
+            or "/" in posix_str
+            or "\\" in raw_str
+            or ":" in raw_str
+            or candidate.suffix.lower() in (".arw", ".nef", ".photocoach")
+        ):
+            literals.add(raw_str)
+            literals.add(posix_str)
+    if len(path.name) >= 4 and path.suffix:
+        literals.add(path.name)
+
+
+def forbidden_trace_literals(state: Any = None, request: Any = None) -> tuple[str, ...]:
+    """Collect sensitive session literals (source paths, photo/session IDs) to redact from traces."""
+    literals: set[str] = set()
+    src = getattr(state, "source_path", None) if state is not None else None
+    if isinstance(src, Path):
+        _collect_path_literals(src, literals)
+        try:
+            _collect_path_literals(src.resolve(strict=False), literals)
+        except (OSError, RuntimeError):
+            pass
+    for obj in (state, request):
+        if obj is None:
+            continue
+        for attr in ("photo_id", "session_id"):
+            ident = getattr(obj, attr, "")
+            if isinstance(ident, str) and (len(ident) >= 8 or ("-" in ident and len(ident) >= 6)):
+                literals.add(ident)
+    return tuple(sorted(literals, key=len, reverse=True))
+
+
+def sanitize_trace_value(
+    value: Any,
+    *,
+    forbidden_literals: tuple[str, ...] = (),
+    depth: int = 0,
+) -> Any:
+    """Recursively redact paths/hashes/secrets and normalize scalars into strict JSON-safe primitives."""
+    if depth >= 24 and isinstance(value, (dict, list, tuple)):
+        return "[truncated]"
+    if depth > 24:
+        return "[truncated]"
+    if value is None or isinstance(value, (bool, np.bool_)):
+        return None if value is None else bool(value)
+    if isinstance(value, np.integer):
+        return int(value)
+    if type(value) is int:
+        return value
+    if isinstance(value, (float, np.floating)):
+        num = float(value)
+        return num if math.isfinite(num) else None
+    if isinstance(value, Path):
+        return "[redacted-path]"
+    if isinstance(value, str):
+        cleaned = re.sub(r"[\ud800-\udfff]", "\ufffd", value)
+        cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+", " ", cleaned)
+        cleaned = _AUTHORIZATION_PATTERN.sub(lambda m: m.group(1) + "[redacted-key]", cleaned)
+        cleaned = _SECRET_KV_PATTERN.sub(lambda m: m.group(1) + "[redacted-key]", cleaned)
+        for pattern in _KEY_PATTERNS:
+            cleaned = pattern.sub("[redacted-key]", cleaned)
+        for pattern in _FULL_PATH_PATTERNS:
+            cleaned = pattern.sub("[redacted-path]", cleaned)
+        for lit in forbidden_literals:
+            if lit:
+                cleaned = re.sub(re.escape(lit), "[redacted]", cleaned, flags=re.IGNORECASE)
+        for pattern in _FALLBACK_PATH_PATTERNS:
+            cleaned = pattern.sub("[redacted-path]", cleaned)
+        cleaned = _HEX_HASH_PATTERN.sub("[redacted]", cleaned)
+        return cleaned[:500]
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for raw_key, raw_val in value.items():
+            key_str = str(raw_key)
+            if key_str.strip().lower() in _FORBIDDEN_TRACE_KEYS:
+                continue
+            clean_key = sanitize_trace_value(key_str, forbidden_literals=forbidden_literals, depth=depth + 1)
+            out[str(clean_key)] = sanitize_trace_value(raw_val, forbidden_literals=forbidden_literals, depth=depth + 1)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [sanitize_trace_value(item, forbidden_literals=forbidden_literals, depth=depth + 1) for item in value]
+    return sanitize_trace_value(str(value), forbidden_literals=forbidden_literals, depth=depth + 1)
 
 
 def _sanitize_value(value: Any) -> Any:
-    if isinstance(value, str):
-        cleaned = re.sub(r"[A-Za-z]:\\[^\s\"']+|/[^\s\"']+\.(?:arw|nef|photocoach)", "[redacted-path]", value, flags=re.I)
-        cleaned = re.sub(r"\b(?:sk-[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{12,})\b", "[redacted-key]", cleaned)
-        return cleaned[:500]
-    if isinstance(value, dict):
-        return {str(k): _sanitize_value(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_sanitize_value(v) for v in value]
-    return value
+    return sanitize_trace_value(value)
+
+
+_COMPACTION_SUMMARY_INT_KEYS = (
+    "turns_compacted",
+    "total_tokens_saved",
+    "total_images_evicted",
+    "max_images_before_compaction",
+    "max_images_after_compaction",
+    "max_est_tokens_after_compaction",
+)
+_OLLAMA_SUMMARY_INT_KEYS = (
+    "max_num_ctx",
+    "turns_with_tool_calls",
+    "total_tool_calls",
+    "blocked_tool_calls",
+    "prose_turns",
+    "thinking_turns",
+    "aborted_turns",
+)
+_OLLAMA_SUMMARY_FLOAT_KEYS = (
+    "total_eval_ms",
+    "total_load_ms",
+    "total_prompt_eval_ms",
+)
+_FAULT_RECOVERY_INT_KEYS = (
+    "schema_drifts_recovered",
+    "repeated_tool_calls_blocked",
+    "mask_bounds_rejected",
+    "mask_coercions",
+    "oscillations_detected",
+)
+_TURN_COMPACTION_INT_KEYS = (
+    "before_est_tokens",
+    "after_est_tokens",
+    "tokens_saved",
+    "before_images",
+    "after_images",
+    "images_evicted",
+)
+_TURN_OLLAMA_INT_KEYS = (
+    "num_ctx",
+    "num_predict",
+    "payload_images",
+    "thinking_chars",
+)
+_TURN_OLLAMA_FLOAT_KEYS = (
+    "total_duration_ms",
+    "load_duration_ms",
+    "prompt_eval_duration_ms",
+    "eval_duration_ms",
+    "eval_tok_per_sec",
+)
+
+
+def _safe_nonneg_int(value: Any, default: int = 0) -> int:
+    if isinstance(value, (bool, np.bool_)):
+        return default
+    if isinstance(value, (int, np.integer)):
+        iv = int(value)
+        return min(iv, 1_000_000_000_000) if iv >= 0 else default
+    if isinstance(value, (float, np.floating)):
+        num = float(value)
+        if math.isfinite(num) and 0.0 <= num <= 1e12 and num.is_integer():
+            return int(num)
+    return default
+
+
+def _safe_opt_nonneg_int(value: Any) -> int | None:
+    if value is None or isinstance(value, (bool, np.bool_)):
+        return None
+    if isinstance(value, (int, np.integer)):
+        iv = int(value)
+        return min(iv, 1_000_000_000_000) if iv >= 0 else None
+    if isinstance(value, (float, np.floating)):
+        num = float(value)
+        if math.isfinite(num) and 0.0 <= num <= 1e12 and num.is_integer():
+            return int(num)
+    return None
+
+
+def _safe_opt_float(value: Any) -> float | None:
+    if value is None or isinstance(value, (bool, np.bool_)):
+        return None
+    if isinstance(value, (int, float, np.integer, np.floating)):
+        try:
+            num = float(value)
+        except (OverflowError, TypeError, ValueError):
+            return None
+        if math.isfinite(num) and num >= 0.0:
+            return round(num, 2)
+    return None
+
+
+def _safe_bool(value: Any) -> bool:
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    return False
+
+
+def _clean_bounded_str(value: Any, limit: int) -> str:
+    if value is None:
+        return ""
+    cleaned = sanitize_trace_value(str(value))
+    return str(cleaned)[:limit]
+
+
+def _allowlist_dict(
+    raw: Any,
+    *,
+    int_keys: tuple[str, ...] = (),
+    float_keys: tuple[str, ...] = (),
+    bool_keys: tuple[str, ...] = (),
+    str_keys: tuple[str, ...] = (),
+) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    out: dict[str, Any] = {}
+    for key in int_keys:
+        if key in raw:
+            val = _safe_opt_nonneg_int(raw[key])
+            if val is not None:
+                out[key] = val
+    for key in float_keys:
+        if key in raw:
+            val = _safe_opt_float(raw[key])
+            if val is not None:
+                out[key] = val
+    for key in bool_keys:
+        if key in raw:
+            out[key] = _safe_bool(raw[key])
+    for key in str_keys:
+        if key in raw and raw[key] is not None:
+            out[key] = _clean_bounded_str(raw[key], 120)
+    return out
+
+
+def _sanitize_per_turn_diagnostics(raw_turns: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_turns, (list, tuple)):
+        return []
+    cleaned: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw_turns[:16]):
+        if not isinstance(item, dict):
+            continue
+        turn_num = _safe_opt_nonneg_int(item.get("turn"))
+        if turn_num is None or turn_num < 1:
+            turn_num = idx + 1
+        tools_clean: list[dict[str, Any]] = []
+        raw_tools = item.get("tool_calls")
+        if isinstance(raw_tools, (list, tuple)):
+            for tc in raw_tools[:12]:
+                if not isinstance(tc, dict):
+                    continue
+                tool_row = {
+                    "name": _clean_bounded_str(tc.get("name"), 64),
+                    "ok": _safe_bool(tc.get("ok")),
+                    "error": _clean_bounded_str(tc.get("error"), 80),
+                    "images_returned": _safe_nonneg_int(tc.get("images_returned")),
+                    "duration_ms": _safe_opt_float(tc.get("duration_ms")) or 0.0,
+                }
+                for key in ("validation_field", "validation_reason"):
+                    if tc.get(key):
+                        tool_row[key] = _clean_bounded_str(tc[key], 100)
+                tools_clean.append(tool_row)
+        entry: dict[str, Any] = {
+            "turn": turn_num,
+            "status": _clean_bounded_str(item.get("status"), 32),
+            "force_final": _safe_bool(item.get("force_final")),
+            "input_tokens": _safe_opt_nonneg_int(item.get("input_tokens")),
+            "output_tokens": _safe_opt_nonneg_int(item.get("output_tokens")),
+            "retries": _safe_nonneg_int(item.get("retries")),
+            "tool_calls": tools_clean,
+        }
+        payload_bytes = _safe_opt_nonneg_int(item.get("payload_bytes"))
+        if payload_bytes is not None:
+            entry["payload_bytes"] = payload_bytes
+        if item.get("error"):
+            entry["error"] = _clean_bounded_str(item.get("error"), 200)
+        comp = _allowlist_dict(
+            item.get("compaction"),
+            int_keys=_TURN_COMPACTION_INT_KEYS,
+            bool_keys=("compactor_enabled", "applied"),
+        )
+        if comp is not None:
+            entry["compaction"] = comp
+        ol = _allowlist_dict(
+            item.get("ollama"),
+            int_keys=_TURN_OLLAMA_INT_KEYS,
+            float_keys=_TURN_OLLAMA_FLOAT_KEYS,
+            bool_keys=("think_disabled", "thinking_present"),
+            str_keys=("done_reason",),
+        )
+        if ol is not None:
+            entry["ollama"] = ol
+        cleaned.append(entry)
+    return cleaned
+
+
+def summarize_trace_diagnostics(record: dict[str, Any]) -> dict[str, Any]:
+    """Summarize sanitized run diagnostics, remaining backwards-compatible with legacy records."""
+    if not isinstance(record, dict):
+        raise ValueError("Trace record must be a dict.")
+    diag = record.get("diagnostics") if isinstance(record.get("diagnostics"), dict) else None
+    if diag is not None:
+        raw_per_turn = diag.get("per_turn")
+        raw_compaction = diag.get("compaction_summary")
+        raw_ollama = diag.get("ollama_summary")
+        raw_fault = diag.get("fault_recovery")
+    else:
+        raw_per_turn = record.get("per_turn")
+        raw_compaction = record.get("compaction")
+        raw_ollama = record.get("ollama")
+        raw_fault = record.get("fault_recovery")
+
+    per_turn = _sanitize_per_turn_diagnostics(raw_per_turn)
+    compaction = _allowlist_dict(raw_compaction, int_keys=_COMPACTION_SUMMARY_INT_KEYS)
+    ollama = _allowlist_dict(
+        raw_ollama,
+        int_keys=_OLLAMA_SUMMARY_INT_KEYS,
+        float_keys=_OLLAMA_SUMMARY_FLOAT_KEYS,
+    )
+    fault_recovery = _allowlist_dict(
+        raw_fault,
+        int_keys=_FAULT_RECOVERY_INT_KEYS,
+        str_keys=("forced_final_reason",),
+    )
+    if fault_recovery is not None and isinstance(raw_fault, dict):
+        raw_kinds = raw_fault.get("schema_drift_kinds")
+        if isinstance(raw_kinds, (list, tuple)):
+            fault_recovery["schema_drift_kinds"] = [
+                _clean_bounded_str(k, 48)
+                for k in raw_kinds[:8]
+                if isinstance(k, str) and k.strip()
+            ]
+    summary = {
+        "run_id": _clean_bounded_str(record.get("run_id"), 64),
+        "protocol": _clean_bounded_str(record.get("protocol"), 32),
+        "model": _clean_bounded_str(record.get("model"), 96),
+        "turns_used": _safe_nonneg_int(record.get("turns_used")),
+        "tool_calls_used": _safe_nonneg_int(record.get("tool_calls_used")),
+        "trial_renders_used": _safe_nonneg_int(record.get("trial_renders_used")),
+        "total_input_tokens": _safe_opt_nonneg_int(record.get("total_input_tokens")),
+        "total_output_tokens": _safe_opt_nonneg_int(record.get("total_output_tokens")),
+        "aborted_reason": _clean_bounded_str(record.get("aborted_reason"), 200),
+        "decision": _clean_bounded_str(record.get("decision"), 32),
+        "can_apply": _safe_bool(record.get("can_apply")),
+        "per_turn_count": len(per_turn),
+        "compaction": compaction,
+        "ollama": ollama,
+        "fault_recovery": fault_recovery,
+        "per_turn": per_turn,
+    }
+    sanitized = sanitize_trace_value(summary)
+    assert isinstance(sanitized, dict)
+    return sanitized
 
 
 class TraceStore:
@@ -33,9 +432,18 @@ class TraceStore:
         self.max_files = max(1, int(max_files))
         self.max_total_bytes = max(1024, int(max_total_bytes))
 
-    def record_run(self, run_id: str, record: dict[str, Any]) -> Path | None:
-        safe_id = re.sub(r"[^A-Za-z0-9_-]", "", str(run_id))[:48] or "run"
-        sanitized = _sanitize_value(dict(record))
+    def record_run(
+        self,
+        run_id: str,
+        record: dict[str, Any],
+        *,
+        forbidden_literals: tuple[str, ...] = (),
+    ) -> Path | None:
+        cleaned_id = sanitize_trace_value(str(run_id), forbidden_literals=forbidden_literals)
+        safe_id = re.sub(r"[^A-Za-z0-9_-]", "", str(cleaned_id))[:48] or "run"
+        sanitized = sanitize_trace_value(dict(record), forbidden_literals=forbidden_literals)
+        if not isinstance(sanitized, dict):
+            sanitized = {}
         sanitized["run_id"] = safe_id
         raw = (json.dumps(sanitized, ensure_ascii=False, allow_nan=False, indent=2) + "\n").encode("utf-8")
         if len(raw) > self.max_total_bytes // 2:
@@ -73,45 +481,420 @@ class TraceStore:
                 break
 
     def load_recent(self, limit: int = 10) -> list[dict[str, Any]]:
-        if not self.directory.is_dir():
+        max_count = max(0, int(limit))
+        if max_count == 0 or not self.directory.is_dir():
             return []
-        files = sorted(self.directory.glob("*.json"), key=lambda p: (p.stat().st_mtime, p.name), reverse=True)
+        max_file_bytes = max(1024, self.max_total_bytes)
+        candidates: list[tuple[float, str, Path]] = []
+        try:
+            for entry in self.directory.glob("*.json"):
+                try:
+                    if entry.is_symlink() or not entry.is_file():
+                        continue
+                    st = entry.stat()
+                    if st.st_size <= max_file_bytes:
+                        candidates.append((st.st_mtime, entry.name, entry))
+                except OSError:
+                    continue
+        except OSError:
+            return []
+        candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
         records: list[dict[str, Any]] = []
-        for path in files[: max(0, int(limit))]:
+        for _, _, path in candidates:
+            if len(records) >= max_count:
+                break
             try:
-                doc = json.loads(path.read_text(encoding="utf-8"))
+                with path.open("rb") as stream:
+                    raw = stream.read(max_file_bytes + 1)
+                if len(raw) > max_file_bytes:
+                    continue
+                doc = json.loads(raw.decode("utf-8"))
                 if isinstance(doc, dict):
                     records.append(doc)
-            except (OSError, ValueError):
+            except (OSError, ValueError, TypeError, UnicodeError, RecursionError):
                 continue
         return records
 
+    def load_recent_diagnostics(self, limit: int = 10) -> list[dict[str, Any]]:
+        """Load recent trace records as sanitized, allowlisted diagnostic summaries."""
+        summaries: list[dict[str, Any]] = []
+        for doc in self.load_recent(limit=limit):
+            try:
+                summaries.append(summarize_trace_diagnostics(doc))
+            except (ValueError, TypeError, OverflowError, RecursionError):
+                continue
+        return summaries
 
-def export_otel_spans(run_id: str, spans: tuple[Any, ...], attributes: dict[str, Any] | None = None) -> bool:
+
+def _normalize_diagnostic_items(records: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    normalized: list[dict[str, Any]] = []
+    if records is None:
+        return normalized
+    for item in records:
+        if not isinstance(item, dict):
+            continue
+        try:
+            normalized.append(summarize_trace_diagnostics(item))
+        except (ValueError, TypeError):
+            continue
+    return normalized
+
+
+def _decision_label(decision: str, zh: bool) -> str:
+    labels = {
+        "recommend": ("Recommend", "建议试调"),
+        "stop": ("Stop", "停止调整"),
+        "inspect": ("Inspect", "先检查"),
+        "clarify": ("Clarify", "澄清目标"),
+        "legacy": ("Legacy", "旧版"),
+    }
+    pair = labels.get(decision)
+    if pair:
+        return pair[1] if zh else pair[0]
+    return decision or ("Unknown" if not zh else "未知")
+
+
+def _status_label(status: str, zh: bool) -> str:
+    labels = {
+        "tool_calls": ("tools", "工具调用"),
+        "final": ("final", "最终建议"),
+        "prose": ("prose retry", "纯文本重试"),
+        "aborted": ("aborted", "提前中止"),
+    }
+    pair = labels.get(status)
+    if pair:
+        return pair[1] if zh else pair[0]
+    return status or ("step" if not zh else "步骤")
+
+
+def _plural(count: int, singular: str, plural: str | None = None) -> str:
+    return f"{count} {singular if count == 1 else (plural or singular + 's')}"
+
+
+def _format_run_lines(summary: dict[str, Any], index: int, *, zh: bool) -> tuple[str, str, list[str]]:
+    proto = str(summary.get("protocol") or ("unknown" if not zh else "未知"))
+    model = str(summary.get("model") or ("unspecified" if not zh else "未指定模型"))
+    run_id = str(summary.get("run_id") or "")
+    decision = _decision_label(str(summary.get("decision") or ""), zh)
+    can_apply = bool(summary.get("can_apply"))
+    if can_apply:
+        verify_label = "可应用" if zh else "Apply ready"
+    elif summary.get("decision") == "recommend":
+        verify_label = "未通过校验" if zh else "Held"
+    else:
+        verify_label = "仅建议" if zh else "Advisory"
+
+    turns_used = int(summary.get("turns_used") or 0)
+    tools_used = int(summary.get("tool_calls_used") or 0)
+    trials_used = int(summary.get("trial_renders_used") or 0)
+    in_tok = summary.get("total_input_tokens")
+    out_tok = summary.get("total_output_tokens")
+
+    if zh:
+        header = f"#{index} · {proto} · {model}" + (f" · {run_id}" if run_id else "")
+        if in_tok is not None and out_tok is not None:
+            tok_part = f" · Token {in_tok}/{out_tok}"
+        elif in_tok is not None:
+            tok_part = f" · 输入 Token {in_tok}"
+        elif out_tok is not None:
+            tok_part = f" · 输出 Token {out_tok}"
+        else:
+            tok_part = ""
+        overview = (
+            f"决策：{decision}（{verify_label}） · {turns_used} 轮 · "
+            f"{tools_used} 次工具 · {trials_used} 次试调{tok_part}"
+        )
+    else:
+        header = f"#{index} · {proto} · {model}" + (f" · {run_id}" if run_id else "")
+        if in_tok is not None and out_tok is not None:
+            tok_part = f" · tokens {in_tok}/{out_tok}"
+        elif in_tok is not None:
+            tok_part = f" · tokens {in_tok} in"
+        elif out_tok is not None:
+            tok_part = f" · tokens {out_tok} out"
+        else:
+            tok_part = ""
+        overview = (
+            f"Decision: {decision} ({verify_label}) · {_plural(turns_used, 'turn')} · "
+            f"{_plural(tools_used, 'tool')} · {_plural(trials_used, 'trial')}{tok_part}"
+        )
+
+    lines: list[str] = [overview]
+    aborted = str(summary.get("aborted_reason") or "").strip()
+    if aborted:
+        lines.append((f"中止原因：{aborted}" if zh else f"Aborted: {aborted}"))
+
+    comp = summary.get("compaction")
+    if isinstance(comp, dict) and comp:
+        turns_c = comp.get("turns_compacted", 0)
+        tok_saved = comp.get("total_tokens_saved", 0)
+        imgs_evicted = comp.get("total_images_evicted", 0)
+        max_b = comp.get("max_images_before_compaction")
+        max_a = comp.get("max_images_after_compaction")
+        max_est = comp.get("max_est_tokens_after_compaction")
+        if zh:
+            comp_str = f"上下文压缩：{turns_c} 轮触发 · 节省约 {tok_saved} tokens · 清理 {imgs_evicted} 张图"
+            if max_b is not None and max_a is not None:
+                comp_str += f"（图像峰值 {max_b} → {max_a}" + (f"，最高约 {max_est} tokens" if max_est is not None else "") + "）"
+        else:
+            comp_str = (
+                f"Compaction: {_plural(turns_c, 'compacted turn')} · saved {tok_saved} est. tokens · "
+                f"evicted {_plural(imgs_evicted, 'image')}"
+            )
+            if max_b is not None and max_a is not None:
+                comp_str += f" (peak images {max_b} -> {max_a}" + (f", max {max_est} est. tokens" if max_est is not None else "") + ")"
+        lines.append(comp_str)
+
+    ollama = summary.get("ollama")
+    if isinstance(ollama, dict) and ollama:
+        parts: list[str] = []
+        if "max_num_ctx" in ollama:
+            parts.append(f"max num_ctx={ollama['max_num_ctx']}")
+        if "thinking_turns" in ollama:
+            parts.append(f"{'推理轮次' if zh else 'thinking turns'}={ollama['thinking_turns']}")
+        if "total_tool_calls" in ollama or "blocked_tool_calls" in ollama:
+            blk = ollama.get("blocked_tool_calls", 0)
+            tot = ollama.get("total_tool_calls", 0)
+            parts.append(f"{'拦截工具' if zh else 'blocked tools'}={blk}/{tot}")
+        if "total_eval_ms" in ollama:
+            parts.append(f"eval={ollama['total_eval_ms']}ms")
+        if "total_prompt_eval_ms" in ollama:
+            parts.append(f"prompt={ollama['total_prompt_eval_ms']}ms")
+        if "total_load_ms" in ollama and ollama["total_load_ms"]:
+            parts.append(f"load={ollama['total_load_ms']}ms")
+        if parts:
+            lines.append(("Ollama 汇总：" if zh else "Ollama summary: ") + " · ".join(parts))
+
+    fr = summary.get("fault_recovery")
+    if isinstance(fr, dict) and fr:
+        fr_parts: list[str] = []
+        if fr.get("schema_drifts_recovered", 0) > 0:
+            fr_parts.append(f"{'协议容错' if zh else 'schema drift'}={fr['schema_drifts_recovered']}")
+        if fr.get("repeated_tool_calls_blocked", 0) > 0:
+            fr_parts.append(f"{'重复拦截' if zh else 'repeats blocked'}={fr['repeated_tool_calls_blocked']}")
+        if fr.get("mask_bounds_rejected", 0) > 0:
+            fr_parts.append(f"{'蒙版越界拦截' if zh else 'mask bounds'}={fr['mask_bounds_rejected']}")
+        if fr.get("mask_coercions", 0) > 0:
+            fr_parts.append(f"{'蒙版修正' if zh else 'mask coerced'}={fr['mask_coercions']}")
+        if fr.get("oscillations_detected", 0) > 0:
+            fr_parts.append(f"{'振荡收敛' if zh else 'oscillations'}={fr['oscillations_detected']}")
+        if fr.get("forced_final_reason"):
+            reason_raw = str(fr["forced_final_reason"])
+            reason_map = {
+                "parameter_oscillation": ("parameter oscillation", "参数振荡"),
+                "stall_recovery": ("stall recovery", "停滞收敛"),
+            }
+            pair = reason_map.get(reason_raw)
+            reason_disp = (pair[1] if zh else pair[0]) if pair else reason_raw
+            fr_parts.append(f"{'强制收敛' if zh else 'forced final'}={reason_disp}")
+        if fr_parts:
+            lines.append(("容错自愈：" if zh else "Fault recovery: ") + " · ".join(fr_parts))
+
+    per_turn = summary.get("per_turn") or []
+    if not per_turn:
+        if turns_used == 0 or aborted:
+            lines.append("无分轮次明细记录。" if zh else "No per-turn details recorded.")
+        else:
+            lines.append("旧版运行记录（无分轮次诊断）。" if zh else "Legacy trace record (no per-turn breakdown).")
+        return header, overview, lines
+
+    for t in per_turn:
+        t_num = t.get("turn", 0)
+        t_status = _status_label(str(t.get("status") or ""), zh)
+        t_parts: list[str] = [f"第 {t_num} 轮 · {t_status}" if zh else f"Turn {t_num} · {t_status}"]
+        if t.get("force_final"):
+            t_parts.append("强制收敛" if zh else "force_final")
+        t_in = t.get("input_tokens")
+        t_out = t.get("output_tokens")
+        if t_in is not None and t_out is not None:
+            t_parts.append(f"tok {t_in}/{t_out}")
+        elif t_in is not None:
+            t_parts.append(f"tok {t_in}in")
+        elif t_out is not None:
+            t_parts.append(f"tok {t_out}out")
+        t_bytes = t.get("payload_bytes")
+        if t_bytes is not None:
+            try:
+                t_parts.append(f"{float(t_bytes) / 1024.0:.1f}KB")
+            except (OverflowError, TypeError, ValueError):
+                pass
+
+        tool_rows = t.get("tool_calls") or []
+        if tool_rows:
+            t_desc = []
+            for tc in tool_rows:
+                tname = str(tc.get("name") or "tool")
+                flag = "ok" if tc.get("ok") else (str(tc.get("error") or "blocked"))
+                dur = tc.get("duration_ms")
+                dur_txt = f" {dur:.0f}ms" if dur else ""
+                validation = " ".join(str(tc[key]) for key in ("validation_field", "validation_reason") if tc.get(key))
+                diag = f" · {validation}" if validation else ""
+                t_desc.append(f"{tname}[{flag}{diag}{dur_txt}]")
+            t_parts.append(("工具: " if zh else "tools: ") + ", ".join(t_desc))
+
+        t_comp = t.get("compaction")
+        if isinstance(t_comp, dict) and t_comp.get("applied"):
+            t_parts.append(
+                f"{'压缩' if zh else 'compacted'} -{t_comp.get('tokens_saved', 0)}tok/-{t_comp.get('images_evicted', 0)}img"
+            )
+
+        t_ol = t.get("ollama")
+        if isinstance(t_ol, dict) and t_ol:
+            ol_bits: list[str] = []
+            if "num_ctx" in t_ol:
+                ol_bits.append(f"ctx={t_ol['num_ctx']}")
+            if "payload_images" in t_ol:
+                ol_bits.append(f"imgs={t_ol['payload_images']}")
+            if t_ol.get("done_reason"):
+                ol_bits.append(f"done={t_ol['done_reason']}")
+            if t_ol.get("think_disabled"):
+                ol_bits.append("think=off")
+            elif t_ol.get("thinking_present"):
+                ol_bits.append(f"think=on({t_ol.get('thinking_chars', 0)}ch)")
+            if "eval_duration_ms" in t_ol:
+                ol_bits.append(f"eval={t_ol['eval_duration_ms']}ms")
+            if "eval_tok_per_sec" in t_ol:
+                ol_bits.append(f"{t_ol['eval_tok_per_sec']} tok/s")
+            if ol_bits:
+                t_parts.append("ollama(" + ", ".join(ol_bits) + ")")
+
+        if t.get("error"):
+            t_parts.append(f"{'错误' if zh else 'err'}: {t['error']}")
+
+        lines.append("  • " + " · ".join(t_parts))
+
+    return header, overview, lines
+
+
+def format_run_diagnostics_text(records: Iterable[dict[str, Any]], *, zh: bool = False) -> str:
+    """Format sanitized recent Agent v2 run diagnostics as plain EN/ZH text."""
+    runs = _normalize_diagnostic_items(records)
+    if not runs:
+        return (
+            "暂无本地智能体 v2 运行诊断记录。\n"
+            "触发一次 AI 教练分析后，可在此查看脱敏后的分轮次 Ollama、Token 与上下文压缩诊断。"
+            "本地轨迹绝不记录文件路径、API 密钥或原始推理文本。"
+            if zh
+            else "No local Agent v2 run diagnostics recorded yet.\n"
+            "Run an AI Coach analysis to inspect sanitized per-turn Ollama, token, and context compaction diagnostics. "
+            "File paths, API keys, and raw model thinking text are never stored."
+        )
+    heading = (
+        f"最近智能体 v2 运行诊断（共 {len(runs)} 条 · 已脱敏路径/密钥/原始推理）"
+        if zh
+        else f"Recent Agent v2 Run Diagnostics ({len(runs)} runs · paths, keys & raw thinking redacted)"
+    )
+    sections: list[str] = [heading]
+    for idx, run in enumerate(runs, 1):
+        header, _, lines = _format_run_lines(run, idx, zh=zh)
+        sections.append("\n".join([header, *lines]))
+    return "\n\n".join(sections)
+
+
+def format_run_diagnostics_html(records: Iterable[dict[str, Any]], *, zh: bool = False) -> str:
+    """Format sanitized recent Agent v2 run diagnostics as darkroom-styled safe HTML."""
+    runs = _normalize_diagnostic_items(records)
+    if not runs:
+        empty_msg = (
+            "暂无本地智能体 v2 运行诊断记录。触发一次 AI 教练分析后，可在此查看脱敏后的分轮次 Ollama、Token 与上下文压缩诊断；文件路径、API 密钥与原始推理文本绝不写入本地诊断。"
+            if zh
+            else "No local Agent v2 run diagnostics recorded yet. Run an AI Coach analysis to inspect sanitized per-turn Ollama, token, and context compaction diagnostics; file paths, API keys, and raw model thinking text are never stored."
+        )
+        return (
+            '<style>body, p { color:#e4e4e4; margin:3px 0 6px; }</style>'
+            f'<p style="color:#bcbcbc;">{escape(empty_msg, quote=True)}</p>'
+        )
+
+    heading = (
+        f"最近智能体 v2 运行诊断（{len(runs)} 条 · 已脱敏路径、密钥与原始推理）"
+        if zh
+        else f"Recent Agent v2 Run Diagnostics ({len(runs)} runs · paths, keys & raw thinking redacted)"
+    )
+    blocks: list[str] = [
+        '<style>body, p { color:#e4e4e4; margin:2px 0 4px; font-size:12px; }</style>',
+        f'<p style="color:#9fc6ff; font-size:13px;"><b>{escape(heading, quote=True)}</b></p>',
+    ]
+    for idx, run in enumerate(runs, 1):
+        header, _, lines = _format_run_lines(run, idx, zh=zh)
+        accent = "#8fd19e" if run.get("can_apply") else ("#f1c58c" if run.get("aborted_reason") else "#435266")
+        row_html = [f'<p style="color:#ffffff; margin:2px 0 3px;"><b>{escape(header, quote=True)}</b></p>']
+        for line in lines:
+            is_turn = line.startswith("  • ")
+            if is_turn:
+                row_html.append(
+                    f'<p style="margin:1px 0 2px 10px; color:#cccccc;">{escape(line.lstrip(), quote=True)}</p>'
+                )
+            elif line.startswith(("Aborted:", "中止原因：")):
+                row_html.append(f'<p style="margin:2px 0; color:#f08b8b;">{escape(line, quote=True)}</p>')
+            elif line.startswith(("Compaction:", "上下文压缩：", "Ollama summary:", "Ollama 汇总：")):
+                row_html.append(f'<p style="margin:2px 0; color:#9fc6ff;">{escape(line, quote=True)}</p>')
+            else:
+                row_html.append(f'<p style="margin:2px 0; color:#dcdcdc;">{escape(line, quote=True)}</p>')
+        blocks.append(
+            '<table border="0" cellspacing="0" cellpadding="0" style="margin:6px 0 8px 2px;">'
+            '<tr>'
+            f'<td width="3" bgcolor="{accent}"></td>'
+            '<td style="padding-left:9px;">'
+            + "".join(row_html)
+            + '</td></tr></table>'
+        )
+    return "".join(blocks)
+
+
+def export_otel_spans(
+    run_id: str,
+    spans: tuple[Any, ...],
+    attributes: dict[str, Any] | None = None,
+    *,
+    forbidden_literals: tuple[str, ...] = (),
+) -> bool:
     """Export agent TraceSpans via OpenTelemetry if the optional `[otel]` extra is installed."""
     try:
         from opentelemetry import trace as otel_trace  # type: ignore[import-not-found]
     except ImportError:
         return False
     tracer = otel_trace.get_tracer("photocoach.agent")
-    root_attrs = {"photocoach.run_id": str(run_id)[:64]}
+    safe_run_id = str(sanitize_trace_value(str(run_id), forbidden_literals=forbidden_literals))[:64]
+    root_attrs: dict[str, Any] = {"photocoach.run_id": safe_run_id}
     if attributes:
-        for k, v in attributes.items():
-            if isinstance(v, (str, int, float, bool)):
-                root_attrs[f"photocoach.{k}"] = v
+        clean_attrs = sanitize_trace_value(attributes, forbidden_literals=forbidden_literals)
+        if isinstance(clean_attrs, dict):
+            for k, v in clean_attrs.items():
+                if isinstance(v, (str, int, float, bool)):
+                    root_attrs[f"photocoach.{k}"] = v
     with tracer.start_as_current_span("photocoach.agent.run", attributes=root_attrs):
         for span in spans:
+            safe_node = str(sanitize_trace_value(str(getattr(span, "node", "") or ""), forbidden_literals=forbidden_literals))
+            safe_name = str(sanitize_trace_value(str(getattr(span, "name", "") or ""), forbidden_literals=forbidden_literals))
+            safe_status = str(sanitize_trace_value(str(getattr(span, "status", "") or ""), forbidden_literals=forbidden_literals))
             span_attrs: dict[str, Any] = {
-                "agent.node": getattr(span, "node", ""),
-                "agent.status": getattr(span, "status", ""),
+                "agent.node": safe_node,
+                "agent.status": safe_status,
                 "agent.duration_ms": float(getattr(span, "duration_ms", 0.0)),
             }
             if getattr(span, "input_tokens", None) is not None:
                 span_attrs["llm.input_tokens"] = int(span.input_tokens)
             if getattr(span, "output_tokens", None) is not None:
                 span_attrs["llm.output_tokens"] = int(span.output_tokens)
+            detail = sanitize_trace_value(getattr(span, "detail", None) or {}, forbidden_literals=forbidden_literals)
+            if isinstance(detail, dict):
+                proto = detail.get("protocol")
+                if isinstance(proto, str) and proto:
+                    span_attrs["llm.protocol"] = proto
+                ollama = detail.get("ollama")
+                if isinstance(ollama, dict):
+                    for key in ("num_ctx", "done_reason", "thinking_present", "eval_duration_ms"):
+                        val = ollama.get(key)
+                        if isinstance(val, (str, int, float, bool)):
+                            span_attrs[f"ollama.{key}"] = val
+                comp = detail.get("compaction")
+                if isinstance(comp, dict):
+                    for key in ("tokens_saved", "images_evicted"):
+                        val = comp.get(key)
+                        if isinstance(val, (int, float, bool)):
+                            span_attrs[f"compaction.{key}"] = val
             with tracer.start_as_current_span(
-                f"photocoach.agent.{getattr(span, 'node', 'step')}.{getattr(span, 'name', 'op')}",
+                f"photocoach.agent.{safe_node or 'step'}.{safe_name or 'op'}",
                 attributes=span_attrs,
             ):
                 pass

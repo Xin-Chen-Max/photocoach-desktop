@@ -25,6 +25,8 @@ PARAM_NAMES_ZH: dict[str, str] = {
     "Opacity": "不透明度 Opacity",
     "Distortion": "畸变 Distortion",
     "Vignetting": "暗角 Vignetting",
+    "CA Red/Cyan": "红青色差 CA Red/Cyan",
+    "CA Blue/Yellow": "蓝黄色差 CA Blue/Yellow",
     "Sharpening": "锐化 Sharpening",
     "Edge masking": "边缘蒙版 Edge masking",
     "Luminance NR": "明度降噪 Luminance NR",
@@ -34,6 +36,73 @@ PARAM_NAMES_ZH: dict[str, str] = {
     "Luminance": "明度 Luminance",
     "Blend": "混合 Blend",
     "Balance": "平衡 Balance",
+    "Midtones": "中间调 Midtones",
+    "White balance": "白平衡 White balance",
+    "Crop and straighten": "裁剪与拉直 Crop & straighten",
+    "RGB curve": "RGB 曲线 RGB curve",
+    "Lens corrections": "镜头校正 Lens corrections",
+    "Detail": "细节与降噪 Detail",
+    "Color Mixer": "混色器 Color Mixer",
+    "Color Grading": "色彩分级 Color Grading",
+    "Local adjustments": "局部蒙版与光束 Local",
+    "Spot removal": "污点修复 Spots",
+    "Presets": "调色预设 Presets",
+    "Base rendering": "基础渲染 Base rendering",
+}
+
+_GROUP_SUBJECT_ZH: dict[str, str] = {
+    "Shadows": "阴影",
+    "Midtones": "中间调",
+    "Highlights": "高光",
+    "Red": "红色",
+    "Orange": "橙色",
+    "Yellow": "黄色",
+    "Green": "绿色",
+    "Aqua": "浅绿",
+    "Blue": "蓝色",
+    "Purple": "紫色",
+    "Magenta": "洋红",
+}
+
+_GROUP_FIELD_ZH: dict[str, str] = {
+    "Hue": "色相",
+    "Saturation": "饱和度",
+    "Lightness": "明度",
+    "Luminance": "明度",
+    "Blend": "混合",
+    "Balance": "平衡",
+}
+
+SLIDER_TOOLTIPS_ZH: dict[str, str] = {
+    "Exposure": "全局线性曝光补偿（-5.00 至 +5.00 EV）。双击滑块归零。",
+    "Highlights": "全局亮度加权高光调节（正提亮、负压暗，0 为中性；无法找回 RAW 硬件溢出）。双击滑块归零。",
+    "Shadows": "全局亮度加权阴影调节（正提亮、负压暗，0 为中性；无法恢复死黑噪点外细节）。双击滑块归零。",
+    "Whites": "共享 RGB 白点边界塑形（正提亮、负压暗，0 为中性）。双击滑块归零。",
+    "Blacks": "共享 RGB 黑点边界塑形（正提亮、负压暗，0 为中性）。双击滑块归零。",
+    "Contrast": "中灰轴 S 曲线对比度（-1.00 至 +1.00，0 为中性）。双击滑块归零。",
+    "Warmth": "草稿参数：需点击“应用”才会按新传感白平衡重解 RAW（正值偏红/暖，负值偏蓝/冷）。双击恢复相机默认。",
+    "Tint": "草稿参数：需点击“应用”才会按新传感白平衡重解 RAW（正值偏品红，负值偏绿）。双击恢复相机默认。",
+    "Vibrance": "优先提升低饱和色彩，保护已高饱和区域（无皮肤选区；0 为中性）。双击滑块归零。",
+    "Saturation": "全局色彩饱和度乘数（0.00 灰度、1.00 中性、2.00 鲜艳）。双击恢复默认（1.00）。",
+    "Brush size": "画笔直径（占画面短边 0.5% 至 35%）。双击恢复默认（8%）。",
+    "Brush feather": "画笔边缘柔化羽化（0% 硬边，100% 中心渐隐）。双击恢复默认（50%）。",
+    "Local gradient Exposure": "当前选中蒙版内的局部曝光偏移（-3.00 至 +3.00 EV）。双击滑块归零。",
+    "Local gradient Highlights": "当前选中蒙版内的局部高光调节（-1.00 至 +1.00）。双击滑块归零。",
+    "Local gradient Shadows": "当前选中蒙版内的局部阴影调节（-1.00 至 +1.00）。双击滑块归零。",
+    "Local gradient Warmth": "当前选中蒙版内的局部冷暖色调偏移（-1.00 至 +1.00）。双击滑块归零。",
+    "Radial feather": "径向椭圆边缘柔化过渡（0% 硬边，100% 中心渐隐）。双击恢复默认（50%）。",
+    "Radial angle": "径向光束倾斜角度（-90° 至 +90°）。双击滑块归零。",
+    "Mask luma minimum": "蒙版生效的最低感知亮度阈值（0% 阴影，100% 高白）。双击滑块归零。",
+    "Mask luma maximum": "蒙版生效的最高感知亮度阈值（调低可避开明亮天空光晕）。双击恢复默认（100%）。",
+    "Mask luma feather": "亮度范围上下界限的平滑羽化宽度。双击恢复默认（15%）。",
+    "Color Mixer Hue": "调整所选色带的色相偏移（-30° 至 +30°）。双击滑块归零。",
+    "Color Mixer Saturation": "调整所选色带的饱和度（-100 至 +100）。双击滑块归零。",
+    "Color Mixer Lightness": "调整所选色带的 HSL 明度（-100 至 +100）。双击滑块归零。",
+    "Color Grading Hue": "当前调色分区的色相角度（0° 至 359°；饱和度 > 0% 时可见）。双击滑块归零。",
+    "Color Grading Saturation": "当前调色分区的着色浓度（0% 至 100%，0% 为中性）。双击滑块归零。",
+    "Color Grading Luminance": "当前调色分区的显示明度偏移（-100 至 +100）。双击滑块归零。",
+    "Color Grading Blend": "阴影、中间调与高光分区的过渡融合宽度（0% 至 100%，默认 50%）。双击恢复默认（50%）。",
+    "Color Grading Balance": "控制分区重心偏向高光（正值）或阴影（负值），0 为中性。双击滑块归零。",
 }
 
 
@@ -52,6 +121,27 @@ def translate_parameter_name(name: str, lang: str | None = None) -> str:
     if active == "zh":
         return PARAM_NAMES_ZH.get(name, name)
     return name
+
+
+def translate_control_title(name: str, lang: str | None = None) -> str:
+    """Translate control/history titles cleanly, including Color Mixer and Color Grading sub-controls."""
+    active = lang or _CURRENT_LANG
+    if active != "zh":
+        return name
+    if name in PARAM_NAMES_ZH:
+        return PARAM_NAMES_ZH[name]
+    for prefix, zh_prefix in (("Color Grading · ", "色彩分级"), ("Color Mixer · ", "混色器")):
+        if name.startswith(prefix):
+            rest = name.removeprefix(prefix)
+            parts = rest.split(" ", 1)
+            if len(parts) == 2 and parts[0] in _GROUP_SUBJECT_ZH and parts[1] in _GROUP_FIELD_ZH:
+                return f"{zh_prefix} · {_GROUP_SUBJECT_ZH[parts[0]]}{_GROUP_FIELD_ZH[parts[1]]} {rest}"
+            if rest in _GROUP_SUBJECT_ZH:
+                return f"{zh_prefix} · {_GROUP_SUBJECT_ZH[rest]} {rest}"
+            if rest in _GROUP_FIELD_ZH:
+                return f"{zh_prefix} · {_GROUP_FIELD_ZH[rest]} {rest}"
+            return f"{zh_prefix} · {rest}"
+    return translate_parameter_name(name, active)
 
 
 def tr(en_text: str, zh_text: str, lang: str | None = None) -> str:
@@ -86,23 +176,126 @@ def apply_workspace_language(window, lang: str) -> None:
     window.save_project_button.setText("保存" if zh else "Save")
     window.photo_info_button.setText("信息" if zh else "Info")
     window.export_button.setText("导出" if zh else "Export")
+    window.export_button.setToolTip(
+        "导出 JPEG 或 16 位 TIFF（可设置输出尺寸、质量与输出锐化）"
+        if zh
+        else "Export JPEG or 16-bit TIFF with output size, JPEG quality, and sharpening options"
+    )
     window.more_button.setText("更多" if zh else "More")
-    if not window.store.current:
+    if hasattr(window, "preview_details_action"):
+        window.preview_details_action.setText("预览与渲染详情…" if zh else "Preview details…")
+    if hasattr(window, "shortcuts_action"):
+        window.shortcuts_action.setText("快捷键与编辑帮助…" if zh else "Keyboard shortcuts…")
+    if hasattr(window, "report_button"):
+        window.report_button.setText("保存诊断报告…" if zh else "Save diagnostics…")
+    if not window.store.current or window.filename.text() in ("No photo open", "未打开照片"):
         window.filename.setText("未打开照片" if zh else "No photo open")
     if hasattr(window, "unsaved_label"):
         window.unsaved_label.setText("未保存修改" if zh else "Unsaved changes")
 
     # Canvas Toolbar
-    window.fit_button.setText("适应窗口" if zh else "Fit")
+    fit_text = "适应窗口" if zh else "Fit"
+    window.fit_button.setText(fit_text)
+    fit_w = max(44, window.fit_button.fontMetrics().horizontalAdvance(fit_text) + 22)
+    window.fit_button.setMinimumWidth(fit_w)
+    window.fit_button.updateGeometry()
+    window.fit_button.setAccessibleName("适应窗口" if zh else "Fit photo to canvas")
+    window.fit_button.setToolTip(
+        "将整张照片缩放至适应当前视口（或双击画布切换）。"
+        if zh
+        else "Fit whole photo to the viewport (or double-click canvas)."
+    )
+    window.actual_size_button.setAccessibleName("缩放到 100%" if zh else "Zoom to 100%")
+    window.actual_size_button.setToolTip(
+        "按 1:1 物理像素查看原生细节（100% 缩放）。"
+        if zh
+        else "Inspect native 1:1 pixels (100% zoom)."
+    )
+    if hasattr(window, "zoom_preset_button"):
+        window.zoom_preset_button.setAccessibleName("缩放预设" if zh else "Zoom presets")
+        window.zoom_preset_button.setToolTip(
+            "选择画布缩放预设（适应窗口、50%、100%、200%）"
+            if zh
+            else "Choose canvas zoom preset (Fit, 50%, 100%, 200%)"
+        )
+    if hasattr(window, "preview"):
+        window.preview.setAccessibleName("照片画布" if zh else "Photo canvas")
+    if hasattr(window, "loupe_label"):
+        window.loupe_label.setAccessibleName("像素 RGB 与亮度读数" if zh else "Pixel RGB and luminance readout")
+    if hasattr(window, "base_rendering"):
+        window.base_rendering.setAccessibleName("基础渲染" if zh else "Base rendering")
+    if hasattr(window, "wb_mode"):
+        window.wb_mode.setAccessibleName("白平衡模式" if zh else "White balance mode")
+    if hasattr(window, "color_mixer"):
+        window.color_mixer.color.setAccessibleName("混色器颜色通道" if zh else "Color Mixer color band")
+    if hasattr(window, "curve"):
+        window.curve.set_language(active)
+    if hasattr(window, "history_list"):
+        window.history_list.setAccessibleName("编辑历史" if zh else "Edit history")
+    if hasattr(window, "tabs"):
+        window.tabs.setAccessibleName("调色编辑与历史记录选项卡" if zh else "Edit and History tabs")
+        window.tabs.tabBar().setAccessibleName("工作区选项卡" if zh else "Workspace tabs")
+    if hasattr(window, "snapshots_panel"):
+        window.snapshots_panel.name_input.setAccessibleName("快照名称" if zh else "Snapshot name")
+        window.snapshots_panel.list_widget.setAccessibleName("已保存快照列表" if zh else "Saved snapshots")
+    if hasattr(window, "local_gradients"):
+        window.local_gradients.list.setAccessibleName("局部蒙版列表" if zh else "Selected local mask")
+        window.local_gradients.new_shape.setAccessibleName("新建蒙版形状" if zh else "New mask shape")
+        window.local_gradients.name.setAccessibleName("蒙版名称" if zh else "Gradient name")
+    if hasattr(window, "spots_editor"):
+        window.spots_editor.list.setAccessibleName("污点修复列表" if zh else "Selected spot")
+    if hasattr(window, "gains"):
+        gain_acc_names = (
+            ("白平衡红通道增益", "白平衡绿通道增益", "白平衡蓝通道增益")
+            if zh
+            else ("White balance Red gain", "White balance Green gain", "White balance Blue gain")
+        )
+        for spin, acc_name in zip(window.gains, gain_acc_names):
+            spin.setAccessibleName(acc_name)
+    if hasattr(window, "goal"):
+        window.goal.setAccessibleName("编辑目标" if zh else "Editing goal")
+    if hasattr(window, "question"):
+        window.question.setAccessibleName("向 AI 教练提问" if zh else "Question for coach")
+    if hasattr(window, "zoom_preset_actions") and "fit" in window.zoom_preset_actions:
+        window.zoom_preset_actions["fit"].setText("适应窗口" if zh else "Fit")
     window.clipping.setText("溢出警告" if zh else "Clipping")
+    window.clipping.setAccessibleName("显示 SDR 溢出警示覆盖层" if zh else "Show SDR clipping overlay")
+    window.clipping.setToolTip(
+        "显示 SDR 溢出警示：红色表示任意通道达到 255，蓝色表示三通道均为 0。若需区分 R/G/B 单通道高光溢出，请开启直方图右上角“分通道”。缩小预览可能漏检微小区域；不代表 RAW 原片硬件溢出或不可恢复。叠加层不会导出或发送给 AI。"
+        if zh
+        else "Displayed SDR limits: red = any channel at 255; blue = all channels at 0. "
+        "For per-channel R/G/B highlight clipping, use RGB tint on the Histogram header. "
+        "Reduced previews can miss small clipped regions. Not RAW clipping or recoverability. "
+        "Overlays are never exported or sent to AI."
+    )
     window.compare.setText("原片基准" if zh else "Baseline")
     window.edited_button.setText("编辑效果" if zh else "Edited")
+    if hasattr(window, "split_compare_button"):
+        window.split_compare_button.setText("分屏对比" if zh else "Split wipe")
+        window.split_compare_button.setToolTip(
+            "在任意缩放下拖动分割线，实时对比原片基准（或当前快照）与编辑效果。"
+            if zh
+            else "Drag the vertical divider on the photo to compare Baseline or an active A/B snapshot against Edited at any zoom."
+        )
+    if hasattr(window, "hold_before_button"):
+        window.hold_before_button.setText("按住" if zh else "Hold")
+        window.hold_before_button.setToolTip(
+            "按住按钮（或长按 \\ 键）临时查看原片基准或当前参考快照。"
+            if zh
+            else "Press and hold (or hold \\ key) to temporarily view Before (Baseline or active snapshot)."
+        )
     window.composition_button.setText("裁剪 / 拉直" if zh else "Crop / Straighten")
+    window.composition_button.setAccessibleName("裁剪与拉直" if zh else "Crop and straighten")
+    window.composition_button.setToolTip(
+        "裁剪与拉直（可旋转 ±15°）。无损非破坏性编辑，原始 RAW 始终只读。"
+        if zh
+        else "Crop and straighten (rotate up to ±15°). Non-destructive; the original RAW is never modified."
+    )
     if hasattr(window, "canvas_hint_label"):
         window.canvas_hint_label.setText(
-            "Ctrl + 滚轮：缩放 · 空格 + 拖动：平移 · 双击：适应窗口 / 100%"
+            "Ctrl + 滚轮：缩放 · 空格 + 拖动：平移 · 长按 \\：看原片 · 双击：适应 / 100%"
             if zh
-            else "Ctrl + wheel: zoom · Space + drag: pan · Double-click: Fit / 100%"
+            else "Ctrl + wheel: zoom · Space + drag: pan · Hold \\: peek Before · Double-click: Fit / 100%"
         )
 
     # Tabs & Sections
@@ -111,6 +304,15 @@ def apply_workspace_language(window, lang: str) -> None:
     window.base_rendering_label.setText("基础渲染" if zh else "Base rendering")
     for index, title in enumerate(("自然 / 拍摄时白平衡", "中性 / 平直", "旧版") if zh else ("Natural / As Shot", "Neutral / Flat", "Legacy")):
         window.base_rendering.setItemText(index, title)
+    if hasattr(window, "presets_section"):
+        window.presets_section.toggle.setText("调色预设 Presets" if zh else "Presets")
+    if hasattr(window, "presets_panel"):
+        window.presets_panel.set_language(active)
+        fpair = getattr(window, "_preset_feedback_pair", None)
+        if fpair is not None and window.presets_panel.feedback_label.text() in fpair[:2]:
+            window.presets_panel.set_feedback(fpair[1] if zh else fpair[0], error=bool(fpair[2]))
+        elif getattr(window, "_presets_load_error", False) and hasattr(window, "_presets_load_error_text"):
+            window.presets_panel.set_feedback(window._presets_load_error_text(zh), error=True)
     window.light_section.toggle.setText("光效 Light" if zh else "Light")
     window.crop_section.toggle.setText("裁剪与拉直 Crop" if zh else "Crop and straighten")
     window.lens_section.toggle.setText("镜头校正 Lens" if zh else "Lens corrections")
@@ -123,18 +325,97 @@ def apply_workspace_language(window, lang: str) -> None:
 
     # Crop & Footer buttons
     window.crop_open_button.setText("裁剪与拉直…" if zh else "Crop and straighten…")
+    window.crop_open_button.setAccessibleName("裁剪与拉直" if zh else "Crop and straighten")
+    window.crop_open_button.setToolTip(
+        "打开裁剪与拉直窗口（支持快捷键微调与 ±15° 旋转）。"
+        if zh
+        else "Open the crop and straighten editor (rotate up to ±15°)."
+    )
     window.crop_reset_button.setText("重置" if zh else "Reset")
+    window.crop_reset_button.setAccessibleName("重置裁剪与拉直" if zh else "Reset crop and straighten")
+    window.crop_reset_button.setToolTip(
+        "恢复全图构图与 0° 角度（记为 1 步可撤销操作）。"
+        if zh
+        else "Restore the full frame and 0° angle. One Undo step."
+    )
     if hasattr(window, "wb_label"):
         window.wb_label.setText("白平衡" if zh else "White balance")
+    if hasattr(window, "wb_mode") and window.wb_mode.count() >= 2:
+        window.wb_mode.setItemText(0, "相机默认" if zh else "Camera")
+        window.wb_mode.setItemText(1, "自定义 · 传感器 RGB 增益" if zh else "Custom · sensor RGB gains")
+    if hasattr(window, "wb_hint"):
+        hint_pairs = (
+            ("Choose Camera WB, or adjust Warmth / Tint then Apply. No Kelvin calibration.",
+             "选择相机白平衡，或调节色温/色调后点击“应用白平衡”。无开尔文色温校准。"),
+            ("Camera WB draft · Apply to restore the camera balance.",
+             "相机白平衡草稿 · 点击“应用白平衡”即可恢复相机白平衡。"),
+            ("Draft · Apply to process RAW. Warmer (+) / cooler (−); magenta (+) / green (−). Relative balance, not Kelvin.",
+             "草稿 · 点击“应用白平衡”重解 RAW。色温正值偏暖/负值偏冷；色调正值偏品红/负值偏绿。仅为相对传感平衡，非开尔文色温。"),
+            ("Sample applied · One undo step. Assumes a neutral patch; compare with Camera WB if colors look wrong.",
+             "采样已应用 · 记为 1 步可撤销。假设采样区为中性灰白；若偏色可与相机白平衡对比。"),
+            ("Applied WB · Warmth / Tint are relative sensor balance, not Kelvin. Changes apply only on click.",
+             "已应用白平衡 · 色温/色调仅为相对传感平衡，非开尔文色温；仅在点击应用后生效。"),
+        )
+        cur_hint = window.wb_hint.text()
+        for en_h, zh_h in hint_pairs:
+            if cur_hint in (en_h, zh_h):
+                window.wb_hint.setText(zh_h if zh else en_h)
+                break
     window.advanced_wb.setText("高级 RGB 增益" if zh else "Advanced RGB gains")
+    if hasattr(window, "gains") and hasattr(window, "wb_form"):
+        gain_names = ("红通道 R", "绿通道 G", "蓝通道 B") if zh else ("Red R", "Green G", "Blue B")
+        for spin, g_label in zip(window.gains, gain_names):
+            lbl = window.wb_form.labelForField(spin)
+            if lbl is not None:
+                lbl.setText(g_label)
+            if window.store.current:
+                val = spin.value()
+                spin.setToolTip(
+                    f"当前已应用相对增益：{val:.12g}。草稿数值仅在点击“应用白平衡”后生效。"
+                    if zh else f"Applied relative gain: {val:.12g}. Draft input applies only on click."
+                )
     window.apply_wb.setText("应用白平衡" if zh else "Apply white balance")
-    if not window.pick_wb.isChecked():
-        window.pick_wb.setText("吸取中性灰白平衡" if zh else "Pick neutral white balance")
+    window.pick_wb.setText(
+        ("取消白平衡吸管" if zh else "Cancel white balance picker")
+        if window.pick_wb.isChecked()
+        else ("吸取中性灰白平衡" if zh else "Pick neutral white balance")
+    )
     window.curve_label.setText("RGB 共享曲线" if zh else "Shared RGB curve")
+    window.curve_label.setToolTip(
+        "双击曲线或按 Insert / + 添加控制点；拖动或按方向键微调（按住 Shift 精细微调）；按 [ / ] 切换控制点；Delete 删除内部控制点。"
+        if zh
+        else "Double-click or press Insert / + to add a point; drag or use Arrow keys to adjust (Shift for fine step); "
+        "[ / ] cycles points; Delete removes an inner point."
+    )
     window.reset_curve_button.setText("重置曲线" if zh else "Reset curve")
+    window.reset_curve_button.setAccessibleName("重置 RGB 曲线" if zh else "Reset RGB curve")
+    window.reset_curve_button.setToolTip(
+        "将 RGB 共享曲线恢复为中性直线（记为 1 步可撤销操作）。"
+        if zh
+        else "Restore the shared RGB curve to a neutral straight line (1 Undo step)."
+    )
     window.reset_button.setText("重置全部修改" if zh else "Reset edits")
     if hasattr(window, "help_button"):
         window.help_button.setText("编辑帮助" if zh else "Editing help")
+        window.help_button.setToolTip("快捷键与编辑说明 (F1)" if zh else "Keyboard shortcuts and editing notes (F1)")
+    if hasattr(window, "shortcuts_dialog"):
+        window.shortcuts_dialog.set_language(active)
+    if hasattr(window, "photo_info"):
+        window.photo_info.setWindowTitle("照片信息" if zh else "Photo information")
+        window.photo_info.setAccessibleName(window.photo_info.windowTitle())
+        if hasattr(window, "_render_metadata_label"):
+            window._render_metadata_label()
+        if getattr(window, "photo_info_close", None) is not None:
+            window.photo_info_close.setText("关闭" if zh else "Close")
+            window.photo_info_close.setAccessibleName("关闭照片信息" if zh else "Close photo information")
+    if hasattr(window, "preview_details"):
+        window.preview_details.setWindowTitle("预览与渲染详情" if zh else "Preview details")
+        window.preview_details.setAccessibleName(window.preview_details.windowTitle())
+        if hasattr(window, "_render_preview_details_labels"):
+            window._render_preview_details_labels()
+        if getattr(window, "preview_details_close", None) is not None:
+            window.preview_details_close.setText("关闭" if zh else "Close")
+            window.preview_details_close.setAccessibleName("关闭预览与渲染详情" if zh else "Close preview details")
     if hasattr(window, "history_note"):
         window.history_note.setText(
             "已提交的操作 · 完整审计记录保存在工程中"
@@ -143,27 +424,42 @@ def apply_workspace_language(window, lang: str) -> None:
         )
     if hasattr(window, "snapshots_panel"):
         window.snapshots_panel.set_language(active)
+    if hasattr(window, "retry_detail_button"):
+        window.retry_detail_button.setText("重试细节" if zh else "Retry detail")
+    if hasattr(window, "histogram"):
+        window.histogram.set_language(active)
+    if hasattr(window, "_update_crop_summary"):
+        window._update_crop_summary()
+    if hasattr(window, "_view_status"):
+        window._view_status()
+    if hasattr(window, "_sync_compare_labels"):
+        window._sync_compare_labels()
     if hasattr(window, "_refresh_view_notice"):
         window._refresh_view_notice()
+    if hasattr(window, "_update_loupe_readout"):
+        window._update_loupe_readout(getattr(window, "_loupe_sample", None))
+    if hasattr(window, "photo_toolbar") and hasattr(window.photo_toolbar, "refresh_layout"):
+        window.photo_toolbar.refresh_layout()
+    ready_en = "Ready · Originals are read-only. Outputs require a new filename."
+    ready_zh = "就绪 · 原始照片只读，导出需指定新文件名。"
+    if hasattr(window, "status"):
+        if window.status.text() in (ready_en, ready_zh):
+            window.status.setText(ready_zh if zh else ready_en)
+        else:
+            spair = getattr(window, "_preset_status_pair", None)
+            if spair is not None and window.status.text() in spair:
+                window.status.setText(spair[1] if zh else spair[0])
+            rpair = getattr(window, "_roi_status_pair", None)
+            if rpair is not None and window.status.text() in rpair:
+                window.status.setText(rpair[1] if zh else rpair[0])
     if window.store.current and window.store.current.compare_snapshot is not None:
         snap_name = window.store.current.compare_snapshot.name
         window.status.setText(f"A/B 对比：{snap_name}" if zh else f"Comparing A/B: {snap_name}")
 
     # Sub-editors
-    if hasattr(window.detail_editor, "note"):
-        window.detail_editor.note.setText(
-            "在 100% 视图下检查 · 明度锐化与彩色降噪"
-            if zh
-            else "Inspect at 100% · Luminance USM and color NR"
-        )
-    window.detail_editor.preset.setText("Camera Raw 预设" if zh else "Camera Raw preset")
-    window.detail_editor.reset.setText("重置细节" if zh else "Reset detail")
-    window.detail_editor.set_values(window.detail_editor.values)
+    window.detail_editor.set_language(active)
 
-    if hasattr(window.lens_editor, "note"):
-        window.lens_editor.note.setText("手动几何畸变与暗角校正" if zh else "Manual correction")
-    window.lens_editor.reset.setText("重置镜头校正" if zh else "Reset lens corrections")
-    window.lens_editor.set_values(window.lens_editor.values)
+    window.lens_editor.set_language(active)
 
     window.color_mixer.toggle.setText("混色器 Color Mixer" if zh else "Color Mixer")
     window.color_mixer.reset_color.setText("重置当前颜色" if zh else "Reset selected color")
@@ -207,9 +503,21 @@ def apply_workspace_language(window, lang: str) -> None:
         window.spots_editor.set_language(active)
         window.spots_controller.sync()
 
-    # Refresh ParameterLabels on MainWindow
+    # Refresh ParameterLabels and shared slider tooltips on MainWindow
     for label in (window.exposure_label, *window.balance_labels, *window.adjustment_labels.values()):
         label.refresh_language()
+
+    from .edit_controls import EditSlider
+
+    for slider in window.findChildren(EditSlider):
+        key = slider.accessibleName()
+        if key not in SLIDER_TOOLTIPS_ZH:
+            continue
+        en_tip = slider.property("_en_tooltip")
+        if not en_tip:
+            en_tip = slider.toolTip()
+            slider.setProperty("_en_tooltip", en_tip)
+        slider.setToolTip(SLIDER_TOOLTIPS_ZH[key] if zh else en_tip)
 
     # Coach controls share their state, while labels follow the window language.
     window.coach_title_label.setText("AI 教练" if zh else "Coach")
@@ -217,12 +525,25 @@ def apply_workspace_language(window, lang: str) -> None:
     window.edit_goal_action.setText("编辑目标" if zh else "Edit goal")
     window.coach_usage_action.setText("用量与诊断" if zh else "Usage and diagnostics")
     window.coach_selection.setWindowTitle("选择教练" if zh else "Choose coach")
+    window.coach_selection.setAccessibleName(window.coach_selection.windowTitle())
     window.coach_details.setWindowTitle("教练用量与诊断" if zh else "Coach usage and diagnostics")
+    window.coach_details.setAccessibleName(window.coach_details.windowTitle())
     window.coach_selection_close.setText("关闭" if zh else "Close")
+    window.coach_selection_close.setAccessibleName("关闭教练选择" if zh else "Close coach selection")
     window.coach_details_close.setText("关闭" if zh else "Close")
+    window.coach_details_close.setAccessibleName("关闭教练诊断" if zh else "Close coach diagnostics")
     window.coach_provider_label.setText("连接" if zh else "Connection")
     window.coach_model_label.setText("模型" if zh else "Model")
+    if hasattr(window, "coach_provider_picker"):
+        window.coach_provider_picker.setAccessibleName("教练连接" if zh else "Coach connection")
+    if hasattr(window, "coach_model_picker"):
+        window.coach_model_picker.setAccessibleName("AI 模型" if zh else "AI model")
+    if hasattr(window, "coach_favorite"):
+        window.coach_favorite.setAccessibleName("收藏当前模型" if zh else "Favorite selected model")
     window.coach_connection_button.setText("云端连接" if zh else "Cloud connections")
+    window.coach_connection_button.setAccessibleName("云端连接设置" if zh else "Cloud connections")
+    if hasattr(window, "local_ai_button"):
+        window.local_ai_button.setAccessibleName("本地模型管理" if zh else "Local models")
     window.goal_form_label.setText("编辑目标" if zh else "Editing goal")
     window.goal.setPlaceholderText("希望这张照片表达什么？" if zh else "What would you like this photo to express?")
     window.question.setPlaceholderText("描述问题，留空可评估当前照片。Ctrl+Enter 分析。" if zh else
@@ -250,11 +571,69 @@ def apply_workspace_language(window, lang: str) -> None:
         action.setText(title if zh else english)
     window.pause_coach.setText(("恢复教练" if window.coach.paused else "暂停教练") if zh else
                                ("Resume coach" if window.coach.paused else "Pause coach"))
+    window.pause_coach.setAccessibleName(window.pause_coach.text())
+    if hasattr(window, "coach_mode_label"):
+        window.coach_mode_label.setText("开发模式" if zh else "Development mode")
+    if hasattr(window, "coach_mode") and window.coach_mode.count() >= 2:
+        window.coach_mode.setItemText(0, "本地演示（模拟）" if zh else "Local demo (mock)")
+        window.coach_mode.setItemText(1, "AI 教练" if zh else "AI coach")
+        window.coach_mode.setAccessibleName("教练模式" if zh else "Coach mode")
+    if hasattr(window, "auto_mock"):
+        window.auto_mock.setText("编辑后自动建议 · 本地模拟" if zh else "Auto coach after edits · local mock")
+        window.auto_mock.setAccessibleName("编辑后自动建议" if zh else "Auto coach after edits")
+    if hasattr(window, "coach_limit_label"):
+        window.coach_limit_label.setText("本地模拟分析次数上限" if zh else "Local mock analysis limit")
+    if hasattr(window, "coach_limit"):
+        window.coach_limit.setAccessibleName("本地模拟分析次数上限" if zh else "Local mock analysis limit")
+    if hasattr(window, "auto_idle_label"):
+        window.auto_idle_label.setText("模拟空闲触发延迟（秒）" if zh else "Mock idle delay · seconds")
+    if hasattr(window, "auto_idle"):
+        window.auto_idle.setAccessibleName("模拟空闲触发延迟秒数" if zh else "Mock idle delay in seconds")
+    if hasattr(window, "auto_interval_label"):
+        window.auto_interval_label.setText("模拟最小间隔（秒）" if zh else "Mock minimum interval · seconds")
+    if hasattr(window, "auto_interval"):
+        window.auto_interval.setAccessibleName("模拟最小间隔秒数" if zh else "Mock minimum interval in seconds")
+    if hasattr(window, "restore_review_button"):
+        window.restore_review_button.setText("恢复发送前确认弹窗" if zh else "Restore send confirmation")
+        window.restore_review_button.setAccessibleName(window.restore_review_button.text())
+    if hasattr(window, "text_probe_button"):
+        window.text_probe_button.setText("仅测试 Gemini 文本请求…" if zh else "Test Gemini text only…")
+        window.text_probe_button.setAccessibleName("仅测试 Gemini 文本请求" if zh else "Test Gemini text only")
+    if hasattr(window, "coach_details_info"):
+        window.coach_details_info.setText(
+            ("自动教练仅限本地模拟演示且需手动开启；云端分析始终需要手动确认（除非本次会话显式跳过）。"
+             "不附带 RAW 或源 EXIF，API 密钥绝不写入工程文件。"
+             if window.dev_mode else
+             "分析始终手动触发：重启、切换模型或切换照片均不会自动发送请求；每次发送前需确认"
+             "（除非本次会话显式跳过）。不附带 RAW 或源 EXIF，API 密钥绝不写入工程文件。")
+            if zh else
+            ("Automatic coaching is local mock only and opt-in for this window. Cloud analysis remains manual. "
+             "Confirm each cloud send unless you explicitly skip confirmation for this session. "
+             "No RAW or source EXIF is attached. API keys stay out of projects."
+             if window.dev_mode else
+             "Analysis is always manual: nothing is sent when you restart, change model or switch photos. "
+             "Confirm each send unless you explicitly skip confirmation for this session. "
+             "No RAW or source EXIF is attached. API keys stay out of projects.")
+        )
     if hasattr(window, "style_memory_enabled"):
         window.style_memory_enabled.setText("在本地记住已采纳的风格偏好" if zh else "Remember applied style preferences locally")
+        window.style_memory_enabled.setAccessibleName(window.style_memory_enabled.text())
     if hasattr(window, "clear_style_memory_button"):
         window.clear_style_memory_button.setText("清空风格记忆" if zh else "Clear style memory")
+        window.clear_style_memory_button.setAccessibleName(window.clear_style_memory_button.text())
+    if hasattr(window, "open_run_diagnostics_button"):
+        window.open_run_diagnostics_button.setText("查看最近运行诊断…" if zh else "View recent run diagnostics…")
+        window.open_run_diagnostics_button.setAccessibleName("查看最近运行诊断" if zh else "View recent run diagnostics")
+        window.open_run_diagnostics_button.setToolTip(
+            "在教练阅读窗口查看脱敏后的分轮次智能体 v2、Ollama 与上下文压缩诊断。"
+            if zh
+            else "Open sanitized per-turn Agent v2, Ollama, and context compaction diagnostics in the Coach reader."
+        )
     window.coach_response.set_language(active)
+    if hasattr(window, "_sync_coach_roi_ui"):
+        window._sync_coach_roi_ui()
+    if getattr(window, "_composition_dialog", None) is not None and hasattr(window._composition_dialog, "set_language"):
+        window._composition_dialog.set_language(active)
     if getattr(window, "_local_dialog", None) is not None and hasattr(window._local_dialog, "set_language"):
         window._local_dialog.set_language(active)
     window._coach_toggle_text()

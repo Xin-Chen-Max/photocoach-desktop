@@ -6,8 +6,10 @@ from pathlib import Path
 import pytest
 
 from photocoach.api_coach import ApiConfig, GEMINI_ENDPOINT
-from photocoach.settings import (ApiSettings, MAX_SETTINGS_BYTES, SettingsError,
-                                SettingsStore, credential_target, resolve_api_key)
+from photocoach.connections import ConnectionStore
+from photocoach.settings import (ApiSettings, DEFAULT_PANEL_STATES, MAX_SETTINGS_BYTES,
+                                MAX_UI_PREFERENCES_BYTES, SettingsError, SettingsStore,
+                                credential_target, resolve_api_key)
 
 
 def settings(**changes):
@@ -208,3 +210,78 @@ def test_resolution_uses_exactly_selected_source_without_fallback(monkeypatch):
     assert resolve_api_key(blank, vault) == "vault-key"
     assert vault.reads == [credential_target(blank.config)]
     assert resolve_api_key(blank, Credentials()) == ""
+
+
+def test_panel_states_round_trip_missing_and_clear_isolated_from_settings_json(tmp_path):
+    store = SettingsStore(tmp_path / "PhotoCoach" / "settings.json")
+    assert store.load_panel_states() == DEFAULT_PANEL_STATES
+    assert not store.path.parent.exists()
+    store.clear_panel_states()
+    assert not store.path.parent.exists()
+
+    store.save(settings())
+    settings_before = store.path.read_bytes()
+    custom = {**DEFAULT_PANEL_STATES, "light": False, "detail": True, "color_grading": True}
+    store.save_panel_states(custom)
+    assert store.path.read_bytes() == settings_before
+    doc = json.loads(store.ui_preferences_path.read_text(encoding="utf-8"))
+    assert doc == {"schema_version": 1, "panels": custom}
+    assert store.load_panel_states() == custom
+    assert ConnectionStore(store.path).load_panel_states() == custom
+
+    ConnectionStore(store.path).save_panel_states({"color": True})
+    assert store.load_panel_states() == {**DEFAULT_PANEL_STATES, "color": True}
+
+    store.clear_panel_states()
+    assert not store.ui_preferences_path.exists()
+    assert store.path.read_bytes() == settings_before
+    assert store.load_panel_states() == DEFAULT_PANEL_STATES
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b'{"schema_version":2,"panels":{"light":true,"crop":false,"lens":false,"detail":false,"local":false,"spots":false,"color":false,"curve":false,"color_mixer":false,"color_grading":false}}',
+        b'{"schema_version":true,"panels":{"light":true,"crop":false,"lens":false,"detail":false,"local":false,"spots":false,"color":false,"curve":false,"color_mixer":false,"color_grading":false}}',
+        b'{"schema_version":1,"panels":{"light":1,"crop":false,"lens":false,"detail":false,"local":false,"spots":false,"color":false,"curve":false,"color_mixer":false,"color_grading":false}}',
+        b'{"schema_version":1,"panels":{"light":true}}',
+        b'{"schema_version":1,"panels":{"light":true,"crop":false,"lens":false,"detail":false,"local":false,"spots":false,"color":false,"curve":false,"color_mixer":false,"color_grading":false,"extra":true}}',
+        b'{"schema_version":1,"extra":1,"panels":{"light":true,"crop":false,"lens":false,"detail":false,"local":false,"spots":false,"color":false,"curve":false,"color_mixer":false,"color_grading":false}}',
+        b'{"schema_version":1,"schema_version":1,"panels":{}}',
+        b'{"schema_version":1,"panels":{"light":NaN}}',
+        b'[]',
+        b'\xff',
+        b' ' * (MAX_UI_PREFERENCES_BYTES + 1),
+    ],
+    ids=["bad_ver", "bool_ver", "int_flag", "missing_key", "extra_panel", "extra_top", "dup", "nan", "array", "utf8", "oversize"],
+)
+def test_panel_states_reject_corrupt_or_oversized_preferences(tmp_path, raw):
+    store = SettingsStore(tmp_path / "settings.json")
+    store.ui_preferences_path.write_bytes(raw)
+    with pytest.raises(SettingsError):
+        store.load_panel_states()
+
+
+def test_panel_states_invalid_save_and_replace_failure_preserve_files(tmp_path, monkeypatch):
+    store = SettingsStore(tmp_path / "settings.json")
+    store.save_panel_states(DEFAULT_PANEL_STATES)
+    before = store.ui_preferences_path.read_bytes()
+    for bad in ({"unknown": True}, {"light": 1}, "bad"):
+        with pytest.raises(SettingsError):
+            store.save_panel_states(bad)  # type: ignore[arg-type]
+    assert store.ui_preferences_path.read_bytes() == before
+
+    missing_store = SettingsStore(tmp_path / "never_created" / "settings.json")
+    with pytest.raises(SettingsError):
+        missing_store.save_panel_states({"light": "yes"})  # type: ignore[dict-item]
+    assert not missing_store.path.parent.exists()
+
+    def fail_replace(*_args):
+        raise PermissionError("simulated-ui-prefs-error")
+
+    monkeypatch.setattr("photocoach.settings.os.replace", fail_replace)
+    with pytest.raises(SettingsError) as caught:
+        store.save_panel_states({"detail": True})
+    assert caught.value.code == "save"
+    assert store.ui_preferences_path.read_bytes() == before
+    assert list(tmp_path.iterdir()) == [store.ui_preferences_path]

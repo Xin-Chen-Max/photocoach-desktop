@@ -12,7 +12,12 @@ from uuid import uuid4
 import numpy as np
 
 from .state import EDIT_PIPELINE_VERSION, EditState, EditValues
-from .coach_actions import CoachAction, resolve_actions
+from .coach_actions import (
+    CANDIDATE_STEER_LABELS,
+    CANDIDATE_STEER_ORDER,
+    CoachAction,
+    resolve_actions,
+)
 
 if TYPE_CHECKING:
     from .coach_agent import AgentPlan, AgentReport
@@ -48,6 +53,70 @@ _SUBSEQUENT_ACTION_KEYS = frozenset({"sequence", "state_version", "type", "param
 _SUBSEQUENT_ACTION_TYPES = frozenset({"parameter", "gesture", "undo", "redo", "reset", "snapshot_restore"})
 _FORBIDDEN_FOLLOW_UP_KEYS = frozenset({"photo_id", "session_id", "source_path", "api_key", "path"})
 _MAX_FOLLOW_UP_BYTES = 8192
+_CANDIDATE_REFINEMENT_TOP_KEYS = frozenset({
+    "version",
+    "kind",
+    "steer_id",
+    "trial_index",
+    "candidate_score",
+    "candidate_can_apply",
+    "selected_subset_only",
+    "selected_targets",
+    "changed_parameters",
+    "base_parameters",
+    "candidate_parameters",
+})
+_MAX_CANDIDATE_REFINEMENT_BYTES = 24576
+MIN_COACH_ROI_SPAN = 0.02
+_GRID_REGION_NAMES = (
+    "top_left", "top_center", "top_right",
+    "middle_left", "center", "middle_right",
+    "bottom_left", "bottom_center", "bottom_right",
+)
+
+
+def validate_coach_roi(roi: Any) -> tuple[float, float, float, float] | None:
+    """Validate and normalize a [left, top, right, bottom] Coach ROI in [0, 1]."""
+    if roi is None:
+        return None
+    if not isinstance(roi, (list, tuple)) or len(roi) != 4:
+        raise ValueError("Coach region ROI must contain 4 normalized coordinates [left, top, right, bottom].")
+    coords: list[float] = []
+    for raw in roi:
+        if isinstance(raw, (bool, np.bool_)) or not isinstance(raw, (int, float, np.integer, np.floating)):
+            raise ValueError("Coach region ROI coordinates must be finite numbers.")
+        val = float(raw)
+        if not math.isfinite(val):
+            raise ValueError("Coach region ROI coordinates must be finite.")
+        coords.append(round(val, 4))
+    left, top, right, bottom = coords
+    if not (0.0 <= left < right <= 1.0 and 0.0 <= top < bottom <= 1.0):
+        raise ValueError("Coach region ROI coordinates must satisfy 0 <= left < right <= 1 and 0 <= top < bottom <= 1.")
+    if (right - left) < MIN_COACH_ROI_SPAN or (bottom - top) < MIN_COACH_ROI_SPAN:
+        raise ValueError(f"Coach region ROI width and height must each be at least {MIN_COACH_ROI_SPAN:.2f}.")
+    return (left, top, right, bottom)
+
+
+def nearest_grid_region(roi: tuple[float, float, float, float]) -> str:
+    """Map a normalized ROI's center to its nearest 3x3 fixed grid region name."""
+    cx = (roi[0] + roi[2]) * 0.5
+    cy = (roi[1] + roi[3]) * 0.5
+    col = min(2, max(0, int(cx * 3.0)))
+    row = min(2, max(0, int(cy * 3.0)))
+    return _GRID_REGION_NAMES[row * 3 + col]
+
+
+def selected_region_context(roi: tuple[float, float, float, float]) -> dict[str, Any]:
+    """Build sanitized, path-free metadata describing a user-selected canvas ROI."""
+    left, top, right, bottom = validate_coach_roi(roi) or (0.0, 0.0, 1.0, 1.0)
+    return {
+        "box": [left, top, right, bottom],
+        "center": [round((left + right) * 0.5, 4), round((top + bottom) * 0.5, 4)],
+        "size": [round(right - left, 4), round(bottom - top, 4)],
+        "area_fraction": round((right - left) * (bottom - top), 4),
+        "coordinate_space": "normalized_current_preview",
+        "nearest_grid_region": nearest_grid_region((left, top, right, bottom)),
+    }
 
 
 def _validate_clean_text(value: Any, limit: int, field_name: str) -> str:
@@ -187,6 +256,87 @@ def validate_follow_up_context(follow_up: dict | None, *, state_version: int | N
     return copy.deepcopy(cleaned)
 
 
+def validate_candidate_refinement_context(
+    candidate_refinement: dict | None,
+) -> dict[str, Any] | None:
+    """Strictly validate and deep-copy bounded, path-free uncommitted candidate steering context."""
+    if candidate_refinement is None:
+        return None
+    if not isinstance(candidate_refinement, dict) or set(candidate_refinement) != _CANDIDATE_REFINEMENT_TOP_KEYS:
+        raise ValueError("Invalid candidate refinement context structure.")
+    if type(candidate_refinement["version"]) is not int or candidate_refinement["version"] != 1:
+        raise ValueError("Unsupported candidate refinement context version.")
+    if candidate_refinement["kind"] != "candidate_refinement":
+        raise ValueError("Unsupported candidate refinement context kind.")
+    steer_id = candidate_refinement["steer_id"]
+    if not isinstance(steer_id, str) or steer_id not in CANDIDATE_STEER_ORDER:
+        raise ValueError("Invalid steer_id in candidate refinement context.")
+
+    trial_index = candidate_refinement["trial_index"]
+    if trial_index is not None:
+        if type(trial_index) is not int or not 1 <= trial_index <= 32:
+            raise ValueError("Invalid trial_index in candidate refinement context.")
+
+    raw_score = candidate_refinement["candidate_score"]
+    score: float | None = None
+    if raw_score is not None:
+        if isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)):
+            raise ValueError("Invalid candidate_score in candidate refinement context.")
+        score = float(raw_score)
+        if not math.isfinite(score) or not 0.0 <= score <= 100.0:
+            raise ValueError("Out-of-range candidate_score in candidate refinement context.")
+        score = round(score, 2)
+
+    can_apply = candidate_refinement["candidate_can_apply"]
+    if can_apply is not None and type(can_apply) is not bool:
+        raise ValueError("Invalid candidate_can_apply in candidate refinement context.")
+    if type(candidate_refinement["selected_subset_only"]) is not bool:
+        raise ValueError("Invalid selected_subset_only in candidate refinement context.")
+
+    raw_targets = candidate_refinement["selected_targets"]
+    if not isinstance(raw_targets, list) or len(raw_targets) > 6:
+        raise ValueError("Invalid selected_targets in candidate refinement context.")
+    selected_targets = [_validate_clean_text(t, 120, "selected_targets") for t in raw_targets]
+
+    valid_roots = set(EditValues.__dataclass_fields__) - {"goal"}
+    raw_changed = candidate_refinement["changed_parameters"]
+    if not isinstance(raw_changed, list) or len(raw_changed) > 16:
+        raise ValueError("Invalid changed_parameters in candidate refinement context.")
+    changed_parameters: list[str] = []
+    for item in raw_changed:
+        key = _validate_clean_text(item, 64, "changed_parameters")
+        if key not in valid_roots:
+            raise ValueError(f"Unknown parameter in candidate refinement context: {key}")
+        changed_parameters.append(key)
+
+    base_params_raw = candidate_refinement["base_parameters"]
+    cand_params_raw = candidate_refinement["candidate_parameters"]
+    if not isinstance(base_params_raw, dict) or not isinstance(cand_params_raw, dict):
+        raise ValueError("Invalid parameter snapshots in candidate refinement context.")
+    if any(str(k).lower() in _FORBIDDEN_FOLLOW_UP_KEYS for k in (*base_params_raw, *cand_params_raw)):
+        raise ValueError("Forbidden key in candidate refinement parameters.")
+    base_params = EditValues.from_dict(base_params_raw).to_dict()
+    cand_params = EditValues.from_dict(cand_params_raw).to_dict()
+
+    cleaned = {
+        "version": 1,
+        "kind": "candidate_refinement",
+        "steer_id": steer_id,
+        "trial_index": trial_index,
+        "candidate_score": score,
+        "candidate_can_apply": can_apply,
+        "selected_subset_only": candidate_refinement["selected_subset_only"],
+        "selected_targets": selected_targets,
+        "changed_parameters": changed_parameters,
+        "base_parameters": base_params,
+        "candidate_parameters": cand_params,
+    }
+    encoded = json.dumps(cleaned, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    if len(encoded) > _MAX_CANDIDATE_REFINEMENT_BYTES:
+        raise ValueError("Candidate refinement context exceeds byte limit.")
+    return copy.deepcopy(cleaned)
+
+
 @dataclass(frozen=True)
 class CoachRequest:
     request_id: str
@@ -204,11 +354,15 @@ class CoachRequest:
     current_preview: np.ndarray
     source_size: tuple[int, int] | None = None
     follow_up: dict[str, Any] | None = None
+    roi: tuple[float, float, float, float] | None = None
+    candidate_refinement: dict[str, Any] | None = None
 
 
 def build_request(current: EditState, before: EditState, events: list[dict],
                   before_preview: np.ndarray, current_preview: np.ndarray, question="", *,
-                  source_size=None, follow_up: dict[str, Any] | None = None) -> CoachRequest:
+                  source_size=None, follow_up: dict[str, Any] | None = None,
+                  roi: Any = None,
+                  candidate_refinement: dict[str, Any] | None = None) -> CoachRequest:
     if current.photo_id != before.photo_id or current.session_id != before.session_id:
         raise ValueError("Coach previews must belong to the same photo session.")
     if not isinstance(question, str) or len(question) > 2000:
@@ -217,6 +371,8 @@ def build_request(current: EditState, before: EditState, events: list[dict],
         if pixels.dtype != np.uint8 or pixels.ndim != 3 or pixels.shape[2] != 3 or max(pixels.shape[:2]) > 768:
             raise ValueError("Coach inputs require RGB previews no larger than 768 pixels.")
     validated_follow_up = validate_follow_up_context(follow_up, state_version=current.revision)
+    validated_roi = validate_coach_roi(roi)
+    validated_refinement = validate_candidate_refinement_context(candidate_refinement)
     # Crop changes can produce different aspect ratios. Each image belongs to
     # its own explicit parameter snapshot; never stretch one to match the other.
     operations = tuple({key: copy.deepcopy(event[key]) for key in
@@ -237,7 +393,8 @@ def build_request(current: EditState, before: EditState, events: list[dict],
         image.setflags(write=False)
     return CoachRequest(str(uuid4()), current.photo_id, current.session_id, current.revision, before.revision,
                         EDIT_PIPELINE_VERSION, current.goal, question, current.values.to_dict(),
-                        before.values.to_dict(), operations, *images, source_size, validated_follow_up)
+                        before.values.to_dict(), operations, *images, source_size, validated_follow_up,
+                        validated_roi, validated_refinement)
 
 
 @dataclass(frozen=True)
@@ -260,6 +417,7 @@ class CoachFeedback:
     agent_trace: tuple[Any, ...] = ()
     inspected_crops: tuple[tuple[str, np.ndarray], ...] = field(default=(), repr=False, compare=False)
     follow_up_context: dict[str, Any] | None = None
+    trial_candidates: tuple[Any, ...] = field(default=(), repr=False, compare=False)
 
     def text(self) -> str:
         response = (f"Question: {self.question}\n\n" if self.question else "")
@@ -285,6 +443,40 @@ class CoachFeedback:
 
 class CoachAdapter(Protocol):
     def analyze(self, request: CoachRequest) -> CoachFeedback: ...
+
+
+def _roi_evidence_line(request: CoachRequest) -> str | None:
+    roi = validate_coach_roi(getattr(request, "roi", None))
+    if roi is None:
+        return None
+    from .agent_tools import analyze_region_diagnostics
+
+    before_ev = EditValues.from_dict(request.before_parameters)
+    curr_ev = EditValues.from_dict(request.parameters)
+    aligned = (
+        before_ev.composition == curr_ev.composition
+        and before_ev.lens_corrections.distortion == curr_ev.lens_corrections.distortion
+    )
+    diag = analyze_region_diagnostics(
+        request.current_preview,
+        roi,
+        before_pixels=request.before_preview,
+        geometry_aligned=aligned,
+    )
+    perc = diag["luminance_perceptual"]
+    clip = diag["channel_clipping"]
+    ring = diag["backdrop_ring"]
+    delta_txt = (
+        f", backdrop contrast {ring['contrast_delta_perceptual']:+.2f}"
+        if ring.get("available")
+        else ""
+    )
+    return (
+        f"Observed (selected region [{roi[0]:.2f}, {roi[1]:.2f}, {roi[2]:.2f}, {roi[3]:.2f}]): "
+        f"perceptual luma p50 {perc['p50']:.2f} (p05 {perc['p05']:.2f}, p95 {perc['p95']:.2f}), "
+        f"display ceiling {clip['display_ceiling_fraction']:.1%}, floor {clip['display_floor_fraction']:.1%}, "
+        f"halo risk {diag['halo_risk']}{delta_txt}."
+    )
 
 
 class MockCoach:
@@ -334,6 +526,33 @@ class MockCoach:
             reason = "Detail controls apply luminance unsharp masking and opponent chroma noise reduction in perceptual sRGB; inspect at 100% zoom."
             next_step = "Check fine edges and smooth sky or shadow areas at 100% zoom before increasing Sharpening further."
             watch = "Watch for bright edge halos or amplified grain in flat areas; raise Edge masking or lower Sharpening if halos appear."
+        elif p.get("lens_corrections") != before.get("lens_corrections"):
+            lc = p.get("lens_corrections", {})
+            blc = before.get("lens_corrections", {})
+            parts = []
+            if lc.get("distortion") != blc.get("distortion"):
+                parts.append(f"Distortion {lc['distortion']:+g}")
+            if lc.get("vignetting_ev") != blc.get("vignetting_ev"):
+                parts.append(f"Vignetting {lc['vignetting_ev']:+.2f} EV")
+            if lc.get("ca_red") != blc.get("ca_red"):
+                parts.append(f"CA Red/Cyan {lc['ca_red']:+g}")
+            if lc.get("ca_blue") != blc.get("ca_blue"):
+                parts.append(f"CA Blue/Yellow {lc['ca_blue']:+g}")
+            change += " Lens corrections — " + (", ".join(parts) or "updated") + "."
+            if lc.get("ca_red") != blc.get("ca_red") or lc.get("ca_blue") != blc.get("ca_blue"):
+                reason = (
+                    "Lateral chromatic aberration correction radially scales Red and/or Blue channels relative to Green "
+                    "in linear RGB around the sensor center without altering Green."
+                )
+                next_step = "Inspect high-contrast corners at 100% zoom and adjust CA Red/Cyan or CA Blue/Yellow in small steps."
+                watch = "Watch high-contrast edges near frame corners; stop before opposite-color fringes appear."
+            else:
+                reason = (
+                    "Manual lens corrections apply centered distortion mapping (with safe edge trim) and/or linear-light "
+                    "radial vignetting gain without automatic lens profiles."
+                )
+                next_step = "Compare Distortion or Vignetting with Baseline before making further tonal edits."
+                watch = "Watch straight lines near edges and corner brightness; stop when geometry and corner balance look natural."
         elif p["composition"] != before["composition"]:
             reason = "Composition changed the included scene or its angle. Different average brightness may come from framing rather than a tonal adjustment."
             next_step = "Check the horizon and frame edges before making further tonal changes."
@@ -416,6 +635,18 @@ class MockCoach:
                     "Inference: parameter rules cannot identify subjects or assess aesthetic quality.",
                     f"Preference / goal: {request.goal or 'No goal entered.'}",
                     f"Question: {request.question or 'Analyze the current edit.'}")
+        roi_line = _roi_evidence_line(request)
+        if roi_line is not None:
+            evidence = (evidence[0], roi_line, *evidence[1:])
+        cand_ref = validate_candidate_refinement_context(getattr(request, "candidate_refinement", None))
+        if cand_ref is not None:
+            steer_label = CANDIDATE_STEER_LABELS.get(cand_ref["steer_id"], (cand_ref["steer_id"],))[0]
+            trial_note = f"Trial #{cand_ref['trial_index']}" if cand_ref["trial_index"] is not None else "selected trial"
+            ref_line = (
+                f"Candidate refinement context ({trial_note}, uncommitted): steer '{steer_label}' "
+                f"over {len(cand_ref['changed_parameters'])} candidate parameter(s); live edit remains unchanged."
+            )
+            evidence = (evidence[0], ref_line, *evidence[1:])
         from .coach_agent import AgentPlan, Finding, VerificationCheck
         plan = AgentPlan("recommend" if proposals else "inspect", "Compare the current edit with your goal.",
             (Finding("whole", observed, "This demo reads settings and preview measurements only.", "technical", "medium"),),
@@ -599,6 +830,18 @@ class MockCoach:
             f"Preference / goal: {request.goal or 'No goal entered.'}",
             f"Prior advice (v{prior_v}): {prior['objective'] or prior['next_step'] or 'Review'}",
         )
+        roi_line = _roi_evidence_line(request)
+        if roi_line is not None:
+            evidence = (evidence[0], roi_line, *evidence[1:])
+        cand_ref = validate_candidate_refinement_context(getattr(request, "candidate_refinement", None))
+        if cand_ref is not None:
+            steer_label = CANDIDATE_STEER_LABELS.get(cand_ref["steer_id"], (cand_ref["steer_id"],))[0]
+            trial_note = f"Trial #{cand_ref['trial_index']}" if cand_ref["trial_index"] is not None else "selected trial"
+            ref_line = (
+                f"Candidate refinement context ({trial_note}, uncommitted): steer '{steer_label}' "
+                f"over {len(cand_ref['changed_parameters'])} candidate parameter(s); live edit remains unchanged."
+            )
+            evidence = (evidence[0], ref_line, *evidence[1:])
         plan = AgentPlan(
             decision,
             f"Evaluate whether edits since v{prior_v} helped relative to the user's goal.",

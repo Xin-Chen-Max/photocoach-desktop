@@ -150,10 +150,11 @@ class ColorGradingEditor(QWidget):
         slider = EditSlider(Qt.Orientation.Horizontal)
         slider.setRange(low, high)
         slider.setAccessibleName(f"Color Grading {key.title()}")
-        slider.setToolTip(tooltip)
+        slider.setToolTip(f"{tooltip} Double-click to reset.")
         slider.sliderPressed.connect(self.gestureStarted)
         slider.sliderReleased.connect(self.gestureEnded)
         slider.valueChanged.connect(lambda value, name=key: self._change(name, value))
+        slider.doubleClicked.connect(lambda name=key: self._reset_slider(name))
         self.labels[key] = label
         self.sliders[key] = slider
         parent_layout.addWidget(label)
@@ -196,6 +197,23 @@ class ColorGradingEditor(QWidget):
 
     def _reset_zone(self) -> None:
         self.resetRequested.emit(self.values.with_wheel(self.current_zone, ColorWheel()))
+
+    def _reset_slider(self, field: str) -> None:
+        slider = self.sliders[field]
+        if slider.isSliderDown():
+            slider.setSliderDown(False)
+            self.gestureEnded.emit()
+        if field == "blend":
+            updated = replace(self.values, blend=0.5)
+        elif field == "balance":
+            updated = replace(self.values, balance=0.0)
+        elif field in WHEEL_FIELDS:
+            wheel = replace(getattr(self.values, self.current_zone), **{field: 0.0})
+            updated = self.values.with_wheel(self.current_zone, wheel)
+        else:
+            return
+        if updated != self.values:
+            self.resetRequested.emit(updated)
 
     def _update_swatches(self, values: ColorGrading) -> None:
         for zone in WHEEL_NAMES:

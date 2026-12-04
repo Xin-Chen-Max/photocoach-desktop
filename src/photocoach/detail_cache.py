@@ -1,11 +1,13 @@
 """Worker-owned, bounded native geometry reuse for straightened detail views."""
 from __future__ import annotations
 
+from concurrent.futures import CancelledError
 import weakref
 
 import numpy as np
 
 from .composition import output_size, sample_composition
+from .scratch import Scratch
 
 
 GEOMETRY_CACHE_BYTES = 64 * 1024 * 1024
@@ -35,7 +37,7 @@ class DetailGeometryCache:
         self._rect = None
         self._pixels = None
 
-    def region(self, linear, identity, composition, rect, *, max_bytes, reserve, distortion=0.):
+    def region(self, linear, identity, composition, rect, *, max_bytes, reserve, distortion=0., cancel=None):
         width, height = output_size((linear.shape[1], linear.shape[0]), composition)
         left, top, right, bottom = rect
         if not (0 <= left < right <= width and 0 <= top < bottom <= height):
@@ -66,10 +68,13 @@ class DetailGeometryCache:
         reserve(needed)
         try:
             pixels = np.empty((b-t, r-l, 3), dtype=np.float32)
+            scratch = Scratch()
             for start in range(t, b, 128):
+                if cancel is not None and cancel.is_set():
+                    raise CancelledError()
                 end = min(start+128, b)
                 pixels[start-t:end-t] = sample_composition(
-                    linear, composition, rect=(l, start, r, end), distortion=distortion)
+                    linear, composition, rect=(l, start, r, end), scratch=scratch, distortion=distortion)
         except MemoryError:
             # Reuse is optional; the original bounded strip renderer still works.
             return None

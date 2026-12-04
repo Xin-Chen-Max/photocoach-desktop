@@ -87,7 +87,7 @@ def test_v6_non_neutral_linear_history_migrates_unchanged(tmp_path):
             for child in value: strip_lens(child)
     strip_lens(data)
     old=copy.deepcopy(data);up=upgrade_project(data)
-    assert data==old and up['schema_version']==14
+    assert data==old and up['schema_version']==15
     undo,redo=validate_project(up)
     assert undo==store.undo_stack and redo==store.redo_stack
     bad=copy.deepcopy(data);bad['state']['parameters']['local_gradients']=[radial().to_dict()]

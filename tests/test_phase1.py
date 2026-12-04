@@ -233,3 +233,144 @@ def test_confirmed_overwrite_writer_failure_preserves_existing_project(tmp_path)
         atomic_write(path, fail, overwrite=True)
     assert path.read_bytes() == b"keep previous project"
     assert list(tmp_path.glob(".photocoach-*")) == []
+
+
+def test_per_channel_histogram_stats_indicators_and_clipping_overlay_rgba():
+    from photocoach.gradients import (
+        CHANNEL_CLIPPING_BLACK_RGBA,
+        CHANNEL_CLIPPING_HIGHLIGHT_LUT,
+        COMBINED_CLIPPING_BLACK_RGBA,
+        COMBINED_CLIPPING_HIGH_RGBA,
+        OverlaySpec,
+        RenderGeometry,
+        clipping_overlay_rgba,
+        overlay_pixels,
+    )
+    from photocoach.composition import Composition
+    from photocoach.histogram import (
+        channel_clipping_stats,
+        highlight_indicator_color,
+        histogram_from_pixels,
+        shadow_indicator_color,
+    )
+
+    # 10 pixels covering all 8 highlight bitmasks + near-white/near-black + pure black
+    row = np.array(
+        [
+            [
+                [120, 120, 120],  # 0: midtone
+                [255, 160, 60],   # 4: R only
+                [50, 255, 80],    # 2: G only
+                [60, 120, 255],   # 1: B only
+                [255, 255, 50],   # 6: R+G
+                [255, 40, 255],   # 5: R+B
+                [40, 255, 255],   # 3: G+B
+                [255, 255, 255],  # 7: R+G+B
+                [252, 250, 5],    # near-white R/G (>=250), near-black B (<=5)
+                [0, 0, 0],        # all 0 black floor
+            ]
+        ],
+        dtype=np.uint8,
+    )
+    row_copy = row.copy()
+    hist = histogram_from_pixels(row)
+    assert np.array_equal(row, row_copy)
+    assert json.loads(json.dumps(hist)) == hist
+    assert hist["samples"] == 10
+    assert hist["black_percent"] == pytest.approx(10.0)
+    assert hist["white_percent"] == pytest.approx(70.0)
+    assert hist["all_white_percent"] == pytest.approx(10.0)
+    assert hist["channel_white_percent"] == pytest.approx({"r": 40.0, "g": 40.0, "b": 40.0})
+    assert hist["channel_black_percent"] == pytest.approx({"r": 10.0, "g": 10.0, "b": 10.0})
+    assert hist["channel_near_white_percent"] == pytest.approx({"r": 50.0, "g": 50.0, "b": 40.0})
+    assert hist["channel_near_black_percent"] == pytest.approx({"r": 10.0, "g": 10.0, "b": 20.0})
+
+    # Legacy 5-key histogram dict derives per-channel percentages cleanly
+    legacy = {k: hist[k] for k in ("rgb", "samples", "stride", "black_percent", "white_percent")}
+    derived = channel_clipping_stats(legacy)
+    assert derived is not None
+    assert derived["all_white_percent"] is None
+    assert derived["channel_white_percent"] == pytest.approx(hist["channel_white_percent"])
+    assert derived["channel_black_percent"] == pytest.approx(hist["channel_black_percent"])
+    assert derived["channel_near_white_percent"] == pytest.approx(hist["channel_near_white_percent"])
+    assert derived["channel_near_black_percent"] == pytest.approx(hist["channel_near_black_percent"])
+
+    # Highlight indicator covers all 8 R/G/B states
+    expected_high_hex = {
+        (False, False, False): "#48545a",
+        (True, False, False): "#ff5f5a",
+        (False, True, False): "#52d67a",
+        (False, False, True): "#5ea6ff",
+        (True, True, False): "#f5cf54",
+        (True, False, True): "#ea6de6",
+        (False, True, True): "#56dce4",
+        (True, True, True): "#f0f0f0",
+    }
+    for (rh, gh, bh), hex_code in expected_high_hex.items():
+        px = np.full((1, 2, 3), 128, dtype=np.uint8)
+        px[0, 0] = (255 if rh else 128, 255 if gh else 128, 255 if bh else 128)
+        assert highlight_indicator_color(histogram_from_pixels(px)) == hex_code
+
+    # Shadow indicator distinguishes all-0 solid blue vs single/dual channel hollow border
+    assert shadow_indicator_color(histogram_from_pixels(np.array([[[0, 0, 0]]], np.uint8))) == ("#5ea6ff", True)
+    assert shadow_indicator_color(histogram_from_pixels(np.array([[[0, 120, 140]]], np.uint8))) == ("#ff5f5a", False)
+    assert shadow_indicator_color(histogram_from_pixels(np.array([[[80, 0, 0]]], np.uint8))) == ("#56dce4", False)
+    assert shadow_indicator_color(histogram_from_pixels(np.array([[[40, 40, 40]]], np.uint8))) == ("#48545a", True)
+
+    # clipping_overlay_rgba combined vs rgb parity & OverlaySpec integration
+    comb = clipping_overlay_rgba(row, mode="combined")
+    assert not comb.flags.writeable
+    assert tuple(comb[0, 0]) == (0, 0, 0, 0)
+    assert tuple(comb[0, 1]) == COMBINED_CLIPPING_HIGH_RGBA
+    assert tuple(comb[0, 7]) == COMBINED_CLIPPING_HIGH_RGBA
+    assert tuple(comb[0, 9]) == COMBINED_CLIPPING_BLACK_RGBA
+
+    geom = RenderGeometry.full((10, 1), Composition(), (10, 1))
+    assert np.array_equal(overlay_pixels(row, geom, OverlaySpec("clipping")), comb)
+
+    rgb_ov = clipping_overlay_rgba(row, mode="rgb")
+    assert not rgb_ov.flags.writeable
+    assert np.array_equal(overlay_pixels(row, geom, OverlaySpec("clipping", channel_mode="rgb")), rgb_ov)
+    expected_codes = [0, 4, 2, 1, 6, 5, 3, 7, 0]
+    for idx, code in enumerate(expected_codes):
+        assert tuple(rgb_ov[0, idx]) == tuple(CHANNEL_CLIPPING_HIGHLIGHT_LUT[code])
+    assert tuple(rgb_ov[0, 9]) == CHANNEL_CLIPPING_BLACK_RGBA
+    # Pure white (7) contrasts sharply with white pixels instead of blending invisibly
+    assert int(rgb_ov[0, 7, 0]) < 80 and int(rgb_ov[0, 7, 3]) >= 180
+
+    with pytest.raises(ValueError):
+        clipping_overlay_rgba(row, mode="invalid")
+    with pytest.raises(ValueError):
+        clipping_overlay_rgba(np.zeros((2, 2, 3), dtype=np.float32))
+
+    # 1x1 100%-clipped pixel, strided non-contiguous view, max_edge sampling, and formatting/stat edge guards
+    from photocoach.histogram import _fmt_channel_pct
+
+    one_px = np.array([[[255, 255, 255]]], dtype=np.uint8)
+    h1 = histogram_from_pixels(one_px, max_edge=512)
+    assert h1["samples"] == 1 and h1["all_white_percent"] == 100.0 and h1["white_percent"] == 100.0
+    assert h1["channel_white_percent"] == {"r": 100.0, "g": 100.0, "b": 100.0}
+    strided = row[:, ::2]
+    assert not strided.flags["C_CONTIGUOUS"]
+    h_strided = histogram_from_pixels(strided)
+    assert h_strided["samples"] == 5
+    ov_strided = clipping_overlay_rgba(strided, mode="rgb")
+    assert ov_strided.shape == (1, 5, 4)
+    assert tuple(ov_strided[0, 1]) == tuple(CHANNEL_CLIPPING_HIGHLIGHT_LUT[2])  # G-only at col 2
+
+    assert _fmt_channel_pct(0.0) == "0.0%"
+    assert _fmt_channel_pct(0.049) == "<0.1%"
+    assert _fmt_channel_pct(0.05) == "0.1%"
+    assert _fmt_channel_pct(100.0) == "100.0%"
+
+    malformed = channel_clipping_stats({
+        "white_percent": None,
+        "black_percent": True,
+        "all_white_percent": float("nan"),
+        "channel_white_percent": {"r": "bad", "g": 0.0, "b": 0.0},
+    })
+    assert malformed is not None
+    assert malformed["white_percent"] == 0.0
+    assert malformed["black_percent"] == 0.0
+    assert malformed["all_white_percent"] is None
+    assert malformed["channel_white_percent"] == {"r": 0.0, "g": 0.0, "b": 0.0}

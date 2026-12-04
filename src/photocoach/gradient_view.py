@@ -75,10 +75,20 @@ class GradientInteraction(QObject):
                 self.hover_pos = None
                 editor.edit_on_photo.setChecked(False)
                 return True
-        if self.drag is not None and (kind == QEvent.Type.Wheel or
-                                      (kind == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Space)):
+        if self.drag is not None and kind == QEvent.Type.MouseButtonRelease:
+            self.finish()
+            return True
+        if self.drag is not None and (
+            kind == QEvent.Type.Wheel
+            or (kind == QEvent.Type.KeyPress and event.key() in (Qt.Key.Key_Space, Qt.Key.Key_Backslash))
+        ):
             self.finish()
         if not editor.isEnabled() or not editor.edit_on_photo.isChecked() or not all(view.source_size):
+            return False
+        if view.hold_before:
+            if self.hover_pos is not None:
+                self.hover_pos = None
+                view.update()
             return False
         if kind == QEvent.Type.MouseMove and self.drag is None:
             if self._is_brush_active():
@@ -138,6 +148,8 @@ class GradientInteraction(QObject):
                 view.setFocus()
                 return True
         if kind == QEvent.Type.MouseMove and self.drag is not None:
+            view._hover_pos = event.position()
+            view._update_hover_sample()
             if self.drag[0] == 'brush':
                 _, points, radius, feather, erase, base_strokes, replace_all, _ = self.drag
                 self.hover_pos = event.position()
@@ -203,7 +215,7 @@ class GradientInteraction(QObject):
         view = self.view
         editor = self.controller.editor
         g = editor.selected
-        if not editor.isEnabled() or not editor.edit_on_photo.isChecked():
+        if view.hold_before or not editor.isEnabled() or not editor.edit_on_photo.isChecked():
             return
         if self._is_brush_active():
             self._paint_brush(painter)

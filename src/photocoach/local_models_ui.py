@@ -21,10 +21,13 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QScrollArea,
+    QSizePolicy,
     QSpinBox,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
+    QWidget,
 )
 
 from .i18n import tr
@@ -107,10 +110,31 @@ class LocalModelsDialog(QDialog):
         self._hidden_non_vision_count = 0
         self._syncing_selection = False
 
+        self.setObjectName("localModelsDialog")
         self.setWindowTitle(tr("Local AI", "本地 AI"))
-        self.resize(840, 660)
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(14, 10, 14, 10)
+        screen = self.screen()
+        available = screen.availableGeometry() if screen is not None else None
+        if available is not None:
+            self.resize(
+                min(840, max(540, available.width() - 40)),
+                min(660, max(300, available.height() - 60)),
+            )
+        else:
+            self.resize(840, 660)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(14, 10, 14, 10)
+        outer.setSpacing(6)
+
+        self.body_scroll = QScrollArea()
+        self.body_scroll.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.body_scroll.setWidgetResizable(True)
+        self.body_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        self.body_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.body_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        body = QWidget()
+        layout = QVBoxLayout(body)
+        layout.setContentsMargins(0, 0, 4, 0)
         layout.setSpacing(6)
 
         self.title_label = QLabel()
@@ -122,6 +146,7 @@ class LocalModelsDialog(QDialog):
         layout.addWidget(self.note_label)
 
         self.hardware_label = QLabel()
+        self.hardware_label.setTextFormat(Qt.TextFormat.PlainText)
         self.hardware_label.setWordWrap(True)
         self.hardware_label.setStyleSheet("color:#9fc6ff; font-weight:500;")
         layout.addWidget(self.hardware_label)
@@ -130,11 +155,14 @@ class LocalModelsDialog(QDialog):
         form.setContentsMargins(0, 0, 0, 0)
         form.setVerticalSpacing(5)
         form.setHorizontalSpacing(10)
-        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.DontWrapRows)
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
 
         service_row = QHBoxLayout()
         service_row.setSpacing(6)
         self.service_mode = QComboBox()
+        self.service_mode.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.service_mode.setMinimumContentsLength(8)
+        self.service_mode.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.service_mode.addItem("", "managed")
         self.service_mode.addItem("", "existing")
         idx_mode = max(0, self.service_mode.findData(self.config.service_mode))
@@ -155,6 +183,9 @@ class LocalModelsDialog(QDialog):
         model_row = QHBoxLayout()
         model_row.setSpacing(6)
         self.models = QComboBox()
+        self.models.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.models.setMinimumContentsLength(8)
+        self.models.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         model_row.addWidget(self.models, 1)
         self.calls_label = QLabel()
         self.calls = QSpinBox()
@@ -168,6 +199,7 @@ class LocalModelsDialog(QDialog):
         folder_row = QHBoxLayout()
         folder_row.setSpacing(6)
         self.folder = QLineEdit(config.model_dir or str(default_models_dir()))
+        self.folder.setMinimumWidth(0)
         self.folder.setCursorPosition(0)
         self.folder.setToolTip(self.folder.text())
         self.browse = QPushButton()
@@ -181,19 +213,25 @@ class LocalModelsDialog(QDialog):
         self.model_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.model_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.model_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.model_table.setTabKeyNavigation(False)
+        self.model_table.setAlternatingRowColors(True)
+        self.model_table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.model_table.verticalHeader().setVisible(False)
         self.model_table.verticalHeader().setDefaultSectionSize(26)
         self.model_table.setWordWrap(False)
-        self.model_table.setMinimumHeight(188)
+        self.model_table.setMinimumHeight(132)
         header = self.model_table.horizontalHeader()
+        header.setMinimumSectionSize(76)
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        header.setStretchLastSection(False)
         layout.addWidget(self.model_table, 1)
 
         self.use_case_label = QLabel()
+        self.use_case_label.setTextFormat(Qt.TextFormat.PlainText)
         self.use_case_label.setWordWrap(True)
         self.use_case_label.setMinimumHeight(20)
         self.use_case_label.setStyleSheet("color:#b8c4d0; padding-top:2px;")
@@ -215,17 +253,23 @@ class LocalModelsDialog(QDialog):
         self.version_warning_label.hide()
         layout.addWidget(self.version_warning_label)
 
+        self.body_scroll.setWidget(body)
+        outer.addWidget(self.body_scroll, 1)
+
         self.status = QLabel()
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.status.setWordWrap(True)
-        layout.addWidget(self.status)
+        outer.addWidget(self.status)
 
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
         self.progress.setValue(100 if self.state == "ready" else 0)
         self.progress.setMinimumHeight(18)
-        self.progress.setStyleSheet("QProgressBar { border:1px solid #555; text-align:center; }")
-        layout.addWidget(self.progress)
+        self.progress.setStyleSheet(
+            "QProgressBar { border:1px solid #555555; border-radius:3px; text-align:center; }"
+            "QProgressBar::chunk { background:#3566a5; }"
+        )
+        outer.addWidget(self.progress)
 
         self.detect = QPushButton()
         self.download = QPushButton()
@@ -235,7 +279,7 @@ class LocalModelsDialog(QDialog):
         action_row1.setSpacing(6)
         for button in (self.detect, self.download, self.verify, self.delete_button):
             action_row1.addWidget(button)
-        layout.addLayout(action_row1)
+        outer.addLayout(action_row1)
 
         self.use = QPushButton()
         self.cancel_button = QPushButton()
@@ -244,7 +288,7 @@ class LocalModelsDialog(QDialog):
         action_row2.setSpacing(6)
         for button in (self.use, self.cancel_button, self.stop):
             action_row2.addWidget(button)
-        layout.addLayout(action_row2)
+        outer.addLayout(action_row2)
 
         self.install = QPushButton()
         self.choose_engine = QPushButton()
@@ -255,7 +299,7 @@ class LocalModelsDialog(QDialog):
         footer_row.addWidget(self.choose_engine)
         footer_row.addStretch()
         footer_row.addWidget(self.close_button)
-        layout.addLayout(footer_row)
+        outer.addLayout(footer_row)
 
         self.browse.clicked.connect(self.choose_folder)
         self.folder.textChanged.connect(self._on_folder_edited)
@@ -278,6 +322,7 @@ class LocalModelsDialog(QDialog):
 
         self._apply_static_texts()
         self._rebuild_model_entries()
+        self._configure_tab_order()
         self.status.setText(
             tr(
                 "Ready · Image recognition and structured output passed."
@@ -299,8 +344,32 @@ class LocalModelsDialog(QDialog):
         self._rebuild_model_entries()
         self.refresh()
 
+    def _configure_tab_order(self) -> None:
+        ordered = (
+            self.service_mode,
+            self.port,
+            self.models,
+            self.calls,
+            self.folder,
+            self.browse,
+            self.model_table,
+            self.detect,
+            self.download,
+            self.verify,
+            self.delete_button,
+            self.use,
+            self.cancel_button,
+            self.stop,
+            self.install,
+            self.choose_engine,
+            self.close_button,
+        )
+        for first, second in zip(ordered, ordered[1:]):
+            QWidget.setTabOrder(first, second)
+
     def _apply_static_texts(self) -> None:
         self.setWindowTitle(tr("Local AI", "本地 AI"))
+        self.setAccessibleName(self.windowTitle())
         self.title_label.setText(tr("Prepare a private photo coach", "准备本机照片教练"))
         self.note_label.setText(
             tr(
@@ -341,6 +410,25 @@ class LocalModelsDialog(QDialog):
         self.install.setText(tr("Install / update Ollama…", "安装 / 更新 Ollama…"))
         self.choose_engine.setText(tr("Choose existing engine…", "选择已有引擎…"))
         self.close_button.setText(tr("Close", "关闭"))
+
+        self.service_mode.setAccessibleName(tr("Ollama service mode", "Ollama 服务模式"))
+        self.port.setAccessibleName(tr("Ollama loopback port", "Ollama 本机端口"))
+        self.models.setAccessibleName(tr("Local vision model", "本地视觉模型"))
+        self.calls.setAccessibleName(tr("Local session request limit", "本地会话请求上限"))
+        self.folder.setAccessibleName(tr("Local model folder path", "本地模型目录路径"))
+        self.browse.setAccessibleName(tr("Choose model folder", "选择模型目录"))
+        self.model_table.setAccessibleName(tr("Curated and discovered local models", "本地模型列表"))
+        self.detect.setAccessibleName(tr("Detect or start Ollama engine", "检测或启动本地 Ollama 引擎"))
+        self.download.setAccessibleName(tr("Download and verify selected model", "下载并验证所选模型"))
+        self.verify.setAccessibleName(tr("Verify image support for selected model", "验证所选模型图片能力"))
+        self.delete_button.setAccessibleName(tr("Delete selected model", "删除所选本地模型"))
+        self.use.setAccessibleName(tr("Use selected local coach model", "使用当前本地教练模型"))
+        self.cancel_button.setAccessibleName(tr("Cancel active local operation", "取消当前本地操作"))
+        self.stop.setAccessibleName(tr("Stop managed Ollama engine", "停止托管 Ollama 引擎"))
+        self.install.setAccessibleName(tr("Install or update Ollama", "安装或更新 Ollama"))
+        self.choose_engine.setAccessibleName(tr("Choose existing Ollama executable", "选择已有 Ollama 可执行文件"))
+        self.close_button.setAccessibleName(tr("Close local AI dialog", "关闭本地 AI 设置"))
+
         self._update_engine_label()
         self._update_hardware_banner()
 
@@ -556,6 +644,25 @@ class LocalModelsDialog(QDialog):
                 self.hidden_models_label.hide()
         finally:
             self._syncing_selection = False
+        self._sync_table_column_stretch()
+
+    def _sync_table_column_stretch(self) -> None:
+        header = self.model_table.horizontalHeader()
+        header.setStretchLastSection(False)
+        header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        self.model_table.resizeColumnsToContents()
+        total_w = sum(header.sectionSize(c) for c in range(5))
+        vp_w = self.model_table.viewport().width()
+        if vp_w > 0 and total_w <= vp_w:
+            header.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._sync_table_column_stretch()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._sync_table_column_stretch()
 
     def _update_selected_model_notes(self, row: DiscoveredModelRow | None) -> None:
         zh = tr("en", "zh") == "zh"
@@ -971,8 +1078,11 @@ class LocalModelsDialog(QDialog):
                     tr("Could not save local settings. Check folder permissions.", "无法保存本地设置，请检查目录权限。")
                 )
                 self.refresh()
-                if self._pending_close is not None:
-                    super().done(self._pending_close)
+                pending_close = self._pending_close
+                self._pending_close = None
+                if pending_close is not None:
+                    self._pending_action = None
+                    super().done(pending_close)
                 return
             self.progress.setValue(100 if self.state == "ready" else 0)
             if self._last_operation == "delete":
@@ -1004,11 +1114,15 @@ class LocalModelsDialog(QDialog):
             self._rebuild_model_entries()
 
         self.refresh()
+        pending_close = self._pending_close
+        self._pending_close = None
+        if pending_close is not None:
+            self._pending_action = None
+            super().done(pending_close)
+            return
         if self._pending_action is not None:
             action, self._pending_action = self._pending_action, None
             action()
-        if self._pending_close is not None:
-            super().done(self._pending_close)
 
     def stop_engine(self) -> None:
         if self.config.service_mode != "managed":
@@ -1025,7 +1139,9 @@ class LocalModelsDialog(QDialog):
     def done(self, result: int) -> None:
         if self.busy:
             self._pending_close = result
+            self.status.setText(tr("Cancelling operation before closing…", "正在取消当前操作并关闭…"))
             if self.cancel is not None:
                 self.cancel.set()
         else:
+            self._pending_close = None
             super().done(result)

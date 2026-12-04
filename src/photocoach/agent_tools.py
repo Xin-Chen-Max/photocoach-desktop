@@ -10,15 +10,29 @@ from typing import Any, Callable
 import numpy as np
 from PIL import Image, ImageDraw
 
-from .coach import CoachRequest
-from .coach_actions import (ACTION_SCHEMA, MaskCapacityError, analyze_scene_lighting,
+from .coach import CoachRequest, nearest_grid_region, validate_coach_roi
+from .coach_actions import (ACTION_SCHEMA, CoachActionValueError, MaskCapacityError, analyze_scene_lighting,
                             build_overhead_spotlight_actions, resolve_actions)
 from .coach_agent import (PLAN_SCHEMA, REGIONS, AgentPlan, AgentReport,
-                          _region, build_reflexion_prompt_summary,
-                          evaluate_trial_candidate, parse_plan)
+                          TrialCandidate, TrialLedger,
+                          _aligned, _pixels, _region, build_reflexion_prompt_summary,
+                          evaluate_trial_candidate, parse_plan,
+                          score_trial_candidate)
 from .color_mixer import COLOR_KEYS
 from .gradients import BrushMask, LinearGradient, RadialGradient
-from .state import EditState, EditValues
+from .imaging import RawOptions
+from .presets import (
+    MAX_PRESETS,
+    EditPreset,
+    builtin_presets,
+    preset_description,
+    preset_display_name,
+    preset_summary_text,
+    validate_presets,
+)
+from .snapshots import MAX_SNAPSHOTS, EditSnapshot, validate_snapshots
+from .state import IDENTITY_CURVE, EditState, EditValues
+from .telemetry import forbidden_trace_literals, sanitize_trace_value
 
 
 @dataclass(frozen=True)
@@ -74,34 +88,50 @@ class ToolContext:
     cancel: threading.Event = field(default_factory=threading.Event)
     max_trials: int = 3
     inspected_100pct: bool = False
+    inspected_corner_100pct: bool = False
     inspected_crops: list[tuple[str, np.ndarray]] = field(default_factory=list)
+    user_presets: tuple[EditPreset, ...] = ()
+    snapshots: tuple[EditSnapshot, ...] = ()
     trial_count: int = 0
     trial_history: list[dict[str, Any]] = field(default_factory=list)
+    trial_ledger: TrialLedger = field(default_factory=TrialLedger)
     best_trial: tuple[tuple[Any, ...], AgentPlan, AgentReport] | None = None
     last_trial: tuple[tuple[Any, ...], AgentPlan, AgentReport] | None = None
 
 
+class _ToolArgumentError(ValueError):
+    def __init__(self, path: str, reason: str, message: str):
+        super().__init__(message)
+        self.path = path
+        self.reason = reason
+
+
 def _validate_value(value: Any, schema: dict[str, Any], path: str) -> Any:
     if "anyOf" in schema:
+        if isinstance(value, dict):
+            for branch in schema["anyOf"]:
+                operations = branch.get("properties", {}).get("operation", {}).get("enum", ())
+                if value.get("operation") in operations:
+                    return _validate_value(value, branch, path)
         for branch in schema["anyOf"]:
             try:
                 return _validate_value(value, branch, path)
             except ValueError:
                 continue
-        raise ValueError(f"Invalid value for {path}.")
+        raise _ToolArgumentError(path, "invalid_shape", f"Invalid value for {path}. Use a documented action operation and its required fields.")
     kind = schema.get("type")
     if kind == "object":
         if not isinstance(value, dict):
-            raise ValueError(f"{path} must be an object.")
+            raise _ToolArgumentError(path, "expected_object", f"{path} must be an object.")
         props = schema.get("properties", {})
         required = set(schema.get("required", []))
         if not required.issubset(value.keys()):
             missing = sorted(required - set(value.keys()))
-            raise ValueError(f"{path} missing required field(s): {', '.join(missing)}.")
+            raise _ToolArgumentError(f"{path}.{missing[0]}", "missing_field", f"{path} missing required field(s): {', '.join(missing)}.")
         if schema.get("additionalProperties", True) is False:
             extra = set(value.keys()) - set(props.keys())
             if extra:
-                raise ValueError(f"{path} contains unsupported field(s): {', '.join(sorted(extra))}.")
+                raise _ToolArgumentError(path, "extra_field", f"{path} contains unsupported fields. Use only fields in the tool schema.")
         out = {}
         for k, v in value.items():
             if k in props:
@@ -111,70 +141,84 @@ def _validate_value(value: Any, schema: dict[str, Any], path: str) -> Any:
         return out
     if kind == "array":
         if not isinstance(value, list):
-            raise ValueError(f"{path} must be an array.")
+            raise _ToolArgumentError(path, "expected_array", f"{path} must be an array.")
         max_items = schema.get("maxItems", 32)
         min_items = schema.get("minItems", 0)
         if not min_items <= len(value) <= max_items:
-            raise ValueError(f"{path} length must be between {min_items} and {max_items}.")
+            raise _ToolArgumentError(path, "invalid_length", f"{path} length must be between {min_items} and {max_items}.")
         item_schema = schema.get("items", {})
         return [_validate_value(item, item_schema, f"{path}[{i}]") for i, item in enumerate(value)]
     if kind == "string":
         if not isinstance(value, str):
-            raise ValueError(f"{path} must be a string.")
+            raise _ToolArgumentError(path, "expected_string", f"{path} must be a string.")
         max_len = schema.get("maxLength", 1200)
         min_len = schema.get("minLength", 0)
         if not min_len <= len(value) <= max_len:
-            raise ValueError(f"{path} string length out of range.")
+            raise _ToolArgumentError(path, "invalid_length", f"{path} string length out of range.")
         if "enum" in schema and value not in schema["enum"]:
-            raise ValueError(f"{path} must be one of {', '.join(map(str, schema['enum']))}.")
+            raise _ToolArgumentError(path, "invalid_choice", f"{path} must be one of {', '.join(map(str, schema['enum']))}.")
         return value
     if kind == "integer":
         if isinstance(value, bool) or type(value) is not int:
-            raise ValueError(f"{path} must be an integer.")
+            raise _ToolArgumentError(path, "expected_integer", f"{path} must be an integer.")
         if "minimum" in schema and value < schema["minimum"]:
-            raise ValueError(f"{path} must be >= {schema['minimum']}.")
+            raise _ToolArgumentError(path, "out_of_range", f"{path} must be >= {schema['minimum']}.")
         if "maximum" in schema and value > schema["maximum"]:
-            raise ValueError(f"{path} must be <= {schema['maximum']}.")
+            raise _ToolArgumentError(path, "out_of_range", f"{path} must be <= {schema['maximum']}.")
         if "enum" in schema and value not in schema["enum"]:
-            raise ValueError(f"{path} has unsupported integer value.")
+            raise _ToolArgumentError(path, "invalid_choice", f"{path} has unsupported integer value.")
         return value
     if kind == "number":
         if isinstance(value, bool) or not isinstance(value, (int, float)):
-            raise ValueError(f"{path} must be a finite number.")
-        num = float(value)
+            raise _ToolArgumentError(path, "expected_number", f"{path} must be a finite number.")
+        try:
+            num = float(value)
+        except OverflowError:
+            num = math.inf
         if not math.isfinite(num):
-            raise ValueError(f"{path} must be finite.")
+            raise _ToolArgumentError(path, "non_finite", f"{path} must be finite.")
         if "minimum" in schema and num < schema["minimum"]:
-            raise ValueError(f"{path} must be >= {schema['minimum']}.")
+            raise _ToolArgumentError(path, "out_of_range", f"{path} must be >= {schema['minimum']}.")
         if "maximum" in schema and num > schema["maximum"]:
-            raise ValueError(f"{path} must be <= {schema['maximum']}.")
+            raise _ToolArgumentError(path, "out_of_range", f"{path} must be <= {schema['maximum']}.")
         return num
     if kind == "boolean":
         if type(value) is not bool:
-            raise ValueError(f"{path} must be a boolean.")
+            raise _ToolArgumentError(path, "expected_boolean", f"{path} must be a boolean.")
         return value
     return value
 
 
 def validate_tool_arguments(spec: ToolSpec, arguments: Any) -> dict[str, Any]:
     if not isinstance(arguments, dict):
-        raise ValueError("Tool arguments must be a JSON object.")
+        raise _ToolArgumentError(spec.name, "expected_object", "Tool arguments must be a JSON object.")
     return _validate_value(arguments, spec.parameters, spec.name)
 
 
 _HUE_CENTERS = (0.0, 30.0, 60.0, 120.0, 180.0, 240.0, 270.0, 300.0)
 
 
-def analyze_color_zones(pixels: np.ndarray, region: str = "whole") -> dict[str, Any]:
-    """Compute 8-band hue distribution and approximate CIELAB stats on SDR sRGB pixels."""
-    if region not in REGIONS:
-        raise ValueError("Unsupported region name.")
-    patch = _region(pixels, region)
-    srgb = patch.astype(np.float32) / 255.0
-    maxc = srgb.max(axis=2)
-    minc = srgb.min(axis=2)
+def _measure_patch_color(
+    patch: np.ndarray,
+    *,
+    srgb: np.ndarray | None = None,
+    lin: np.ndarray | None = None,
+    luma: np.ndarray | None = None,
+) -> dict[str, Any]:
+    srgb_f = patch.astype(np.float32) / 255.0 if srgb is None else srgb
+    maxc = srgb_f.max(axis=2)
+    minc = srgb_f.min(axis=2)
     delta = maxc - minc
-    luma = 0.2126 * srgb[..., 0] + 0.7152 * srgb[..., 1] + 0.0722 * srgb[..., 2]
+    lin_rgb = (
+        np.where(srgb_f <= 0.04045, srgb_f / 12.92, ((srgb_f + 0.055) / 1.055) ** 2.4)
+        if lin is None
+        else lin
+    )
+    luma_f = (
+        0.2126 * srgb_f[..., 0] + 0.7152 * srgb_f[..., 1] + 0.0722 * srgb_f[..., 2]
+        if luma is None
+        else luma
+    )
 
     # Standard HSL saturation & hue in degrees [0, 360)
     lightness = 0.5 * (maxc + minc)
@@ -182,7 +226,7 @@ def analyze_color_zones(pixels: np.ndarray, region: str = "whole") -> dict[str, 
     sat = np.where(delta > 1e-6, delta / np.maximum(1e-6, denom), 0.0)
     hue = np.zeros_like(delta)
     nonzero = delta > 1e-6
-    r, g, b = srgb[..., 0], srgb[..., 1], srgb[..., 2]
+    r, g, b = srgb_f[..., 0], srgb_f[..., 1], srgb_f[..., 2]
     mask_r = nonzero & (maxc == r)
     mask_g = nonzero & (maxc == g) & (~mask_r)
     mask_b = nonzero & (~mask_r) & (~mask_g)
@@ -203,11 +247,10 @@ def analyze_color_zones(pixels: np.ndarray, region: str = "whole") -> dict[str, 
         mean_sat = float(sat[in_band].mean()) if np.any(in_band) else 0.0
         bands[name] = {"fraction": round(frac, 4), "mean_saturation": round(mean_sat, 4)}
 
-    # Approximate sRGB -> linear -> XYZ(D65) -> CIELAB
-    lin = np.where(srgb <= 0.04045, srgb / 12.92, ((srgb + 0.055) / 1.055) ** 2.4)
-    x = (0.4124564 * lin[..., 0] + 0.3575761 * lin[..., 1] + 0.1804375 * lin[..., 2]) / 0.95047
-    y = (0.2126729 * lin[..., 0] + 0.7151522 * lin[..., 1] + 0.0721750 * lin[..., 2]) / 1.00000
-    z = (0.0193339 * lin[..., 0] + 0.1191920 * lin[..., 1] + 0.9503041 * lin[..., 2]) / 1.08883
+    # Approximate linear -> XYZ(D65) -> CIELAB
+    x = (0.4124564 * lin_rgb[..., 0] + 0.3575761 * lin_rgb[..., 1] + 0.1804375 * lin_rgb[..., 2]) / 0.95047
+    y = (0.2126729 * lin_rgb[..., 0] + 0.7151522 * lin_rgb[..., 1] + 0.0721750 * lin_rgb[..., 2]) / 1.00000
+    z = (0.0193339 * lin_rgb[..., 0] + 0.1191920 * lin_rgb[..., 1] + 0.9503041 * lin_rgb[..., 2]) / 1.08883
     eps = 216.0 / 24389.0
     kappa = 24389.0 / 27.0
 
@@ -219,12 +262,11 @@ def analyze_color_zones(pixels: np.ndarray, region: str = "whole") -> dict[str, 
     lab_a = 500.0 * (fx - fy)
     lab_b = 200.0 * (fy - fz)
     chroma = np.hypot(lab_a, lab_b)
-    neutral_luma = (luma >= 0.20) & (luma <= 0.85)
+    neutral_luma = (luma_f >= 0.20) & (luma_f <= 0.85)
     warm_skin_band = colored & (hue >= 12.0) & (hue <= 42.0) & (sat <= 0.75)
     sky_blue_band = colored & (hue >= 185.0) & (hue <= 245.0)
     return {
-        "region": region,
-        "pixels": int(luma.size),
+        "pixels": int(luma_f.size),
         "lab_mean": {
             "L": round(float(lab_l.mean()), 2),
             "a": round(float(lab_a.mean()), 2),
@@ -239,8 +281,299 @@ def analyze_color_zones(pixels: np.ndarray, region: str = "whole") -> dict[str, 
         "warm_orange_hue_fraction": round(float(warm_skin_band.mean()), 4),
         "cool_blue_hue_fraction": round(float(sky_blue_band.mean()), 4),
         "hue_bands": bands,
+    }
+
+
+def analyze_color_zones(pixels: np.ndarray, region: str = "whole") -> dict[str, Any]:
+    """Compute 8-band hue distribution and approximate CIELAB stats on SDR sRGB pixels."""
+    if region not in REGIONS:
+        raise ValueError("Unsupported region name.")
+    patch = _region(pixels, region)
+    stats = _measure_patch_color(patch)
+    return {
+        "region": region,
+        **stats,
         "note": "Hue-band and CIELAB statistics of the SDR preview; not semantic skin or sky detection.",
     }
+
+
+def analyze_region_diagnostics(
+    pixels: np.ndarray,
+    box: Any,
+    *,
+    before_pixels: np.ndarray | None = None,
+    geometry_aligned: bool = True,
+) -> dict[str, Any]:
+    """Measure local luminance quantiles, per-channel clipping, backdrop delta, halo risk, and mask anchors."""
+    _pixels(pixels)
+    roi = validate_coach_roi(box)
+    if roi is None:
+        raise ValueError("Region box must contain 4 normalized coordinates [left, top, right, bottom].")
+
+    h, w = pixels.shape[:2]
+    left, top, right, bottom = roi
+    x0 = max(0, min(w - 1, int(math.floor(left * w))))
+    y0 = max(0, min(h - 1, int(math.floor(top * h))))
+    x1 = max(x0 + 1, min(w, int(math.ceil(right * w))))
+    y1 = max(y0 + 1, min(h, int(math.ceil(bottom * h))))
+
+    roi_w = x1 - x0
+    roi_h = y1 - y0
+    mx = max(2, int(round(roi_w * 0.35)))
+    my = max(2, int(round(roi_h * 0.35)))
+    ox0 = max(0, x0 - mx)
+    oy0 = max(0, y0 - my)
+    ox1 = min(w, x1 + mx)
+    oy1 = min(h, y1 + my)
+
+    win_u8 = pixels[oy0:oy1, ox0:ox1]
+    win_srgb = win_u8.astype(np.float32) / 255.0
+    win_lin = np.where(win_srgb <= 0.04045, win_srgb / 12.92, ((win_srgb + 0.055) / 1.055) ** 2.4)
+    win_lin_y = 0.2126 * win_lin[..., 0] + 0.7152 * win_lin[..., 1] + 0.0722 * win_lin[..., 2]
+    win_perc_y = np.power(np.clip(win_lin_y, 0.0, 1.0), np.float32(1.0 / 2.2))
+
+    ry0, ry1 = y0 - oy0, y1 - oy0
+    rx0, rx1 = x0 - ox0, x1 - ox0
+    patch_u8 = win_u8[ry0:ry1, rx0:rx1]
+    patch_srgb = win_srgb[ry0:ry1, rx0:rx1]
+    patch_lin = win_lin[ry0:ry1, rx0:rx1]
+    roi_lin_y = win_lin_y[ry0:ry1, rx0:rx1]
+    roi_perc_y = win_perc_y[ry0:ry1, rx0:rx1]
+
+    lin_p05, lin_p50, lin_p95 = (float(v) for v in np.percentile(roi_lin_y, [5, 50, 95]))
+    perc_p05, perc_p50, perc_p95 = (float(v) for v in np.percentile(roi_perc_y, [5, 50, 95]))
+    roi_lin_mean = float(roi_lin_y.mean())
+    roi_perc_mean = float(roi_perc_y.mean())
+
+    channel_clipping: dict[str, Any] = {}
+    for ch_idx, ch_name in enumerate(("r", "g", "b")):
+        ch = patch_u8[..., ch_idx]
+        channel_clipping[ch_name] = {
+            "ceiling_fraction": round(float((ch == 255).mean()), 4),
+            "near_ceiling_fraction": round(float((ch >= 250).mean()), 4),
+            "floor_fraction": round(float((ch == 0).mean()), 4),
+        }
+    display_ceiling = float(np.any(patch_u8 == 255, axis=2).mean())
+    display_floor = float(np.all(patch_u8 == 0, axis=2).mean())
+    channel_clipping["display_ceiling_fraction"] = round(display_ceiling, 4)
+    channel_clipping["display_floor_fraction"] = round(display_floor, 4)
+
+    diffs = []
+    if roi_w > 1:
+        diffs.append(np.abs(np.diff(roi_perc_y, axis=1)).ravel())
+    if roi_h > 1:
+        diffs.append(np.abs(np.diff(roi_perc_y, axis=0)).ravel())
+    if diffs:
+        edge_vals = np.concatenate(diffs)
+        internal_edge_mean = float(edge_vals.mean())
+        internal_edge_p95 = float(np.percentile(edge_vals, 95))
+    else:
+        internal_edge_mean = 0.0
+        internal_edge_p95 = 0.0
+
+    wh, ww = win_perc_y.shape
+    yy, xx = np.mgrid[:wh, :ww]
+    in_roi = (yy >= ry0) & (yy < ry1) & (xx >= rx0) & (xx < rx1)
+    ring_mask = ~in_roi
+    ring_pixels = int(np.count_nonzero(ring_mask))
+
+    if ring_pixels > 0:
+        ring_perc_vals = win_perc_y[ring_mask]
+        ring_lin_vals = win_lin_y[ring_mask]
+        ring_perc_mean = float(ring_perc_vals.mean())
+        ring_perc_std = float(ring_perc_vals.std())
+        ring_p25, ring_p50, ring_p75 = (float(v) for v in np.percentile(ring_perc_vals, [25, 50, 75]))
+        ring_lin_mean = float(ring_lin_vals.mean())
+        contrast_delta_perc = roi_perc_mean - ring_perc_mean
+        contrast_delta_lin = roi_lin_mean - ring_lin_mean
+        brighter_backdrop_frac = float((ring_perc_vals > perc_p95).mean())
+
+        dx_out = np.maximum(0, np.maximum(rx0 - xx, xx - (rx1 - 1)))
+        dy_out = np.maximum(0, np.maximum(ry0 - yy, yy - (ry1 - 1)))
+        outer_band = ring_mask & (np.maximum(dx_out, dy_out) <= 2)
+        dx_in = np.minimum(xx - rx0, (rx1 - 1) - xx)
+        dy_in = np.minimum(yy - ry0, (ry1 - 1) - yy)
+        inner_band = in_roi & (np.minimum(dx_in, dy_in) <= 1)
+        if np.any(outer_band) and np.any(inner_band):
+            boundary_step = abs(float(win_perc_y[inner_band].mean()) - float(win_perc_y[outer_band].mean()))
+        else:
+            boundary_step = abs(contrast_delta_perc)
+        backdrop_ring: dict[str, Any] = {
+            "available": True,
+            "pixels": ring_pixels,
+            "mean_luma_perceptual": round(ring_perc_mean, 4),
+            "std_luma_perceptual": round(ring_perc_std, 4),
+            "p25_luma_perceptual": round(ring_p25, 4),
+            "p50_luma_perceptual": round(ring_p50, 4),
+            "p75_luma_perceptual": round(ring_p75, 4),
+            "mean_luma_linear": round(ring_lin_mean, 4),
+            "contrast_delta_perceptual": round(contrast_delta_perc, 4),
+            "contrast_delta_linear": round(contrast_delta_lin, 4),
+            "brighter_backdrop_fraction": round(brighter_backdrop_frac, 4),
+        }
+        dark_target_halo_high = (
+            (contrast_delta_perc <= -0.15 and ring_perc_mean >= 0.32 and ring_perc_std <= 0.18)
+            or (
+                contrast_delta_perc <= -0.115
+                and brighter_backdrop_frac >= 0.75
+                and ring_perc_mean >= 0.22
+                and ring_perc_std <= 0.12
+            )
+        )
+        bright_target_halo_high = (
+            contrast_delta_perc >= 0.20 and boundary_step >= 0.18 and ring_perc_std <= 0.15
+        )
+        if dark_target_halo_high or bright_target_halo_high:
+            halo_risk = "high"
+        elif abs(contrast_delta_perc) >= 0.10 or boundary_step >= 0.12:
+            halo_risk = "moderate"
+        else:
+            halo_risk = "low"
+    else:
+        ring_p25 = perc_p50
+        contrast_delta_perc = 0.0
+        boundary_step = 0.0
+        halo_risk = "low"
+        backdrop_ring = {
+            "available": False,
+            "pixels": 0,
+            "mean_luma_perceptual": 0.0,
+            "std_luma_perceptual": 0.0,
+            "p25_luma_perceptual": 0.0,
+            "p50_luma_perceptual": 0.0,
+            "p75_luma_perceptual": 0.0,
+            "mean_luma_linear": 0.0,
+            "contrast_delta_perceptual": 0.0,
+            "contrast_delta_linear": 0.0,
+            "brighter_backdrop_fraction": 0.0,
+        }
+
+    color_stats = _measure_patch_color(patch_u8, srgb=patch_srgb, lin=patch_lin)
+    hue_bands = color_stats["hue_bands"]
+    dominant_bands = [
+        {"band": band_name, "fraction": info["fraction"], "mean_saturation": info["mean_saturation"]}
+        for band_name, info in sorted(
+            ((name, hue_bands[name]) for name in COLOR_KEYS if hue_bands[name]["fraction"] >= 0.03),
+            key=lambda item: (-item[1]["fraction"], COLOR_KEYS.index(item[0])),
+        )[:3]
+    ]
+
+    grid_region = nearest_grid_region(roi)
+    suggested_edge_aware = halo_risk in ("high", "moderate")
+    if ring_pixels > 0 and contrast_delta_perc <= -0.10:
+        suggested_luma_min = 0.0
+        midpoint = (perc_p95 + ring_p25) * 0.5 if ring_p25 > perc_p95 else perc_p95 + 0.04
+        suggested_luma_max = round(min(1.0, max(0.12, min(perc_p95 + 0.04, midpoint))), 2)
+    elif ring_pixels > 0 and contrast_delta_perc >= 0.12:
+        suggested_luma_min = round(max(0.0, min(0.88, perc_p05 - 0.06)), 2)
+        suggested_luma_max = 1.0
+    else:
+        suggested_luma_min = 0.0
+        suggested_luma_max = 1.0
+    suggested_luma_feather = 0.08 if halo_risk == "high" else (0.12 if halo_risk == "moderate" else 0.15)
+
+    result: dict[str, Any] = {
+        "box": [left, top, right, bottom],
+        "rect_px": [x0, y0, x1, y1],
+        "preview_size": [w, h],
+        "pixels": int(roi_perc_y.size),
+        "nearest_grid_region": grid_region,
+        "luminance_linear": {
+            "mean": round(roi_lin_mean, 4),
+            "p05": round(lin_p05, 4),
+            "p50": round(lin_p50, 4),
+            "p95": round(lin_p95, 4),
+        },
+        "luminance_perceptual": {
+            "mean": round(roi_perc_mean, 4),
+            "p05": round(perc_p05, 4),
+            "p50": round(perc_p50, 4),
+            "p95": round(perc_p95, 4),
+        },
+        "channel_clipping": channel_clipping,
+        "edge_contrast": {
+            "internal_edge_mean": round(internal_edge_mean, 4),
+            "internal_edge_p95": round(internal_edge_p95, 4),
+            "boundary_luma_step": round(boundary_step, 4),
+        },
+        "backdrop_ring": backdrop_ring,
+        "halo_risk": halo_risk,
+        "lab_mean": color_stats["lab_mean"],
+        "neutral_fraction": color_stats["neutral_fraction"],
+        "dominant_hue_bands": dominant_bands,
+        "hue_bands": hue_bands,
+        "mask_anchors": {
+            "suggested_start": [left, top],
+            "suggested_end": [right, bottom],
+            "suggested_edge_aware": suggested_edge_aware,
+            "suggested_luma_min": suggested_luma_min,
+            "suggested_luma_max": suggested_luma_max,
+            "suggested_luma_feather": suggested_luma_feather,
+            "nearest_grid_region": grid_region,
+        },
+        "note": "Reduced SDR sRGB preview local measurements and mask anchor estimates; not RAW sensor headroom or semantic segmentation.",
+    }
+    if before_pixels is not None and geometry_aligned and before_pixels.shape == pixels.shape:
+        b_patch = before_pixels[y0:y1, x0:x1]
+        b_srgb = b_patch.astype(np.float32) / 255.0
+        b_lin = np.where(b_srgb <= 0.04045, b_srgb / 12.92, ((b_srgb + 0.055) / 1.055) ** 2.4)
+        b_lin_y = 0.2126 * b_lin[..., 0] + 0.7152 * b_lin[..., 1] + 0.0722 * b_lin[..., 2]
+        b_perc_y = np.power(np.clip(b_lin_y, 0.0, 1.0), np.float32(1.0 / 2.2))
+        b_ceil = float(np.any(b_patch == 255, axis=2).mean())
+        b_floor = float(np.all(b_patch == 0, axis=2).mean())
+        result["before_delta"] = {
+            "mean_luma_linear_delta": round(roi_lin_mean - float(b_lin_y.mean()), 4),
+            "mean_luma_perceptual_delta": round(roi_perc_mean - float(b_perc_y.mean()), 4),
+            "display_ceiling_delta": round(display_ceiling - b_ceil, 4),
+            "display_floor_delta": round(display_floor - b_floor, 4),
+        }
+    return result
+
+
+def _render_roi_diagnostic_overlay(preview: np.ndarray, box: tuple[float, float, float, float]) -> np.ndarray:
+    """Render a bounded <=768px read-only diagnostic overlay marking the target ROI and backdrop ring."""
+    img = Image.fromarray(preview).convert("RGB")
+    w, h = img.size
+    draw = ImageDraw.Draw(img)
+    left, top, right, bottom = box
+    x0 = max(0, min(w - 1, int(math.floor(left * w))))
+    y0 = max(0, min(h - 1, int(math.floor(top * h))))
+    x1 = max(x0, min(w - 1, int(math.ceil(right * w)) - 1)) if w <= 3 else max(x0 + 1, min(w - 1, int(math.ceil(right * w))))
+    y1 = max(y0, min(h - 1, int(math.ceil(bottom * h)) - 1)) if h <= 3 else max(y0 + 1, min(h - 1, int(math.ceil(bottom * h))))
+
+    if w >= 4 and h >= 4:
+        x0 = max(1, min(w - 2, x0))
+        y0 = max(1, min(h - 2, y0))
+        x1 = max(x0 + 1, min(w - 1, x1))
+        y1 = max(y0 + 1, min(h - 1, y1))
+
+    mx = max(2, int(round((x1 - x0) * 0.35)))
+    my = max(2, int(round((y1 - y0) * 0.35)))
+    ox0 = max(0, x0 - mx)
+    oy0 = max(0, y0 - my)
+    ox1 = min(w - 1, x1 + mx)
+    oy1 = min(h - 1, y1 + my)
+    if (ox0, oy0, ox1, oy1) != (x0, y0, x1, y1):
+        for px in range(ox0, ox1, 8):
+            draw.line([(px, oy0), (min(ox1, px + 4), oy0)], fill=(255, 205, 110), width=1)
+            draw.line([(px, oy1), (min(ox1, px + 4), oy1)], fill=(255, 205, 110), width=1)
+        for py in range(oy0, oy1, 8):
+            draw.line([(ox0, py), (ox0, min(oy1, py + 4))], fill=(255, 205, 110), width=1)
+            draw.line([(ox1, py), (ox1, min(oy1, py + 4))], fill=(255, 205, 110), width=1)
+
+    if w >= 4 and h >= 4:
+        draw.rectangle([x0 - 1, y0 - 1, min(w - 1, x1 + 1), min(h - 1, y1 + 1)], outline=(12, 16, 22), width=3)
+    draw.rectangle([x0, y0, x1, y1], outline=(80, 225, 255), width=2 if min(w, h) >= 8 else 1)
+    if w >= 32 and h >= 20:
+        tag = "ROI"
+        tx = max(2, min(w - 30, x0))
+        ty = max(2, y0 - 14) if y0 >= 16 else min(h - 14, y0 + 2)
+        draw.rectangle([tx, ty, min(w - 2, tx + 24), min(h - 2, ty + 12)], fill=(18, 22, 28))
+        draw.text((tx + 3, ty + 1), tag, fill=(140, 225, 255))
+
+    out = np.asarray(img, dtype=np.uint8)
+    out.setflags(write=False)
+    return out
 
 
 def _handle_inspect_region_100pct(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
@@ -255,6 +588,8 @@ def _handle_inspect_region_100pct(args: dict[str, Any], ctx: ToolContext) -> Too
     patch, metrics = ctx.render_crop_100pct(x_norm, y_norm, size_px, apply_current_edits=apply_edits)
     image = ToolImage(f"100% native crop at ({x_norm:.2f}, {y_norm:.2f})", patch)
     ctx.inspected_100pct = True
+    if math.hypot(x_norm - 0.5, y_norm - 0.5) >= 0.30:
+        ctx.inspected_corner_100pct = True
     if len(ctx.inspected_crops) < 4:
         ctx.inspected_crops.append((image.label, image.pixels))
     return ToolResult("", "inspect_region_100pct", True,
@@ -277,6 +612,46 @@ def _handle_inspect_raw_headroom(args: dict[str, Any], ctx: ToolContext) -> Tool
 def _handle_analyze_color_zones(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     region = args.get("region", "whole")
     return ToolResult("", "analyze_color_zones", True, analyze_color_zones(ctx.request.current_preview, region))
+
+
+def _handle_inspect_region_diagnostics(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    raw_box = args.get("box")
+    source_kind = "explicit_box"
+    if raw_box is None:
+        raw_box = getattr(ctx.request, "roi", None)
+        source_kind = "user_canvas_roi"
+    if raw_box is None:
+        return ToolResult(
+            "",
+            "inspect_region_diagnostics",
+            False,
+            {"error": "No box provided and no canvas region selected. Pass box=[left, top, right, bottom]."},
+            error="missing_box",
+        )
+    try:
+        roi = validate_coach_roi(raw_box)
+    except ValueError as exc:
+        return ToolResult("", "inspect_region_diagnostics", False, {"error": str(exc)}, error="invalid_box")
+    assert roi is not None
+    before_ev = EditValues.from_dict(ctx.request.before_parameters)
+    curr_ev = EditValues.from_dict(ctx.request.parameters)
+    diag = analyze_region_diagnostics(
+        ctx.request.current_preview,
+        roi,
+        before_pixels=ctx.request.before_preview,
+        geometry_aligned=_aligned(before_ev, curr_ev),
+    )
+    diag["source"] = source_kind
+    images: tuple[ToolImage, ...] = ()
+    if bool(args.get("include_overlay", False)):
+        overlay_px = _render_roi_diagnostic_overlay(ctx.request.current_preview, roi)
+        images = (
+            ToolImage(
+                f"Selected ROI [{roi[0]:.2f}, {roi[1]:.2f}, {roi[2]:.2f}, {roi[3]:.2f}] & backdrop ring",
+                overlay_px,
+            ),
+        )
+    return ToolResult("", "inspect_region_diagnostics", True, diag, images=images)
 
 
 def _render_som_lighting_overlay(preview: np.ndarray, anchors: dict[str, Any]) -> np.ndarray:
@@ -539,6 +914,423 @@ def _handle_search_playbook(args: dict[str, Any], ctx: ToolContext) -> ToolResul
     return ToolResult("", "search_editing_playbook", True, {"query": query, "matches": hits})
 
 
+_STRUCTURAL_EDIT_FIELDS: tuple[str, ...] = (
+    "base_rendering",
+    "raw_options",
+    "exposure_ev",
+    "contrast",
+    "highlights",
+    "shadows",
+    "whites",
+    "blacks",
+    "vibrance",
+    "saturation",
+    "rgb_curve",
+    "color_mixer",
+    "color_grading",
+    "local_gradients",
+    "lens_corrections",
+    "detail",
+    "composition",
+    "spots",
+)
+
+
+def summarize_snapshot_look(snapshot: EditSnapshot) -> str:
+    """Return a concise structural summary of a snapshot without exposing paths or goal text."""
+    values = snapshot.values
+    parts: list[str] = []
+    if values.base_rendering != "legacy_v1":
+        parts.append("Base")
+    if any(
+        getattr(values, name) != 0.0
+        for name in ("exposure_ev", "contrast", "highlights", "shadows", "whites", "blacks")
+    ):
+        parts.append("Tone")
+    if values.vibrance != 0.0 or values.saturation != 1.0:
+        parts.append("Color")
+    if values.rgb_curve != IDENTITY_CURVE:
+        parts.append("Curve")
+    if not values.color_mixer.neutral:
+        parts.append("HSL")
+    if not values.color_grading.is_identity:
+        parts.append("Grading")
+    if values.detail.active:
+        parts.append("Detail")
+    if values.lens_corrections.distortion != 0.0 or values.lens_corrections.vignetting_ev != 0.0 or values.lens_corrections.ca_red != 0.0 or values.lens_corrections.ca_blue != 0.0:
+        parts.append("Lens")
+    if values.composition.crop != (0.0, 0.0, 1.0, 1.0) or values.composition.angle != 0.0:
+        parts.append("Crop")
+    if values.raw_options != RawOptions():
+        parts.append("WB")
+    if values.local_gradients:
+        n = len(values.local_gradients)
+        parts.append(f"{n} mask" + ("s" if n != 1 else ""))
+    if values.spots:
+        n = len(values.spots)
+        parts.append(f"{n} spot" + ("s" if n != 1 else ""))
+    return " · ".join(parts) if parts else "Neutral defaults"
+
+
+def build_inventory_snapshot(
+    user_presets: tuple[EditPreset, ...] | list[EditPreset] = (),
+    snapshots: tuple[EditSnapshot, ...] | list[EditSnapshot] = (),
+    *,
+    state: EditState | None = None,
+    request: CoachRequest | None = None,
+    scope: str = "all",
+    include_builtin: bool = True,
+    include_user: bool = True,
+    max_items: int = 32,
+) -> dict[str, Any]:
+    """Build a sanitized, path-free, secret-free inventory of presets and active snapshots."""
+    if scope not in ("all", "presets", "snapshots"):
+        raise ValueError("scope must be 'all', 'presets', or 'snapshots'.")
+    if type(include_builtin) is not bool or type(include_user) is not bool:
+        raise ValueError("include_builtin and include_user must be booleans.")
+    if type(max_items) is not int or not 1 <= max_items <= 64:
+        raise ValueError("max_items must be an integer between 1 and 64.")
+
+    lits = forbidden_trace_literals(state, request)
+    validated_user = validate_presets(tuple(user_presets or ()))
+    validated_snaps = validate_snapshots(tuple(snapshots or ()))
+    current_values: EditValues | None = None
+    if state is not None:
+        current_values = state.values
+    elif request is not None:
+        current_values = EditValues.from_dict(request.parameters)
+    compare_snap_id = getattr(state, "compare_snapshot_id", None) if state is not None else None
+
+    def _clean_label(raw: str) -> str:
+        return str(sanitize_trace_value(raw, forbidden_literals=lits))[:80]
+
+    payload: dict[str, Any] = {"scope": scope}
+    if scope in ("all", "presets"):
+        builtins = builtin_presets()
+        builtin_items = (
+            [
+                {
+                    "id": item.id,
+                    "name_en": preset_display_name(item, lang="en"),
+                    "name_zh": preset_display_name(item, lang="zh"),
+                    "description": preset_description(item, lang="en"),
+                    "summary": preset_summary_text(item, lang="en"),
+                    "base_rendering": item.values.base_rendering,
+                    "has_white_balance": item.values.raw_options != RawOptions(),
+                    "has_local_masks": bool(item.values.local_gradients),
+                    "read_only": True,
+                }
+                for item in builtins[:max_items]
+            ]
+            if include_builtin
+            else []
+        )
+        user_items = (
+            [
+                {
+                    "index": idx,
+                    "name": _clean_label(item.name),
+                    "summary": preset_summary_text(item, lang="en"),
+                    "base_rendering": item.values.base_rendering,
+                    "has_white_balance": item.values.raw_options != RawOptions(),
+                    "local_masks_count": len(item.values.local_gradients),
+                }
+                for idx, item in enumerate(validated_user[:max_items], start=1)
+            ]
+            if include_user
+            else []
+        )
+        payload["presets"] = {
+            "builtin_count": len(builtins),
+            "user_count": len(validated_user),
+            "user_capacity": MAX_PRESETS,
+            "user_truncated": bool(include_user and len(validated_user) > max_items),
+            "builtin": builtin_items,
+            "user": user_items,
+            "ui_boundary_note": (
+                "Read-only inventory; apply, save, rename, delete, import, or export presets manually in Edit -> Presets."
+            ),
+        }
+
+    if scope in ("all", "snapshots"):
+        compare_name = ""
+        snap_items: list[dict[str, Any]] = []
+        for idx, snap in enumerate(validated_snaps, start=1):
+            is_cmp = bool(compare_snap_id and snap.id == compare_snap_id)
+            clean_name = _clean_label(snap.name)
+            if is_cmp:
+                compare_name = clean_name
+            if idx <= max_items:
+                diff_fields = (
+                    [
+                        field
+                        for field in _STRUCTURAL_EDIT_FIELDS
+                        if getattr(snap.values, field) != getattr(current_values, field)
+                    ]
+                    if current_values is not None
+                    else []
+                )
+                snap_items.append({
+                    "index": idx,
+                    "name": clean_name,
+                    "summary": summarize_snapshot_look(snap),
+                    "base_rendering": snap.values.base_rendering,
+                    "matches_current": (len(diff_fields) == 0) if current_values is not None else False,
+                    "is_compare_target": is_cmp,
+                    "diff_fields": diff_fields,
+                })
+        payload["snapshots"] = {
+            "count": len(validated_snaps),
+            "capacity": MAX_SNAPSHOTS,
+            "truncated": len(validated_snaps) > max_items,
+            "compare_active": bool(compare_name),
+            "compare_snapshot_name": compare_name,
+            "items": snap_items,
+            "ui_boundary_note": (
+                "Read-only inventory; create, restore, rename, delete, or compare snapshots manually in History -> Snapshots."
+            ),
+        }
+
+    cleaned = sanitize_trace_value(payload, forbidden_literals=lits)
+    assert isinstance(cleaned, dict)
+    return cleaned
+
+
+def _handle_inspect_presets_and_snapshots(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    payload = build_inventory_snapshot(
+        ctx.user_presets,
+        ctx.snapshots,
+        state=ctx.state,
+        request=ctx.request,
+        scope=str(args.get("scope", "all")),
+        include_builtin=bool(args.get("include_builtin", True)),
+        include_user=bool(args.get("include_user", True)),
+        max_items=int(args.get("max_items", 32)),
+    )
+    return ToolResult("", "inspect_presets_and_snapshots", True, payload)
+
+
+def _is_finite_num(value: Any) -> bool:
+    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(float(value))
+
+
+def _mask_bounds_error(
+    mask_name: str,
+    field: str,
+    message: str,
+    expected_range: list[float],
+) -> dict[str, Any]:
+    return {
+        "error": message,
+        "code": "mask_bounds",
+        "mask_name": mask_name,
+        "invalid_field": field,
+        "expected_range": expected_range,
+        "recovery_hint": (
+            "Pass normalized preview coordinates in [0.0, 1.0] (for example, inspect_region_diagnostics "
+            "or detect_scene_lighting_anchors returns normalized coordinates; radial angle is in [-90, 90])."
+        ),
+    }
+
+
+def _guard_and_coerce_mask_actions(
+    raw_actions: list[Any],
+) -> tuple[list[Any], list[str], dict[str, Any] | None]:
+    """Reject grossly out-of-bounds mask geometry/coordinates and coerce mild overshoots cleanly."""
+    coerced_actions: list[Any] = []
+    notes: list[str] = []
+    for idx, item in enumerate(raw_actions):
+        if not isinstance(item, dict) or item.get("operation") != "create_mask":
+            coerced_actions.append(item)
+            continue
+        cloned = dict(item)
+        mask_name = str(cloned.get("name") or f"Mask #{idx + 1}")[:40]
+        kind = cloned.get("kind")
+
+        points: dict[str, list[float]] = {}
+        for pt_field in ("start", "end"):
+            raw_pt = cloned.get(pt_field)
+            if (
+                not isinstance(raw_pt, (list, tuple))
+                or len(raw_pt) != 2
+                or not all(_is_finite_num(v) for v in raw_pt)
+            ):
+                return (
+                    raw_actions,
+                    [],
+                    _mask_bounds_error(
+                        mask_name,
+                        pt_field,
+                        f"Local mask '{mask_name}' {pt_field} must be a finite [x, y] pair in [0.0, 1.0].",
+                        [0.0, 1.0],
+                    ),
+                )
+            vals = [float(raw_pt[0]), float(raw_pt[1])]
+            if any(v < -0.25 or v > 1.25 for v in vals):
+                return (
+                    raw_actions,
+                    [],
+                    _mask_bounds_error(
+                        mask_name,
+                        pt_field,
+                        f"Local mask '{mask_name}' {pt_field}={vals} is outside valid normalized [0.0, 1.0] coordinates.",
+                        [0.0, 1.0],
+                    ),
+                )
+            clamped = [round(max(0.0, min(1.0, v)), 4) for v in vals]
+            if clamped != vals:
+                cloned[pt_field] = clamped
+                notes.append(f"{mask_name}.{pt_field} clamped {vals} -> {clamped}")
+            points[pt_field] = clamped if clamped != vals else vals
+
+        sx, sy = points["start"]
+        ex, ey = points["end"]
+        if kind == "linear":
+            if math.hypot(ex - sx, ey - sy) < 0.01:
+                return (
+                    raw_actions,
+                    [],
+                    _mask_bounds_error(
+                        mask_name,
+                        "start/end",
+                        f"Local linear mask '{mask_name}' collapsed inside [0.0, 1.0] (span < 0.01).",
+                        [0.0, 1.0],
+                    ),
+                )
+        elif kind == "radial":
+            if abs(ex - sx) < 0.01 or abs(ey - sy) < 0.01:
+                return (
+                    raw_actions,
+                    [],
+                    _mask_bounds_error(
+                        mask_name,
+                        "start/end",
+                        f"Local radial mask '{mask_name}' bounding box collapsed inside [0.0, 1.0] (span < 0.01).",
+                        [0.0, 1.0],
+                    ),
+                )
+
+        for luma_field in ("luma_min", "luma_max", "luma_feather"):
+            if luma_field not in cloned:
+                continue
+            raw_val = cloned[luma_field]
+            if not _is_finite_num(raw_val):
+                return (
+                    raw_actions,
+                    [],
+                    _mask_bounds_error(
+                        mask_name,
+                        luma_field,
+                        f"Local mask '{mask_name}' {luma_field} must be a finite number in [0.0, 1.0].",
+                        [0.0, 1.0],
+                    ),
+                )
+            fval = float(raw_val)
+            if fval < -0.25 or fval > 1.25:
+                return (
+                    raw_actions,
+                    [],
+                    _mask_bounds_error(
+                        mask_name,
+                        luma_field,
+                        f"Local mask '{mask_name}' {luma_field}={fval:g} is outside [0.0, 1.0].",
+                        [0.0, 1.0],
+                    ),
+                )
+            if fval < 0.0 or fval > 1.0:
+                cval = round(max(0.0, min(1.0, fval)), 4)
+                cloned[luma_field] = cval
+                notes.append(f"{mask_name}.{luma_field} clamped {fval:g} -> {cval:g}")
+
+        lmin = float(cloned.get("luma_min", 0.0))
+        lmax = float(cloned.get("luma_max", 1.0))
+        if lmin > lmax:
+            cloned["luma_min"] = round(lmax, 4)
+            cloned["luma_max"] = round(lmin, 4)
+            notes.append(f"{mask_name} swapped inverted luma_min/luma_max -> {cloned['luma_min']:g}..{cloned['luma_max']:g}")
+
+        if kind == "linear":
+            for lin_field in ("angle", "feather"):
+                if lin_field in cloned:
+                    raw_lin = cloned[lin_field]
+                    if not _is_finite_num(raw_lin):
+                        return (
+                            raw_actions,
+                            [],
+                            _mask_bounds_error(
+                                mask_name,
+                                lin_field,
+                                f"Local linear mask '{mask_name}' {lin_field} must be finite.",
+                                [0.0, 0.0],
+                            ),
+                        )
+                    if float(raw_lin) != 0.0:
+                        cloned[lin_field] = 0.0
+                        notes.append(f"{mask_name}.{lin_field} coerced to 0.0 for linear mask")
+        elif kind == "radial":
+            if "feather" in cloned:
+                raw_f = cloned["feather"]
+                if not _is_finite_num(raw_f):
+                    return (
+                        raw_actions,
+                        [],
+                        _mask_bounds_error(
+                            mask_name,
+                            "feather",
+                            f"Local mask '{mask_name}' feather must be finite in [0.0, 1.0].",
+                            [0.0, 1.0],
+                        ),
+                    )
+                f_val = float(raw_f)
+                if f_val < -0.25 or f_val > 1.25:
+                    return (
+                        raw_actions,
+                        [],
+                        _mask_bounds_error(
+                            mask_name,
+                            "feather",
+                            f"Local mask '{mask_name}' feather={f_val:g} is outside [0.0, 1.0].",
+                            [0.0, 1.0],
+                        ),
+                    )
+                if f_val < 0.0 or f_val > 1.0:
+                    c_f = round(max(0.0, min(1.0, f_val)), 4)
+                    cloned["feather"] = c_f
+                    notes.append(f"{mask_name}.feather clamped {f_val:g} -> {c_f:g}")
+            if "angle" in cloned:
+                raw_ang = cloned["angle"]
+                if not _is_finite_num(raw_ang):
+                    return (
+                        raw_actions,
+                        [],
+                        _mask_bounds_error(
+                            mask_name,
+                            "angle",
+                            f"Local mask '{mask_name}' angle must be finite in [-90, 90].",
+                            [-90.0, 90.0],
+                        ),
+                    )
+                ang_val = float(raw_ang)
+                if ang_val < -110.0 or ang_val > 110.0:
+                    return (
+                        raw_actions,
+                        [],
+                        _mask_bounds_error(
+                            mask_name,
+                            "angle",
+                            f"Local mask '{mask_name}' angle={ang_val:g} is outside [-90, 90] degrees.",
+                            [-90.0, 90.0],
+                        ),
+                    )
+                if ang_val < -90.0 or ang_val > 90.0:
+                    c_ang = round(max(-90.0, min(90.0, ang_val)), 2)
+                    cloned["angle"] = c_ang
+                    notes.append(f"{mask_name}.angle clamped {ang_val:g} -> {c_ang:g}")
+
+        coerced_actions.append(cloned)
+    return coerced_actions, notes, None
+
+
 def _handle_propose_trial(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     if ctx.render_trial is None:
         return ToolResult("", "propose_and_preview_trial", False,
@@ -552,30 +1344,72 @@ def _handle_propose_trial(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         return ToolResult("", "propose_and_preview_trial", False,
                           {"error": "Reduce the proposal to at most eighteen explicit adjustments for one objective."},
                           error="too_many_actions")
+    coerced_actions, mask_coercions, mask_error = _guard_and_coerce_mask_actions(raw_actions)
+    if mask_error is not None:
+        return ToolResult("", "propose_and_preview_trial", False, mask_error, error="mask_bounds")
     try:
         plan = parse_plan(args["workflow"])
+    except ValueError as exc:
+        return ToolResult("", "propose_and_preview_trial", False, {
+            "error": str(exc), "validation_field": "workflow", "validation_reason": "workflow_rules",
+        }, error="invalid_proposal")
+    try:
         baseline = EditValues.from_dict(ctx.request.parameters)
-        actions = resolve_actions(raw_actions, baseline, ctx.request.source_size)
+        actions = resolve_actions(coerced_actions, baseline, ctx.request.source_size)
+    except CoachActionValueError as exc:
+        return ToolResult("", "propose_and_preview_trial", False, {
+            "error": str(exc), "validation_field": exc.path, "validation_reason": exc.reason,
+        }, error="invalid_proposal")
     except (ValueError, MaskCapacityError) as exc:
-        return ToolResult("", "propose_and_preview_trial", False,
-                          {"error": str(exc)}, error="invalid_proposal")
+        return ToolResult("", "propose_and_preview_trial", False, {
+            "error": str(exc), "validation_field": "actions", "validation_reason": "action_rules",
+        }, error="invalid_proposal")
     if not actions and plan.decision == "recommend":
         return ToolResult("", "propose_and_preview_trial", False,
                           {"error": "Proposed actions produced no parameter change against current state."},
                           error="no_op")
     report, metrics_delta = evaluate_trial_candidate(
         ctx.request, plan, actions, ctx.render_trial,
-        cancel=ctx.cancel, allow_detail=ctx.inspected_100pct,
+        cancel=ctx.cancel, allow_detail=ctx.inspected_100pct, allow_ca=ctx.inspected_corner_100pct,
+    )
+    score = report.score or score_trial_candidate(
+        report, metrics_delta, plan=plan, goal=ctx.request.goal, question=getattr(ctx.request, "question", ""),
     )
     rendered_attempted = report.trial_preview is not None or "render_error" in metrics_delta.get("failed_checks", ())
     if rendered_attempted:
         ctx.trial_count += 1
-    reflexion = build_reflexion_prompt_summary(report, metrics_delta)
+        candidate = TrialCandidate(
+            trial_index=ctx.trial_count,
+            actions=actions,
+            plan=plan,
+            report=report,
+            metrics_delta=metrics_delta,
+            score=score,
+            action_label=actions[0].label if actions else "",
+            rendered=report.trial_preview is not None,
+        )
+        comparison = ctx.trial_ledger.record(candidate)
+    else:
+        comparison = None
+    best_cand = ctx.trial_ledger.best()
+    ctx.last_trial = (actions, plan, report)
+    ctx.best_trial = (best_cand.actions, best_cand.plan, best_cand.report) if best_cand is not None else None
+    reflexion = build_reflexion_prompt_summary(report, metrics_delta, score=score, comparison=comparison)
+    if mask_coercions:
+        reflexion["warnings"] = [*reflexion.get("warnings", ()), *(f"Mask coerced: {n}" for n in mask_coercions)]
+        reflexion["guidance"] = (
+            f"{reflexion.get('guidance', '')} Mask coordinates/ranges were clamped to valid bounds — "
+            "copy coerced_actions into your final JSON actions."
+        ).strip()
     record = {
         "trial_index": ctx.trial_count,
         "rendered": rendered_attempted,
         "can_apply": report.can_apply,
         "status": report.status,
+        "score": score.to_dict(),
+        "comparison": comparison,
+        "best_trial_index": best_cand.trial_index if best_cand is not None else None,
+        "ledger_count": len(ctx.trial_ledger),
         "metrics_delta": metrics_delta,
         "checks": [
             {"region": c.check.region, "metric": c.check.metric, "direction": c.check.direction,
@@ -585,10 +1419,10 @@ def _handle_propose_trial(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         "action_label": actions[0].label if actions else "",
         "reflexion": reflexion,
     }
+    if mask_coercions:
+        record["mask_coercions"] = list(mask_coercions)
+        record["coerced_actions"] = coerced_actions
     ctx.trial_history.append(record)
-    ctx.last_trial = (actions, plan, report)
-    if report.can_apply:
-        ctx.best_trial = (actions, plan, report)
     images: tuple[ToolImage, ...] = ()
     if report.trial_preview is not None:
         baseline = EditValues.from_dict(ctx.request.parameters)
@@ -645,8 +1479,12 @@ class ToolRegistry:
         spec, handler = entry
         try:
             validated = validate_tool_arguments(spec, call.arguments)
-        except ValueError as exc:
-            return ToolResult(call.call_id, call.name, False, {"error": str(exc)}, error="invalid_arguments")
+        except _ToolArgumentError as exc:
+            return ToolResult(call.call_id, call.name, False, {
+                "error": str(exc),
+                "validation_field": exc.path.removeprefix(spec.name + "."),
+                "validation_reason": exc.reason,
+            }, error="invalid_arguments")
         try:
             result = handler(validated, ctx)
             return ToolResult(call.call_id, call.name, result.ok, result.payload, result.images, result.error)
@@ -667,7 +1505,7 @@ def build_default_tool_registry(*, include_trial: bool = True) -> ToolRegistry:
         description=(
             "Render and return an actual 1:1 native-scale RGB crop (up to 512x512) at normalized "
             "(x_norm, y_norm) coordinates plus sharpness/noise/clipping metrics. Required before proposing "
-            "Detail (sharpening or noise reduction) edits."
+            "Detail (sharpening or noise reduction) or lateral chromatic aberration (ca_red/ca_blue) edits."
         ),
         parameters={
             "type": "object",
@@ -719,6 +1557,35 @@ def build_default_tool_registry(*, include_trial: bool = True) -> ToolRegistry:
             "additionalProperties": False,
         },
     ), _handle_analyze_color_zones)
+
+    registry.register(ToolSpec(
+        name="inspect_region_diagnostics",
+        description=(
+            "Measure quantitative local metrics on a normalized [left, top, right, bottom] ROI "
+            "(defaults to the user's canvas selected_region when box is omitted): linear & perceptual "
+            "luminance quantiles (p05/p50/p95), per-channel R/G/B clipping, edge contrast, surrounding "
+            "backdrop contrast delta & halo risk, dominant hue bands, and recommended local mask "
+            "luma_min/luma_max/edge_aware anchors."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "box": {
+                    "type": "array",
+                    "items": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                    "minItems": 4,
+                    "maxItems": 4,
+                    "description": "Normalized [left, top, right, bottom] box in [0, 1]; omit to inspect the user's selected_region.",
+                },
+                "include_overlay": {
+                    "type": "boolean",
+                    "description": "If True, attach a read-only preview image marking the ROI and surrounding backdrop ring.",
+                },
+            },
+            "required": [],
+            "additionalProperties": False,
+        },
+    ), _handle_inspect_region_diagnostics)
 
     registry.register(ToolSpec(
         name="detect_scene_lighting_anchors",
@@ -787,11 +1654,29 @@ def build_default_tool_registry(*, include_trial: bool = True) -> ToolRegistry:
         },
     ), _handle_search_playbook)
 
+    registry.register(ToolSpec(
+        name="inspect_presets_and_snapshots",
+        description=(
+            "Read-only inventory of curated starter look presets, saved user presets, and active photo snapshots."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "scope": {"type": "string", "enum": ["all", "presets", "snapshots"]},
+                "include_builtin": {"type": "boolean"},
+                "include_user": {"type": "boolean"},
+                "max_items": {"type": "integer", "minimum": 1, "maximum": 64},
+            },
+            "required": [],
+            "additionalProperties": False,
+        },
+    ), _handle_inspect_presets_and_snapshots)
+
     if include_trial:
         registry.register(ToolSpec(
             name="propose_and_preview_trial",
             description=(
-                "Run a non-mutating sandbox trial render of up to 6 coordinated adjustments with explicit "
+                "Run a non-mutating sandbox trial render of up to 18 coordinated adjustments with explicit "
                 "verification checks. Returns measured deltas and the actual rendered trial preview image "
                 "for visual self-critique before finalizing."
             ),

@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 import math
 import re
-from typing import Any
+from typing import Any, Iterable, Sequence
 from uuid import uuid4
 
 import numpy as np
@@ -22,6 +22,49 @@ def _clamp(value: float, low: float, high: float) -> float:
     return round(max(low, min(high, float(value))), 2)
 
 
+ACTION_GROUP_ORDER: tuple[str, ...] = ("light", "color", "local_masks", "lens_detail")
+ACTION_GROUP_LABELS: dict[str, tuple[str, str]] = {
+    "light": ("Light", "光线与影调"),
+    "color": ("Color", "色彩与白平衡"),
+    "local_masks": ("Local Masks", "局部蒙版"),
+    "lens_detail": ("Lens & Detail", "镜头与细节"),
+}
+_LIGHT_PARAMETERS = frozenset({
+    "exposure_ev", "highlights", "shadows", "whites", "blacks", "contrast", "rgb_curve", "base_rendering",
+})
+_COLOR_PARAMETERS = frozenset({
+    "raw_options", "white_balance", "vibrance", "saturation", "color_mixer", "color_grading",
+})
+_LENS_DETAIL_PARAMETERS = frozenset({"lens_corrections", "detail", "composition", "spots"})
+
+
+def action_group_for_path(path: str) -> str:
+    root = str(path or "").split(".", 1)[0]
+    if root in _LIGHT_PARAMETERS:
+        return "light"
+    if root in _COLOR_PARAMETERS:
+        return "color"
+    if root == "local_gradients":
+        return "local_masks"
+    if root in _LENS_DETAIL_PARAMETERS:
+        return "lens_detail"
+    return "light"
+
+
+@dataclass(frozen=True)
+class CoachActionItem:
+    id: str
+    group: str
+    label: str
+    parameter: str
+    path: str
+    kind: str  # "set_field" | "set_subparam" | "append_mask" | "patch_mask"
+    target_value: Any
+    focus_control: str = ""
+    field_path: tuple[str, ...] = ()
+    mask_id: str = ""
+
+
 @dataclass(frozen=True)
 class CoachAction:
     id: str
@@ -30,6 +73,7 @@ class CoachAction:
     new_value: Any
     focus_control: str = ""
     changes: tuple[tuple[str, Any], ...] = ()
+    items: tuple[CoachActionItem, ...] = ()
 
     def is_applied(self, values: EditValues | None) -> bool:
         if values is None:
@@ -619,8 +663,81 @@ def analyze_scene_lighting(preview: np.ndarray, question: str = "", goal: str = 
     }
 
 
+def _mask_item_label(mask: LinearGradient) -> str:
+    kind = "radial" if isinstance(mask, RadialGradient) else "linear"
+    extra_notes = []
+    if mask.has_luma_range:
+        extra_notes.append(f"luma {mask.luma_min:.2f}..{mask.luma_max:.2f}")
+    if mask.edge_aware:
+        extra_notes.append("edge-aware")
+    extra_suffix = (", " + ", ".join(extra_notes)) if extra_notes else ""
+    angle = mask.angle if isinstance(mask, RadialGradient) else 0.0
+    feather = mask.feather if isinstance(mask, RadialGradient) else 0.0
+    return (
+        f"{mask.name} ({kind}) {mask.start} → {mask.end}, exposure {mask.exposure_ev:g} EV, "
+        f"warmth {mask.warmth:g}, highlights {mask.highlights:g}, shadows {mask.shadows:g}, "
+        f"invert {mask.inverted}, angle {angle:g}°, feather {feather:g}{extra_suffix}"
+    )
+
+
+def _format_field_item_label(param: str, value: Any) -> str:
+    if param == "rgb_curve":
+        return f"RGB curve → {value}"
+    if param == "raw_options" and isinstance(value, RawOptions):
+        return f"White balance → {value.wb_mode} {value.wb_gains}"
+    if param == "local_gradients" and isinstance(value, tuple):
+        if not value:
+            return "Clear local masks"
+        names = ", ".join(getattr(m, "name", "Mask") for m in value)
+        return f"Local masks ({len(value)}): {names}"
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        unit = " EV" if param == "exposure_ev" else ""
+        return f"{param} → {value:g}{unit}"
+    return f"{param} → {value}"
+
+
+def _build_lighting_items(
+    mapped_masks: Sequence[LinearGradient],
+    coord_changes: Sequence[tuple[str, Any]] = (),
+) -> tuple[CoachActionItem, ...]:
+    items: list[CoachActionItem] = []
+    idx = 0
+    for param, val in coord_changes:
+        if param == "local_gradients":
+            continue
+        items.append(
+            CoachActionItem(
+                id=f"item:{idx}:{param}",
+                group=action_group_for_path(param),
+                label=_format_field_item_label(param, val),
+                parameter=param,
+                path=param,
+                kind="set_field",
+                target_value=val,
+                focus_control=param,
+            )
+        )
+        idx += 1
+    for mask in mapped_masks:
+        items.append(
+            CoachActionItem(
+                id=f"item:{idx}:local_gradients.{mask.id}",
+                group="local_masks",
+                label=_mask_item_label(mask),
+                parameter="local_gradients",
+                path=f"local_gradients.{mask.id}",
+                kind="append_mask",
+                target_value=mask,
+                focus_control=f"local_gradients.{mask.id}",
+                mask_id=mask.id,
+            )
+        )
+        idx += 1
+    return tuple(items)
+
+
 def _upsert_gradients(existing: tuple[LinearGradient, ...],
-                      new_masks: list[LinearGradient]) -> tuple[LinearGradient, ...]:
+                      new_masks: Sequence[LinearGradient]) -> tuple[LinearGradient, ...]:
     check_mask_space(existing, sum(all(m.id != g.id for g in existing) for m in new_masks))
     result = list(existing)
     for mask in new_masks:
@@ -649,8 +766,10 @@ def make_lighting_action(recipe_id: str, values: EditValues,
     """Build a single-transaction Local Mask artificial lighting action."""
     existing = values.local_gradients
     scene = analyze_scene_lighting(preview, question=question) if isinstance(preview, np.ndarray) and preview.ndim == 3 else None
+
     def upsert(masks):
-        return _upsert_gradients(existing, [map_preview_mask(mask, values, source_size) for mask in masks])
+        mapped = [map_preview_mask(mask, values, source_size) for mask in masks]
+        return mapped, _upsert_gradients(existing, mapped)
 
     if recipe_id in ("mountain_beam", "light_beam"):
         is_mountain = (
@@ -708,7 +827,7 @@ def make_lighting_action(recipe_id: str, values: EditValues,
                 angle=angle,
             )
         masks = [beam, falloff]
-        updated = upsert(masks)
+        mapped_masks, updated = upsert(masks)
         target = beam.id
         coord_changes: list[tuple[str, Any]] = []
         if abs(values.exposure_ev) < 0.15:
@@ -737,6 +856,7 @@ def make_lighting_action(recipe_id: str, values: EditValues,
             new_value=updated,
             focus_control=f"local_gradients.{target}",
             changes=tuple(coord_changes),
+            items=_build_lighting_items(mapped_masks, coord_changes),
         )
     if recipe_id == "sunbeam":
         ev = _clamp(custom_ev if custom_ev is not None else 0.58, -3.0, 3.0)
@@ -760,7 +880,7 @@ def make_lighting_action(recipe_id: str, values: EditValues,
             warmth=0.48,
             angle=ang,
         )
-        updated = upsert([mask])
+        mapped_masks, updated = upsert([mask])
         target = mask.id
         return CoachAction(
             id="lighting.sunbeam",
@@ -768,6 +888,7 @@ def make_lighting_action(recipe_id: str, values: EditValues,
             parameter="local_gradients",
             new_value=updated,
             focus_control=f"local_gradients.{target}",
+            items=_build_lighting_items(mapped_masks),
         )
 
     if recipe_id == "window_light":
@@ -803,7 +924,7 @@ def make_lighting_action(recipe_id: str, values: EditValues,
             warmth=-0.12,
         )
         masks = [key_mask, falloff_mask]
-        updated = upsert(masks)
+        mapped_masks, updated = upsert(masks)
         target = key_mask.id
         return CoachAction(
             id="lighting.window_light",
@@ -811,6 +932,7 @@ def make_lighting_action(recipe_id: str, values: EditValues,
             parameter="local_gradients",
             new_value=updated,
             focus_control=f"local_gradients.{target}",
+            items=_build_lighting_items(mapped_masks),
         )
 
     if recipe_id == "rim_backlight":
@@ -832,7 +954,7 @@ def make_lighting_action(recipe_id: str, values: EditValues,
             feather=0.85,
             warmth=0.42,
         )
-        updated = upsert([mask])
+        mapped_masks, updated = upsert([mask])
         target = mask.id
         return CoachAction(
             id="lighting.rim_backlight",
@@ -840,6 +962,7 @@ def make_lighting_action(recipe_id: str, values: EditValues,
             parameter="local_gradients",
             new_value=updated,
             focus_control=f"local_gradients.{target}",
+            items=_build_lighting_items(mapped_masks),
         )
 
     if recipe_id == "sky_filter":
@@ -855,7 +978,7 @@ def make_lighting_action(recipe_id: str, values: EditValues,
             shadows=0.0,
             warmth=-0.12,
         )
-        updated = upsert([mask])
+        mapped_masks, updated = upsert([mask])
         target = mask.id
         return CoachAction(
             id="lighting.sky_filter",
@@ -863,6 +986,7 @@ def make_lighting_action(recipe_id: str, values: EditValues,
             parameter="local_gradients",
             new_value=updated,
             focus_control=f"local_gradients.{target}",
+            items=_build_lighting_items(mapped_masks),
         )
 
     if recipe_id == "foreground_fill":
@@ -878,7 +1002,7 @@ def make_lighting_action(recipe_id: str, values: EditValues,
             shadows=0.32,
             warmth=0.22,
         )
-        updated = upsert([mask])
+        mapped_masks, updated = upsert([mask])
         target = mask.id
         return CoachAction(
             id="lighting.foreground_fill",
@@ -886,6 +1010,7 @@ def make_lighting_action(recipe_id: str, values: EditValues,
             parameter="local_gradients",
             new_value=updated,
             focus_control=f"local_gradients.{target}",
+            items=_build_lighting_items(mapped_masks),
         )
 
     # Default recipe: Overhead 3D Subject Spotlight + Ambient Falloff (anchored on upper subject crest)
@@ -949,7 +1074,7 @@ def make_lighting_action(recipe_id: str, values: EditValues,
         angle=ang,
     )
     masks = [key_light, ambient_falloff]
-    updated = upsert(masks)
+    mapped_masks, updated = upsert(masks)
     target = key_light.id
     label = f"Add 3D Spotlight + Falloff ({ev:+.2f} EV)"
     return CoachAction(
@@ -958,6 +1083,7 @@ def make_lighting_action(recipe_id: str, values: EditValues,
         parameter="local_gradients",
         new_value=updated,
         focus_control=f"local_gradients.{target}",
+        items=_build_lighting_items(mapped_masks),
     )
 
 
@@ -1026,80 +1152,158 @@ ACTION_SCHEMA = {"type": "array", "items": {"anyOf": [
 ]}}
 
 
+class CoachActionValueError(ValueError):
+    def __init__(self, index: int, reason: str, message: str, *, field: str = "value"):
+        super().__init__(message)
+        self.path = f"actions[{index}].{field}"
+        self.reason = reason
+
+
 def resolve_actions(items, baseline, size=None):
     """Resolve the complete proposal once against the request's immutable edit state."""
     if not isinstance(items, list) or len(items) > 24:
         raise ValueError("Invalid action list.")
     values, targets, labels, seen = baseline, {}, [], set()
+    action_items: list[CoachActionItem] = []
     focus_control = ""
     masks_needed = sum(isinstance(item, dict) and item.get("operation") == "create_mask" for item in items)
     check_mask_space(values.local_gradients, masks_needed)
-    for item in items:
+    for idx, item in enumerate(items):
         if not isinstance(item, dict):
             raise ValueError("Invalid action.")
         op = item.get("operation")
         if op in ("set", "add") and set(item) == {"operation", "parameter", "value"}:
             path, number = item["parameter"], item["value"]
-            if not isinstance(path, str) or path in seen or type(number) not in (int, float) or not math.isfinite(number):
+            if not isinstance(path, str) or type(number) not in (int, float) or not math.isfinite(number):
                 raise ValueError("Invalid numeric adjustment.")
+            if path in seen:
+                raise CoachActionValueError(idx, "duplicate_control", "Include a control only once per proposal.", field="parameter")
             seen.add(path)
             parts = path.split(".")
             name = parts[0]
             control = ".".join(parts[:2]) if name in ("local_gradients", "color_mixer") else path
             def target(current):
                 return number if op == "set" else current + number
+            item_kind = "set_field"
+            field_path: tuple[str, ...] = ()
+            mask_id = ""
             if len(parts) == 1 and name in SCALARS:
                 value = result = target(getattr(values, name))
+                target_value: Any = result
             elif len(parts) == 2 and (name, parts[1]) in {
                 ("lens_corrections", "distortion"), ("lens_corrections", "vignetting_ev"),
+                ("lens_corrections", "ca_red"), ("lens_corrections", "ca_blue"),
                 *(("detail", key) for key in ("sharpening", "masking", "luminance_nr", "chroma_nr"))}:
                 group = getattr(values, name)
                 result = target(getattr(group, parts[1]))
-                value = replace(group, **{parts[1]: result})
+                try:
+                    value = replace(group, **{parts[1]: result})
+                except ValueError as exc:
+                    raise CoachActionValueError(idx, "out_of_range", str(exc)) from exc
+                item_kind = "set_subparam"
+                field_path = (parts[1],)
+                target_value = result
             elif len(parts) == 3 and name == "color_mixer" and parts[1] in COLOR_KEYS and parts[2] in AXES:
                 bands = values.color_mixer.to_dict()
                 result = target(bands[parts[1]][parts[2]])
                 bands[parts[1]][parts[2]] = result
                 value = type(values.color_mixer).from_dict(bands)
+                item_kind = "set_subparam"
+                field_path = (parts[1], parts[2])
+                target_value = result
             elif len(parts) == 2 and name == "color_grading" and parts[1] in ("blend", "balance"):
                 result = target(getattr(values.color_grading, parts[1]))
-                value = replace(values.color_grading, **{parts[1]: result})
+                try:
+                    value = replace(values.color_grading, **{parts[1]: result})
+                except ValueError as exc:
+                    raise CoachActionValueError(idx, "out_of_range", str(exc)) from exc
+                item_kind = "set_subparam"
+                field_path = (parts[1],)
+                target_value = result
             elif len(parts) == 3 and name == "color_grading" and parts[1] in WHEEL_NAMES and parts[2] in WHEEL_FIELDS:
                 wheel = getattr(values.color_grading, parts[1])
                 current = getattr(wheel, parts[2])
                 if op == "add" and parts[2] == "hue":
                     if not (-360.0 < float(number) < 360.0):
-                        raise ValueError("Hue delta must be in (-360, 360).")
+                        raise CoachActionValueError(idx, "out_of_range", "Hue delta must be in (-360, 360).")
                     result = (current + float(number)) % 360.0
                     if result == 0.0 or result >= 360.0:
                         result = 0.0
                 else:
                     result = target(current)
-                value = values.color_grading.with_wheel(parts[1], replace(wheel, **{parts[2]: result}))
+                try:
+                    value = values.color_grading.with_wheel(parts[1], replace(wheel, **{parts[2]: result}))
+                except ValueError as exc:
+                    raise CoachActionValueError(idx, "out_of_range", str(exc)) from exc
+                item_kind = "set_subparam"
+                field_path = (parts[1], parts[2])
+                target_value = result
             elif len(parts) == 3 and name == "local_gradients":
                 mask = next((g for g in baseline.local_gradients if g.id == parts[1]), None)
                 if mask is None or parts[2] not in ("exposure_ev", "warmth", "highlights", "shadows", "angle", "feather", "luma_min", "luma_max", "luma_feather") or not hasattr(mask, parts[2]):
                     raise ValueError("Unknown mask control.")
                 result = target(getattr(mask, parts[2]))
                 value = tuple(replace(g, **{parts[2]: result}) if g.id == mask.id else g for g in values.local_gradients)
+                item_kind = "patch_mask"
+                field_path = (parts[2],)
+                mask_id = mask.id
+                target_value = result
             else:
-                raise ValueError("Unsupported editing control.")
+                raise CoachActionValueError(idx, "unsupported_control", "Unsupported editing control.", field="parameter")
             unit = (
                 "°" if name == "color_grading" and parts[-1] == "hue"
                 else " EV" if parts[-1] in ("exposure_ev", "vignetting_ev")
                 else ""
             )
             label = f"{path} → {result:g}{unit}"
+            action_items.append(
+                CoachActionItem(
+                    id=f"item:{idx}:{path}",
+                    group=action_group_for_path(path),
+                    label=label,
+                    parameter=name,
+                    path=path,
+                    kind=item_kind,
+                    target_value=target_value,
+                    focus_control=control,
+                    field_path=field_path,
+                    mask_id=mask_id,
+                )
+            )
         elif op == "set_curve" and set(item) == {"operation", "points"}:
             name, value = "rgb_curve", validate_curve(item["points"])
             control = name
             label = f"RGB curve → {value}"
+            action_items.append(
+                CoachActionItem(
+                    id=f"item:{idx}:rgb_curve",
+                    group="light",
+                    label=label,
+                    parameter="rgb_curve",
+                    path="rgb_curve",
+                    kind="set_field",
+                    target_value=value,
+                    focus_control="rgb_curve",
+                )
+            )
         elif op == "set_wb" and set(item) == {"operation", "mode", "gains"}:
             if not isinstance(item["gains"], list) or any(type(g) not in (float, int) for g in item["gains"]):
                 raise ValueError("White balance needs numeric gains.")
             name, value = "raw_options", RawOptions(item["mode"], tuple(item["gains"]))
             control = "white_balance"
             label = f"White balance → {value.wb_mode} {value.wb_gains}"
+            action_items.append(
+                CoachActionItem(
+                    id=f"item:{idx}:raw_options",
+                    group="color",
+                    label=label,
+                    parameter="raw_options",
+                    path="raw_options",
+                    kind="set_field",
+                    target_value=value,
+                    focus_control="white_balance",
+                )
+            )
         elif op == "create_mask" and set(item) in (
             {"operation", "kind", "name", "start", "end", "exposure_ev", "warmth", "highlights", "shadows", "inverted", "angle", "feather"},
             set(ACTION_SCHEMA["items"]["anyOf"][-1]["required"]),
@@ -1119,7 +1323,8 @@ def resolve_actions(items, baseline, size=None):
                 raise ValueError("Invalid mask shape.")
             name = "local_gradients"
             control = f"{name}.{mask.id}"
-            value = (*values.local_gradients, map_preview_mask(mask, baseline, size))
+            mapped = map_preview_mask(mask, baseline, size)
+            value = (*values.local_gradients, mapped)
             extra_notes = []
             if mask.has_luma_range:
                 extra_notes.append(f"luma {mask.luma_min:.2f}..{mask.luma_max:.2f}")
@@ -1129,6 +1334,19 @@ def resolve_actions(items, baseline, size=None):
             label = (f"{mask.name} ({item['kind']}) {mask.start} → {mask.end}, exposure {mask.exposure_ev:g} EV, "
                      f"warmth {mask.warmth:g}, highlights {mask.highlights:g}, shadows {mask.shadows:g}, "
                      f"invert {mask.inverted}, angle {item['angle']:g}°, feather {item['feather']:g}{extra_suffix}")
+            action_items.append(
+                CoachActionItem(
+                    id=f"item:{idx}:{control}",
+                    group="local_masks",
+                    label=label,
+                    parameter="local_gradients",
+                    path=control,
+                    kind="append_mask",
+                    target_value=mapped,
+                    focus_control=control,
+                    mask_id=mapped.id,
+                )
+            )
         else:
             raise ValueError("Unknown or incomplete coach action.")
         if op in ("set_curve", "set_wb") and name in targets:
@@ -1141,4 +1359,881 @@ def resolve_actions(items, baseline, size=None):
     if values == baseline:
         return ()
     first = next(iter(targets))
-    return (CoachAction(first, " · ".join(labels), first, targets[first], focus_control, tuple(targets.items())),)
+    return (
+        CoachAction(
+            first,
+            " · ".join(labels),
+            first,
+            targets[first],
+            focus_control,
+            tuple(targets.items()),
+            tuple(action_items),
+        ),
+    )
+
+
+def _legacy_action_item(idx: int, param: str, val: Any, label: str, focus: str) -> CoachActionItem:
+    """Build a CoachActionItem from a legacy (parameter, value) change without failing on dotted leaves."""
+    raw_param = str(param or "")
+    parts = raw_param.split(".")
+    root = parts[0]
+    if isinstance(val, (int, float, bool)):
+        defaults = EditValues()
+        if len(parts) == 2 and root == "lens_corrections" and parts[1] in type(defaults.lens_corrections).__dataclass_fields__:
+            return CoachActionItem(
+                id=f"item:{idx}:{raw_param}",
+                group=action_group_for_path(raw_param),
+                label=label,
+                parameter="lens_corrections",
+                path=raw_param,
+                kind="set_subparam",
+                target_value=val,
+                focus_control=focus or raw_param,
+                field_path=(parts[1],),
+            )
+        if len(parts) == 2 and root == "detail" and parts[1] in type(defaults.detail).__dataclass_fields__:
+            return CoachActionItem(
+                id=f"item:{idx}:{raw_param}",
+                group=action_group_for_path(raw_param),
+                label=label,
+                parameter="detail",
+                path=raw_param,
+                kind="set_subparam",
+                target_value=val,
+                focus_control=focus or raw_param,
+                field_path=(parts[1],),
+            )
+        if len(parts) == 3 and root == "color_mixer" and parts[1] in COLOR_KEYS and parts[2] in AXES:
+            return CoachActionItem(
+                id=f"item:{idx}:{raw_param}",
+                group=action_group_for_path(raw_param),
+                label=label,
+                parameter="color_mixer",
+                path=raw_param,
+                kind="set_subparam",
+                target_value=val,
+                focus_control=focus or raw_param,
+                field_path=(parts[1], parts[2]),
+            )
+        if root == "color_grading":
+            if len(parts) == 2 and parts[1] in ("blend", "balance"):
+                return CoachActionItem(
+                    id=f"item:{idx}:{raw_param}",
+                    group=action_group_for_path(raw_param),
+                    label=label,
+                    parameter="color_grading",
+                    path=raw_param,
+                    kind="set_subparam",
+                    target_value=val,
+                    focus_control=focus or raw_param,
+                    field_path=(parts[1],),
+                )
+            if len(parts) == 3 and parts[1] in WHEEL_NAMES and parts[2] in WHEEL_FIELDS:
+                return CoachActionItem(
+                    id=f"item:{idx}:{raw_param}",
+                    group=action_group_for_path(raw_param),
+                    label=label,
+                    parameter="color_grading",
+                    path=raw_param,
+                    kind="set_subparam",
+                    target_value=val,
+                    focus_control=focus or raw_param,
+                    field_path=(parts[1], parts[2]),
+                )
+        if len(parts) == 3 and root == "local_gradients":
+            return CoachActionItem(
+                id=f"item:{idx}:{raw_param}",
+                group="local_masks",
+                label=label,
+                parameter="local_gradients",
+                path=raw_param,
+                kind="patch_mask",
+                target_value=val,
+                focus_control=focus or f"local_gradients.{parts[1]}",
+                field_path=(parts[2],),
+                mask_id=parts[1],
+            )
+    return CoachActionItem(
+        id=f"item:{idx}:{raw_param}",
+        group=action_group_for_path(raw_param),
+        label=label,
+        parameter=root,
+        path=raw_param,
+        kind="set_field",
+        target_value=val,
+        focus_control=focus or raw_param,
+    )
+
+
+def extract_action_items(
+    action: CoachAction,
+    baseline: EditValues | None = None,
+) -> tuple[CoachActionItem, ...]:
+    """Return atomic selectable items for a CoachAction, synthesizing safely for legacy/manual actions."""
+    if action.items:
+        return action.items
+    targets = action.changes or ((action.parameter, action.new_value),)
+    if len(targets) == 1 and targets[0][0] != "local_gradients":
+        param, val = targets[0]
+        return (_legacy_action_item(0, param, val, action.label, action.focus_control or str(param or "")),)
+    items: list[CoachActionItem] = []
+    idx = 0
+    for param, val in targets:
+        if param == "local_gradients" and isinstance(val, tuple):
+            base_masks = baseline.local_gradients if baseline is not None else ()
+            can_split_append = (
+                len(val) > len(base_masks)
+                and val[: len(base_masks)] == base_masks
+                and all(isinstance(g, LinearGradient) for g in val[len(base_masks) :])
+            )
+            if can_split_append:
+                added = val[len(base_masks) :]
+                for mask in added:
+                    items.append(
+                        CoachActionItem(
+                            id=f"item:{idx}:local_gradients.{mask.id}",
+                            group="local_masks",
+                            label=_mask_item_label(mask),
+                            parameter="local_gradients",
+                            path=f"local_gradients.{mask.id}",
+                            kind="append_mask",
+                            target_value=mask,
+                            focus_control=f"local_gradients.{mask.id}",
+                            mask_id=mask.id,
+                        )
+                    )
+                    idx += 1
+                if added:
+                    continue
+        label = action.label if len(targets) == 1 else _format_field_item_label(param, val)
+        focus = action.focus_control if len(targets) == 1 else ("white_balance" if param == "raw_options" else param)
+        items.append(_legacy_action_item(idx, param, val, label, focus or str(param or "")))
+        idx += 1
+    return tuple(items)
+
+
+def group_action_items(
+    items: Sequence[CoachActionItem],
+) -> tuple[tuple[str, tuple[CoachActionItem, ...]], ...]:
+    """Group atomic items into canonical darkroom sections while preserving per-group order."""
+    grouped: list[tuple[str, tuple[CoachActionItem, ...]]] = []
+    buckets: dict[str, list[CoachActionItem]] = {group: [] for group in ACTION_GROUP_ORDER}
+    for item in items:
+        group = item.group if item.group in buckets else action_group_for_path(item.path)
+        buckets[group].append(item)
+    for group in ACTION_GROUP_ORDER:
+        if buckets[group]:
+            grouped.append((group, tuple(buckets[group])))
+    return tuple(grouped)
+
+
+def compose_action_subset(
+    action: CoachAction,
+    selected_ids: Iterable[str],
+    baseline: EditValues,
+) -> CoachAction | None:
+    """Compose a validated single-transaction CoachAction from checked item IDs, or None on empty/no-op."""
+    if not isinstance(baseline, EditValues):
+        raise ValueError("Baseline must be an EditValues instance.")
+    if isinstance(selected_ids, (str, bytes)) or not isinstance(selected_ids, Iterable):
+        raise ValueError("selected_ids must be an iterable of item IDs.")
+    selected_list = list(selected_ids)
+    if any(not isinstance(sid, str) for sid in selected_list):
+        raise ValueError("All selected action item IDs must be strings.")
+
+    all_items = extract_action_items(action, baseline)
+    known_ids = {item.id for item in all_items}
+    unknown = [sid for sid in selected_list if sid not in known_ids]
+    if unknown:
+        raise ValueError(f"Unknown coach action item: {unknown[0]}")
+
+    selected_set = set(selected_list)
+    chosen = tuple(item for item in all_items if item.id in selected_set)
+    if not chosen:
+        return None
+
+    existing_ids = {g.id for g in baseline.local_gradients}
+    new_mask_ids: set[str] = set()
+    for item in chosen:
+        if item.kind == "append_mask":
+            mid = item.mask_id or getattr(item.target_value, "id", "")
+            if mid and mid not in existing_ids:
+                new_mask_ids.add(mid)
+    check_mask_space(baseline.local_gradients, len(new_mask_ids))
+
+    values = baseline
+    targets: dict[str, Any] = {}
+    labels: list[str] = []
+    focus_control = ""
+
+    for item in chosen:
+        if item.kind == "set_field":
+            if item.parameter not in EditValues.__dataclass_fields__:
+                raise ValueError(f"Unsupported editing control: {item.parameter}")
+            values = replace(values, **{item.parameter: item.target_value})
+        elif item.kind == "set_subparam":
+            if item.parameter in ("lens_corrections", "detail") and len(item.field_path) == 1:
+                group = getattr(values, item.parameter)
+                updated_group = replace(group, **{item.field_path[0]: item.target_value})
+                values = replace(values, **{item.parameter: updated_group})
+            elif item.parameter == "color_mixer" and len(item.field_path) == 2:
+                bands = values.color_mixer.to_dict()
+                bands[item.field_path[0]][item.field_path[1]] = item.target_value
+                values = replace(values, color_mixer=type(values.color_mixer).from_dict(bands))
+            elif item.parameter == "color_grading" and len(item.field_path) == 1:
+                values = replace(
+                    values,
+                    color_grading=replace(values.color_grading, **{item.field_path[0]: item.target_value}),
+                )
+            elif item.parameter == "color_grading" and len(item.field_path) == 2:
+                zone, field = item.field_path
+                wheel = getattr(values.color_grading, zone)
+                values = replace(
+                    values,
+                    color_grading=values.color_grading.with_wheel(zone, replace(wheel, **{field: item.target_value})),
+                )
+            else:
+                raise ValueError(f"Unsupported nested editing control: {item.path}")
+        elif item.kind == "append_mask":
+            if not isinstance(item.target_value, LinearGradient):
+                raise ValueError("Invalid local mask target.")
+            updated_masks = _upsert_gradients(values.local_gradients, (item.target_value,))
+            values = replace(values, local_gradients=updated_masks)
+        elif item.kind == "patch_mask":
+            if len(item.field_path) != 1:
+                raise ValueError("Invalid mask field path.")
+            prop = item.field_path[0]
+            mask = next((g for g in values.local_gradients if g.id == item.mask_id), None)
+            if mask is None or not hasattr(mask, prop):
+                raise ValueError("Unknown mask control.")
+            updated_masks = tuple(
+                replace(g, **{prop: item.target_value}) if g.id == item.mask_id else g
+                for g in values.local_gradients
+            )
+            validate_gradients(updated_masks)
+            values = replace(values, local_gradients=updated_masks)
+        else:
+            raise ValueError(f"Unsupported coach action item kind: {item.kind}")
+
+        targets[item.parameter] = getattr(values, item.parameter)
+        labels.append(item.label)
+        if not focus_control or item.parameter == "local_gradients":
+            focus_control = item.focus_control or item.path
+
+    if values == baseline:
+        return None
+    orig_targets = action.changes or ((action.parameter, action.new_value),)
+    if len(chosen) == len(all_items) and tuple(targets.items()) == orig_targets:
+        return replace(action, items=chosen)
+    first = next(iter(targets))
+    return CoachAction(
+        id=f"{action.id}.subset",
+        label=" · ".join(labels),
+        parameter=first,
+        new_value=targets[first],
+        focus_control=focus_control,
+        changes=tuple(targets.items()),
+        items=chosen,
+    )
+
+
+def apply_action_subset(
+    baseline: EditValues,
+    action: CoachAction,
+    selected_ids: Iterable[str],
+) -> EditValues:
+    """Return immutable EditValues with only the selected CoachActionItem IDs applied."""
+    subset = compose_action_subset(action, selected_ids, baseline)
+    if subset is None:
+        return baseline
+    changes = subset.changes or ((subset.parameter, subset.new_value),)
+    return replace(baseline, **dict(changes))
+
+
+# --- Candidate steering (Round 35) -------------------------------------------------
+# A selected trial candidate can be refined through an explicit, user-reviewed follow-up
+# question. Nothing here sends requests or mutates state: it only composes bounded prompt
+# text and measures style drift between the selected candidate and a later refined reply.
+
+CANDIDATE_STEER_ORDER: tuple[str, ...] = (
+    "subtler", "stronger", "protect_highlights", "tighter_mask", "keep_colors",
+)
+CANDIDATE_STEER_LABELS: dict[str, tuple[str, str]] = {
+    "subtler": ("Make it subtler", "更含蓄一些"),
+    "stronger": ("Push it a bit further", "再加强一点"),
+    "protect_highlights": ("More nuanced highlights", "高光层次更细腻"),
+    "tighter_mask": ("Reduce mask feather", "收紧蒙版羽化"),
+    "keep_colors": ("Keep colors, refine light only", "保留色彩，只调光影"),
+}
+_STEER_INSTRUCTIONS: dict[str, tuple[str, str]] = {
+    "subtler": (
+        "Make the same look subtler: shrink every change toward my current edit without adding new adjustments.",
+        "保持同一风格但更含蓄：把每项改动都向当前编辑收敛，不要新增调整。",
+    ),
+    "stronger": (
+        "Push the same look slightly further in the same direction without adding unrelated adjustments.",
+        "沿同一方向把这个风格再加强一点，不要新增无关调整。",
+    ),
+    "protect_highlights": (
+        "Keep the look but give the highlights more nuance and separation; only touch Highlights, Whites, Exposure, the RGB curve, or local masks.",
+        "保持风格，但让高光层次更细腻、更有分离度；只调整高光、白色、曝光、RGB 曲线或局部蒙版。",
+    ),
+    "tighter_mask": (
+        "Keep the look but reduce the local mask feather so the effect stays tighter on the subject; change only the mask feather.",
+        "保持风格，但减小局部蒙版羽化，让效果更集中在主体上；只修改蒙版羽化。",
+    ),
+    "keep_colors": (
+        "Keep every color, white-balance, and grading setting exactly as in this candidate and refine only light and tone.",
+        "完全保留该候选的色彩、白平衡与调色设置，只微调光线与影调。",
+    ),
+}
+# Allowed EditValues roots per steer (None = any root, judged by magnitude instead).
+_STEER_SCOPE: dict[str, frozenset[str] | None] = {
+    "subtler": None,
+    "stronger": None,
+    "protect_highlights": frozenset({"highlights", "whites", "exposure_ev", "rgb_curve", "local_gradients"}),
+    "tighter_mask": frozenset({"local_gradients"}),
+    "keep_colors": frozenset((_LIGHT_PARAMETERS - {"base_rendering"}) | {"local_gradients"}),
+}
+_STEER_MAGNITUDE: dict[str, str] = {"subtler": "shrink", "stronger": "grow"}
+_STEER_SCALARS: tuple[str, ...] = (
+    "exposure_ev", "contrast", "saturation", "highlights", "shadows", "whites", "blacks", "vibrance",
+)
+_STEER_MASK_TONE_FIELDS: tuple[str, ...] = ("exposure_ev", "highlights", "shadows", "warmth")
+_STEER_IGNORED_ROOTS = frozenset({"goal"})
+_STEER_EPS = 1e-6
+MAX_STEER_TARGETS = 6
+_STEER_LABEL_LIMIT = 80
+STEER_QUESTION_LIMIT = 2000
+
+
+def _item_has_reducible_mask_feather(item: CoachActionItem) -> bool:
+    if item.group != "local_masks":
+        return False
+    if item.kind == "append_mask":
+        mask = item.target_value
+        if isinstance(mask, RadialGradient) and float(getattr(mask, "feather", 0.0)) > _STEER_EPS:
+            return True
+        if bool(getattr(mask, "has_luma_range", False)) and float(getattr(mask, "luma_feather", 0.0)) > _STEER_EPS:
+            return True
+        return False
+    if item.kind == "patch_mask":
+        prop = item.field_path[0] if item.field_path else ""
+        if prop in ("feather", "luma_feather"):
+            val = item.target_value
+            return isinstance(val, (int, float)) and not isinstance(val, bool) and float(val) > _STEER_EPS
+        return False
+    # Legacy whole local_gradients tuple action item
+    if isinstance(item.target_value, (tuple, list)):
+        return any(
+            (isinstance(m, RadialGradient) and float(getattr(m, "feather", 0.0)) > _STEER_EPS)
+            or (bool(getattr(m, "has_luma_range", False)) and float(getattr(m, "luma_feather", 0.0)) > _STEER_EPS)
+            for m in item.target_value
+        )
+    return False
+
+
+def candidate_steer_available(steer_id: str, items: Sequence[CoachActionItem] = ()) -> bool:
+    """Return True when a steering preset can apply to the candidate's action items."""
+    if steer_id not in _STEER_INSTRUCTIONS:
+        return False
+    if steer_id == "tighter_mask":
+        return any(_item_has_reducible_mask_feather(item) for item in items)
+    return True
+
+
+def _clean_steer_label(label: str) -> str:
+    cleaned = "".join(" " if (ord(ch) < 32 or ord(ch) == 127) else ch for ch in str(label or ""))
+    text = " ".join(cleaned.split())
+    if len(text) > _STEER_LABEL_LIMIT:
+        text = text[: _STEER_LABEL_LIMIT - 1].rstrip() + "…"
+    return text
+
+
+def steering_header(trial_index: int | None, score: float | None, can_apply: bool | None, *, lang: str = "en") -> str:
+    """First line of a steering question; also used to recognize the matching reply."""
+    zh = lang == "zh"
+    if trial_index is None:
+        head = "继续微调这条试调建议" if zh else "Refine the proposed edit"
+    else:
+        head = f"继续微调试调 {int(trial_index)}" if zh else f"Refine Trial {int(trial_index)}"
+    notes: list[str] = []
+    if score is not None and math.isfinite(float(score)):
+        notes.append(f"{float(score):.1f}/100")
+    if can_apply is not None:
+        notes.append(("通过核验" if can_apply else "未通过核验") if zh else ("valid" if can_apply else "held"))
+    if notes:
+        head += (f"（{'，'.join(notes)}）" if zh else f" ({', '.join(notes)})")
+    return head
+
+
+def build_candidate_steering_question(
+    steer_id: str,
+    *,
+    trial_index: int | None = None,
+    score: float | None = None,
+    can_apply: bool | None = None,
+    target_labels: Sequence[str] = (),
+    lang: str = "en",
+) -> str:
+    """Compose a bounded, human-reviewable follow-up question for one selected candidate."""
+    if steer_id not in _STEER_INSTRUCTIONS:
+        raise ValueError(f"Unknown candidate steer: {steer_id}")
+    zh = lang == "zh"
+    labels = [lbl for lbl in (_clean_steer_label(x) for x in target_labels) if lbl]
+    shown = labels[:MAX_STEER_TARGETS]
+    extra = len(labels) - len(shown)
+    header = steering_header(trial_index, score, can_apply, lang=lang)
+    instruction = _STEER_INSTRUCTIONS[steer_id][1 if zh else 0]
+    lines = [f"{header}：{instruction}" if zh else f"{header}: {instruction}"]
+    if shown:
+        joined = ("；" if zh else "; ").join(shown)
+        if extra > 0:
+            joined += f"（另有 {extra} 项）" if zh else f" (+{extra} more)"
+        lines.append(f"候选目标：{joined}" if zh else f"Candidate targets: {joined}")
+    lines.append(
+        "其余设置保持与该候选一致，请把完整的微调结果作为一个提案返回；我会先预览再决定是否应用。"
+        if zh else
+        "Keep everything else from this candidate unchanged and return the full refined edit as one proposal; I will preview it before applying."
+    )
+    return "\n".join(lines)[:STEER_QUESTION_LIMIT]
+
+
+def values_after_action(values: EditValues | None, action: CoachAction | None) -> EditValues | None:
+    """Return immutable values with all of an action's resolved targets applied, or None."""
+    if values is None or action is None:
+        return None
+    targets = action.changes or ((action.parameter, action.new_value),)
+    names = set(EditValues.__dataclass_fields__)
+    known = {key: val for key, val in targets if key in names}
+    if not known:
+        return None
+    try:
+        return replace(values, **known)
+    except (TypeError, ValueError):
+        return None
+
+
+def _steer_same(a: Any, b: Any) -> bool:
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return abs(float(a) - float(b)) <= _STEER_EPS
+    if isinstance(a, (tuple, list)) and isinstance(b, (tuple, list)):
+        return len(a) == len(b) and all(_steer_same(x, y) for x, y in zip(a, b))
+    return a == b
+
+
+def _pair_masks_for_drift(
+    base_masks: tuple,
+    anchor_masks: tuple,
+    refined_masks: tuple,
+) -> tuple[list[tuple[Any, Any]], list[str]]:
+    """Pair anchor and refined masks: exact ID first, then case-insensitive (type, name), then order."""
+    base_ids = {m.id for m in base_masks}
+    anchor_existing = {m.id: m for m in anchor_masks if m.id in base_ids}
+    refined_existing = {m.id: m for m in refined_masks if m.id in base_ids}
+    pairs: list[tuple[Any, Any]] = []
+    unmatched: list[str] = []
+
+    for mid in sorted(anchor_existing.keys() - refined_existing.keys()):
+        unmatched.append(f"local_gradients.{mid}.removed")
+    for mid in sorted(refined_existing.keys() - anchor_existing.keys()):
+        unmatched.append(f"local_gradients.{mid}.added")
+    for mid in sorted(anchor_existing.keys() & refined_existing.keys()):
+        pairs.append((anchor_existing[mid], refined_existing[mid]))
+
+    anchor_new = [m for m in anchor_masks if m.id not in base_ids]
+    refined_new = [m for m in refined_masks if m.id not in base_ids]
+    used_ref: set[int] = set()
+    after_id_pass: list[Any] = []
+
+    # Pass 1: exact ID matches first so name matches cannot steal a later mask's exact ID.
+    for am in anchor_new:
+        match_idx = next(
+            (i for i, rm in enumerate(refined_new) if i not in used_ref and rm.id == am.id),
+            None,
+        )
+        if match_idx is not None:
+            used_ref.add(match_idx)
+            pairs.append((am, refined_new[match_idx]))
+        else:
+            after_id_pass.append(am)
+
+    # Pass 2: case-insensitive (type, name) match.
+    remaining_anchor: list[Any] = []
+    for am in after_id_pass:
+        am_name = am.name.casefold()
+        match_idx = next(
+            (
+                i
+                for i, rm in enumerate(refined_new)
+                if i not in used_ref and type(rm) is type(am) and rm.name.casefold() == am_name
+            ),
+            None,
+        )
+        if match_idx is not None:
+            used_ref.add(match_idx)
+            pairs.append((am, refined_new[match_idx]))
+        else:
+            remaining_anchor.append(am)
+
+    # Pass 3: same-type positional fallback.
+    still_unmatched_anchor: list[Any] = []
+    for am in remaining_anchor:
+        match_idx = next(
+            (i for i, rm in enumerate(refined_new) if i not in used_ref and type(rm) is type(am)),
+            None,
+        )
+        if match_idx is not None:
+            used_ref.add(match_idx)
+            pairs.append((am, refined_new[match_idx]))
+        else:
+            still_unmatched_anchor.append(am)
+
+    for am in still_unmatched_anchor:
+        unmatched.append(f"local_gradients.{am.id}.removed")
+    for i, rm in enumerate(refined_new):
+        if i not in used_ref:
+            unmatched.append(f"local_gradients.{rm.id}.added")
+    return pairs, sorted(unmatched)
+
+
+def _masks_semantically_equal(
+    base_masks: tuple,
+    anchor_masks: tuple,
+    refined_masks: tuple,
+) -> bool:
+    """Compare mask tuples while allowing newly proposed uncommitted masks to get fresh UUIDs."""
+    pairs, unmatched = _pair_masks_for_drift(base_masks, anchor_masks, refined_masks)
+    if unmatched:
+        return False
+    for a, r in pairs:
+        if type(a) is not type(r):
+            return False
+        for name in a.__dataclass_fields__:
+            if name == "id":
+                continue
+            if not _steer_same(getattr(a, name), getattr(r, name)):
+                return False
+    return True
+
+
+def _mask_field_drift(base_masks: tuple, anchor_masks: tuple, refined_masks: tuple) -> list[str]:
+    """Describe mask changes other than feather (used by the tighter_mask steer)."""
+    pairs, out = _pair_masks_for_drift(base_masks, anchor_masks, refined_masks)
+    for a, r in pairs:
+        if type(a) is not type(r):
+            out.append(f"local_gradients.{a.id}.kind")
+            continue
+        for name in a.__dataclass_fields__:
+            if name in ("id", "feather", "luma_feather"):
+                continue
+            if not _steer_same(getattr(a, name), getattr(r, name)):
+                out.append(f"local_gradients.{a.id}.{name}")
+    return sorted(out)
+
+
+def _mask_feather_check(
+    base_masks: tuple,
+    anchor_masks: tuple,
+    refined_masks: tuple,
+) -> tuple[list[str], bool]:
+    """Return (grown_feather_violations, has_effective_reduction) for tighter_mask."""
+    pairs, _ = _pair_masks_for_drift(base_masks, anchor_masks, refined_masks)
+    grown: list[str] = []
+    reduced = False
+    for a, r in pairs:
+        if type(a) is not type(r):
+            continue
+        if isinstance(a, RadialGradient):
+            af, rf = float(a.feather), float(r.feather)
+            if rf > af + _STEER_EPS:
+                grown.append(f"local_gradients.{a.id}.feather")
+            elif rf + _STEER_EPS < af:
+                reduced = True
+        if a.has_luma_range:
+            alf, rlf = float(a.luma_feather), float(r.luma_feather)
+            if rlf > alf + _STEER_EPS:
+                grown.append(f"local_gradients.{a.id}.luma_feather")
+            elif rlf + _STEER_EPS < alf:
+                reduced = True
+        elif abs(float(r.luma_feather) - float(a.luma_feather)) > _STEER_EPS:
+            # Changing luma_feather when no luma range is active is a visual no-op.
+            grown.append(f"local_gradients.{a.id}.luma_feather")
+    return sorted(grown), reduced
+
+
+def _scalar_delta_violation(direction: str, sel: float, ref: float) -> bool:
+    if abs(sel) <= _STEER_EPS:
+        return abs(ref) > _STEER_EPS
+    if (sel > _STEER_EPS and ref < -_STEER_EPS) or (sel < -_STEER_EPS and ref > _STEER_EPS):
+        return True
+    if direction == "shrink" and abs(ref) > abs(sel) + _STEER_EPS:
+        return True
+    if direction == "grow" and abs(ref) + _STEER_EPS < abs(sel):
+        return True
+    return False
+
+
+def _mask_magnitude_check(
+    direction: str,
+    base_masks: tuple,
+    anchor_masks: tuple,
+    refined_masks: tuple,
+) -> tuple[list[str], list[str]]:
+    """Enforce no mask relocation/add/remove and monotonic tone shrink/grow for subtler/stronger."""
+    pairs, out = _pair_masks_for_drift(base_masks, anchor_masks, refined_masks)
+    base_by_id = {m.id: m for m in base_masks}
+    mag: list[str] = []
+    for a, r in pairs:
+        if type(a) is not type(r):
+            out.append(f"local_gradients.{a.id}.kind")
+            continue
+        bm = base_by_id.get(a.id)
+        for name in a.__dataclass_fields__:
+            if name == "id":
+                continue
+            if name in _STEER_MASK_TONE_FIELDS:
+                b_val = float(getattr(bm, name)) if bm is not None else 0.0
+                sel = float(getattr(a, name)) - b_val
+                ref = float(getattr(r, name)) - b_val
+                if _scalar_delta_violation(direction, sel, ref):
+                    mag.append(f"local_gradients.{a.id}.{name}")
+            elif not _steer_same(getattr(a, name), getattr(r, name)):
+                out.append(f"local_gradients.{a.id}.{name}")
+    return sorted(out), sorted(mag)
+
+
+def _keep_colors_mask_warmth_drift(
+    base_masks: tuple,
+    anchor_masks: tuple,
+    refined_masks: tuple,
+) -> list[str]:
+    """Flag warmth shifts on local masks when keep_colors steer is active."""
+    pairs, _ = _pair_masks_for_drift(base_masks, anchor_masks, refined_masks)
+    out: list[str] = []
+    paired_ref_ids = {r.id for _, r in pairs}
+    for a, r in pairs:
+        if abs(float(r.warmth) - float(a.warmth)) > _STEER_EPS:
+            out.append(f"local_gradients.{a.id}.warmth")
+    for r in refined_masks:
+        if r.id not in paired_ref_ids and abs(float(r.warmth)) > _STEER_EPS:
+            out.append(f"local_gradients.{r.id}.warmth")
+    return sorted(out)
+
+
+def _color_magnitude_violations(direction: str, base: EditValues, anchor: EditValues, refined: EditValues) -> list[str]:
+    """Check monotonic shrink/grow on Color Mixer and Color Grading numeric subfields."""
+    mag: list[str] = []
+    for key, b_band, a_band, r_band in zip(COLOR_KEYS, base.color_mixer.bands, anchor.color_mixer.bands, refined.color_mixer.bands):
+        for axis, bv, av, rv in zip(AXES, b_band, a_band, r_band):
+            if _scalar_delta_violation(direction, float(av) - float(bv), float(rv) - float(bv)):
+                mag.append(f"color_mixer.{key}.{axis}")
+    for zone in WHEEL_NAMES:
+        bw = getattr(base.color_grading, zone)
+        aw = getattr(anchor.color_grading, zone)
+        rw = getattr(refined.color_grading, zone)
+        for field_name in ("saturation", "luminance"):
+            bv = float(getattr(bw, field_name))
+            av = float(getattr(aw, field_name))
+            rv = float(getattr(rw, field_name))
+            if _scalar_delta_violation(direction, av - bv, rv - bv):
+                mag.append(f"color_grading.{zone}.{field_name}")
+    return sorted(mag)
+
+
+def build_candidate_refinement_context(
+    steer_id: str,
+    base: EditValues,
+    anchor: EditValues,
+    *,
+    trial_index: int | None = None,
+    candidate_score: float | None = None,
+    candidate_can_apply: bool | None = None,
+    selected_subset_only: bool = False,
+    target_labels: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Build bounded, path-free uncommitted candidate snapshot context for CoachRequest."""
+    if steer_id not in _STEER_INSTRUCTIONS:
+        raise ValueError(f"Unknown candidate steer: {steer_id}")
+    if not isinstance(base, EditValues) or not isinstance(anchor, EditValues):
+        raise ValueError("Candidate refinement context requires EditValues snapshots.")
+    roots = [n for n in EditValues.__dataclass_fields__ if n not in _STEER_IGNORED_ROOTS]
+    changed_params = [n for n in roots if not _steer_same(getattr(base, n), getattr(anchor, n))]
+    labels = [lbl for lbl in (_clean_steer_label(x) for x in target_labels) if lbl][:MAX_STEER_TARGETS]
+    score_val: float | None = None
+    if candidate_score is not None and not isinstance(candidate_score, bool):
+        fscore = float(candidate_score)
+        if math.isfinite(fscore):
+            score_val = round(max(0.0, min(100.0, fscore)), 2)
+    idx_val: int | None = None
+    if trial_index is not None and type(trial_index) is int and 1 <= trial_index <= 32:
+        idx_val = int(trial_index)
+    return {
+        "version": 1,
+        "kind": "candidate_refinement",
+        "steer_id": steer_id,
+        "trial_index": idx_val,
+        "candidate_score": score_val,
+        "candidate_can_apply": bool(candidate_can_apply) if candidate_can_apply is not None else None,
+        "selected_subset_only": bool(selected_subset_only),
+        "selected_targets": labels,
+        "changed_parameters": changed_params[:16],
+        "base_parameters": base.to_dict(),
+        "candidate_parameters": anchor.to_dict(),
+    }
+
+
+def candidate_style_drift(
+    steer_id: str,
+    base: EditValues,
+    anchor: EditValues,
+    refined: EditValues | None,
+) -> dict[str, Any]:
+    """Measure whether a refined proposal stayed inside the requested steer scope.
+
+    ``base`` is the edit the user had when steering, ``anchor`` is base + the selected
+    candidate, and ``refined`` is the later reply's proposal applied to the then-current
+    edit. Returns JSON-safe facts; ``within_scope`` is False when the refinement changed
+    roots outside the steer, moved magnitudes the wrong way, dropped the proposal, erased
+    the look back to baseline under ``subtler``, or widened/no-oped mask feather for ``tighter_mask``.
+    """
+    if steer_id not in _STEER_INSTRUCTIONS:
+        raise ValueError(f"Unknown candidate steer: {steer_id}")
+    report: dict[str, Any] = {
+        "steer": steer_id,
+        "has_proposal": refined is not None,
+        "changed": [],
+        "out_of_scope": [],
+        "magnitude_violations": [],
+        "within_scope": False,
+    }
+    if refined is None:
+        return report
+    roots = [n for n in EditValues.__dataclass_fields__ if n not in _STEER_IGNORED_ROOTS]
+    changed: list[str] = []
+    for n in roots:
+        if n == "local_gradients":
+            if not _masks_semantically_equal(base.local_gradients, anchor.local_gradients, refined.local_gradients):
+                changed.append(n)
+        elif not _steer_same(getattr(anchor, n), getattr(refined, n)):
+            changed.append(n)
+    scope = _STEER_SCOPE[steer_id]
+    out_of_scope = [n for n in changed if scope is not None and n not in scope]
+    magnitude: list[str] = []
+    direction = _STEER_MAGNITUDE.get(steer_id)
+    if direction is not None:
+        for name in _STEER_SCALARS:
+            b = float(getattr(base, name))
+            sel = float(getattr(anchor, name)) - b
+            ref = float(getattr(refined, name)) - b
+            if _scalar_delta_violation(direction, sel, ref):
+                magnitude.append(name)
+        for name in changed:
+            if name in _STEER_SCALARS:
+                continue
+            if name == "local_gradients":
+                base_eq_anchor = _masks_semantically_equal(base.local_gradients, base.local_gradients, anchor.local_gradients)
+            else:
+                base_eq_anchor = _steer_same(getattr(base, name), getattr(anchor, name))
+            if base_eq_anchor:
+                out_of_scope.append(name)
+        if "local_gradients" in changed and "local_gradients" not in out_of_scope:
+            m_oos, m_mag = _mask_magnitude_check(direction, base.local_gradients, anchor.local_gradients, refined.local_gradients)
+            out_of_scope.extend(m_oos)
+            magnitude.extend(m_mag)
+        if "color_mixer" in changed or "color_grading" in changed:
+            magnitude.extend(_color_magnitude_violations(direction, base, anchor, refined))
+        if direction == "shrink":
+            erased_to_base = all(
+                _masks_semantically_equal(base.local_gradients, base.local_gradients, refined.local_gradients)
+                if n == "local_gradients"
+                else _steer_same(getattr(base, n), getattr(refined, n))
+                for n in roots
+            )
+            if erased_to_base:
+                magnitude.append("erased_to_baseline")
+    if steer_id == "keep_colors" and "local_gradients" in changed:
+        out_of_scope.extend(_keep_colors_mask_warmth_drift(base.local_gradients, anchor.local_gradients, refined.local_gradients))
+    effective_feather_reduction = True
+    if steer_id == "tighter_mask" and "local_gradients" in changed:
+        out_of_scope.extend(_mask_field_drift(base.local_gradients, anchor.local_gradients, refined.local_gradients))
+        grown, effective_feather_reduction = _mask_feather_check(base.local_gradients, anchor.local_gradients, refined.local_gradients)
+        magnitude.extend(grown)
+    report["changed"] = changed
+    report["out_of_scope"] = out_of_scope
+    report["magnitude_violations"] = magnitude
+    report["within_scope"] = (
+        bool(changed)
+        and effective_feather_reduction
+        and not out_of_scope
+        and not magnitude
+    )
+    return report
+
+
+_STEER_ROOT_NAMES: dict[str, tuple[str, str]] = {
+    "exposure_ev": ("Exposure", "曝光"),
+    "raw_options": ("White balance", "白平衡"),
+    "contrast": ("Contrast", "对比度"),
+    "saturation": ("Saturation", "饱和度"),
+    "rgb_curve": ("RGB curve", "RGB 曲线"),
+    "highlights": ("Highlights", "高光"),
+    "shadows": ("Shadows", "阴影"),
+    "whites": ("Whites", "白色"),
+    "blacks": ("Blacks", "黑色"),
+    "vibrance": ("Vibrance", "自然饱和度"),
+    "composition": ("Crop & straighten", "裁剪与拉直"),
+    "color_mixer": ("Color Mixer", "混色器"),
+    "color_grading": ("Color Grading", "三色调色"),
+    "local_gradients": ("Local masks", "局部蒙版"),
+    "lens_corrections": ("Lens corrections", "镜头校正"),
+    "detail": ("Detail", "细节"),
+    "base_rendering": ("Base rendering", "基础显影"),
+    "spots": ("Spot removal", "污点修复"),
+}
+
+
+def _friendly_steer_token(token: str, zh: bool) -> str:
+    root = str(token or "").split(".", 1)[0]
+    pair = _STEER_ROOT_NAMES.get(root)
+    if pair is not None:
+        return pair[1 if zh else 0]
+    return root
+
+
+def format_refine_drift_notice(report: dict[str, Any], *, zh: bool = False) -> str:
+    """Format a concise bilingual summary of candidate steering scope adherence."""
+    steer_id = str(report.get("steer") or "")
+    steer_pair = CANDIDATE_STEER_LABELS.get(steer_id, (steer_id, steer_id))
+    steer_label = steer_pair[1 if zh else 0]
+    if not report.get("has_proposal"):
+        return (
+            f"微调核对（{steer_label}）：本轮回复未返回可应用的调整提案。"
+            if zh
+            else f"Refinement check ({steer_label}): reply did not return an executable edit proposal."
+        )
+    if report.get("within_scope"):
+        changed = list(dict.fromkeys(_friendly_steer_token(x, zh) for x in (report.get("changed") or ())))
+        changed_txt = ("、".join(changed) if zh else ", ".join(changed)) or ("目标参数" if zh else "target controls")
+        return (
+            f"微调核对（{steer_label}）：在范围内保持风格一致（仅更新：{changed_txt}）。"
+            if zh
+            else f"Refinement check ({steer_label}): stayed within scope (updated {changed_txt})."
+        )
+    issues: list[str] = []
+    oos = list(dict.fromkeys(_friendly_steer_token(x, zh) for x in (report.get("out_of_scope") or ())))
+    mag = list(dict.fromkeys(_friendly_steer_token(x, zh) for x in (report.get("magnitude_violations") or ())))
+    if oos:
+        issues.append(("超出范围：" + "、".join(oos)) if zh else ("outside scope: " + ", ".join(oos)))
+    if mag:
+        issues.append(("幅度/方向偏离：" + "、".join(mag)) if zh else ("magnitude/direction drift: " + ", ".join(mag)))
+    if not issues:
+        issues.append("与所选候选无变化" if zh else "no change from selected candidate")
+    sep = "；" if zh else "; "
+    return (
+        f"微调核对（{steer_label}）：检测到风格偏移（{sep.join(issues)}）。"
+        if zh
+        else f"Refinement check ({steer_label}): style drift detected ({sep.join(issues)})."
+    )

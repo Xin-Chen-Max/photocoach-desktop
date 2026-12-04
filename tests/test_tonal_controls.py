@@ -191,7 +191,7 @@ def test_legacy_project_migration_keeps_history_pixels_and_original_file(tmp_pat
     restored.set_parameter("shadows", .2)
     write_project(tmp_path/"v2.photocoach", snapshot_project(restored))
     assert sha256_file(old)==digest and data["schema_version"]==1
-    assert json.loads((tmp_path/"v2.photocoach").read_text())["schema_version"]==14
+    assert json.loads((tmp_path/"v2.photocoach").read_text())["schema_version"]==15
 
 
 def test_project_migration_is_strict_for_missing_tampered_or_wrong_version_data(tmp_path):

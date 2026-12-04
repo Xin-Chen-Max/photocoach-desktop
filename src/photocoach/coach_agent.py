@@ -6,8 +6,11 @@ verification policy; it never owns the editor, credentials, transport or files.
 from __future__ import annotations
 
 from concurrent.futures import CancelledError
+import copy
 from dataclasses import dataclass, field, replace
-from typing import Callable
+import math
+import re
+from typing import Any, Callable
 
 import numpy as np
 
@@ -19,6 +22,30 @@ from .state import EditValues
 REGIONS = ("whole", "top_left", "top_center", "top_right", "middle_left",
            "center", "middle_right", "bottom_left", "bottom_center", "bottom_right")
 METRICS = ("mean_luminance", "display_ceiling_fraction", "display_floor_fraction", "visual")
+MAX_TRIAL_CANDIDATES = 8
+_BACKTRACK_SCORE_MARGIN = 2.0
+_HARD_BLOCK_REASONS = frozenset({
+    "policy",
+    "render_error",
+    "no_visible_change",
+    "detail_requires_100pct",
+    "ca_requires_100pct",
+})
+_HIGHLIGHT_GOAL_RE = re.compile(
+    r"\b(?:highlights?|overexpos\w*|blow\w*|clip\w*|glare|darken|pull\s+back|protect)\b|"
+    r"压高光|高光|过曝|防溢出|压暗|保护高光",
+    re.I,
+)
+_LIFT_GOAL_RE = re.compile(
+    r"\b(?:brighten|lift|shadows?|underexpos\w*|dim|recover\s+shadow\w*)\b|"
+    r"提亮|阴影|欠曝|暗部",
+    re.I,
+)
+_REALISM_GOAL_RE = re.compile(
+    r"\b(?:halo\w*|silhouett\w*|sky|natural|clean|realis\w*|fringe\w*)\b|"
+    r"光晕|剪影|天空|自然|通透|色边|紫边",
+    re.I,
+)
 
 
 def region_label(region, zh=False):
@@ -194,6 +221,38 @@ class CheckResult:
 
 
 @dataclass(frozen=True)
+class TrialScore:
+    """Deterministic objective quality score for a rendered sandbox trial (never an aesthetic rating)."""
+
+    total: float
+    checks_score: float
+    clipping_penalty: float
+    halo_penalty: float
+    goal_alignment: float
+    passed_checks: int
+    total_checks: int
+    warnings_count: int
+    failed_checks_count: int
+    has_halo_bleed: bool = False
+    summary: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "total": float(self.total),
+            "checks_score": float(self.checks_score),
+            "clipping_penalty": float(self.clipping_penalty),
+            "halo_penalty": float(self.halo_penalty),
+            "goal_alignment": float(self.goal_alignment),
+            "passed_checks": int(self.passed_checks),
+            "total_checks": int(self.total_checks),
+            "warnings_count": int(self.warnings_count),
+            "failed_checks_count": int(self.failed_checks_count),
+            "has_halo_bleed": bool(self.has_halo_bleed),
+            "summary": str(self.summary),
+        }
+
+
+@dataclass(frozen=True)
 class AgentReport:
     status: str
     can_apply: bool = False
@@ -202,6 +261,7 @@ class AgentReport:
     trace: tuple[str, ...] = ("observe", "diagnose", "recommend")
     current_preview: np.ndarray | None = field(default=None, repr=False, compare=False)
     trial_preview: np.ndarray | None = field(default=None, repr=False, compare=False)
+    score: TrialScore | None = None
 
     def lines(self, zh=False):
         status = {"review": ("Trial rendered · Review before applying", "试调已生成 · 应用前请比较"),
@@ -221,8 +281,340 @@ class AgentReport:
                       "visual": ("Visual judgment required", "需要人工视觉判断"),
                       "unaligned": ("Geometry changed; regions cannot be compared", "几何已变化，区域不可直接比较")}
             lines.append(f"{check.expectation} · {labels[result.verdict][1 if zh else 0]}{values}")
+        if self.score is not None:
+            sc = self.score
+            lines.append(
+                (
+                    f"客观核验分：{sc.total:.1f}/100（核验 {sc.passed_checks}/{sc.total_checks}，"
+                    f"裁剪扣分 -{sc.clipping_penalty:.1f}，光晕扣分 -{sc.halo_penalty:.1f}；非审美评分）"
+                )
+                if zh
+                else (
+                    f"Technical check score: {sc.total:.1f}/100 (checks {sc.passed_checks}/{sc.total_checks}, "
+                    f"clipping -{sc.clipping_penalty:.1f}, halo -{sc.halo_penalty:.1f}; not an aesthetic rating)"
+                )
+            )
         lines.extend(n[1 if zh else 0] for n in self.notices)
         return tuple(lines)
+
+
+def _finite_float(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float, np.integer, np.floating)):
+        return None
+    try:
+        num = float(value)
+    except (OverflowError, TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def score_trial_candidate(
+    report: AgentReport,
+    metrics_delta: dict[str, Any] | None = None,
+    *,
+    plan: AgentPlan | None = None,
+    goal: str = "",
+    question: str = "",
+) -> TrialScore:
+    """Compute a deterministic [0, 100] technical check score separating valid vs blocked trials."""
+    delta = metrics_delta if isinstance(metrics_delta, dict) else {}
+    failed_checks = tuple(str(x) for x in (delta.get("failed_checks") or ()))
+    warnings = tuple(str(x) for x in (delta.get("warnings") or ()))
+    total_checks = len(report.checks)
+    observed_checks = sum(1 for c in report.checks if c.verdict == "observed")
+    visual_checks = sum(1 for c in report.checks if c.verdict == "visual")
+    passed_checks = observed_checks + visual_checks
+
+    if report.can_apply:
+        base_checks = 80.0 if observed_checks > 0 else 76.0
+        checks_score = base_checks + min(4.0, 2.0 * max(0, observed_checks - 1))
+    else:
+        ratio = (passed_checks / total_checks) if total_checks > 0 else 0.0
+        checks_score = max(0.0, 35.0 * ratio - 10.0 * len(failed_checks))
+        if any(code in _HARD_BLOCK_REASONS for code in failed_checks):
+            checks_score = min(checks_score, 10.0)
+
+    ceiling_delta = _finite_float(delta.get("ceiling_delta"))
+    floor_delta = _finite_float(delta.get("floor_delta"))
+    whole_luma_delta = _finite_float(delta.get("whole_luminance_delta"))
+
+    ceil_inc = max(0.0, ceiling_delta) if ceiling_delta is not None else 0.0
+    floor_inc = max(0.0, floor_delta) if floor_delta is not None else 0.0
+    clip_warns = sum(
+        1 for w in warnings if "display ceiling" in w.lower() or "display black" in w.lower()
+    )
+    clipping_penalty = min(25.0, (ceil_inc + floor_inc) * 180.0 + 4.0 * clip_warns)
+
+    has_halo_bleed = any("halo_bleed" in w for w in warnings)
+    halo_penalty = 18.0 if has_halo_bleed else 0.0
+    for w in warnings:
+        if "< 0.20x0.16" in w:
+            halo_penalty += 6.0
+        if "feather is below 0.45" in w:
+            halo_penalty += 6.0
+        if "no local shadow lift" in w:
+            halo_penalty += 4.0
+    halo_penalty = min(25.0, halo_penalty)
+
+    goal_alignment = 4.0 if (report.can_apply and not warnings) else 0.0
+    intent = f"{goal or ''} {question or ''} {getattr(plan, 'objective', '') or ''}".strip()
+    if intent:
+        if _HIGHLIGHT_GOAL_RE.search(intent) and ceiling_delta is not None:
+            if ceiling_delta < -0.002:
+                goal_alignment += 5.0
+            elif ceiling_delta <= 0.005:
+                goal_alignment += 2.5
+            elif ceiling_delta > 0.01:
+                goal_alignment -= 5.0
+        if _LIFT_GOAL_RE.search(intent) and whole_luma_delta is not None:
+            if whole_luma_delta > 0.005 and (floor_delta is None or floor_delta <= 0.005):
+                goal_alignment += 4.0
+            elif whole_luma_delta < -0.005:
+                goal_alignment -= 4.0
+        if _REALISM_GOAL_RE.search(intent):
+            if has_halo_bleed:
+                goal_alignment -= 4.0
+            elif report.can_apply and not warnings:
+                goal_alignment += 3.0
+    goal_alignment = max(-10.0, min(16.0, goal_alignment))
+
+    raw = checks_score - clipping_penalty - halo_penalty + goal_alignment
+    if report.can_apply:
+        total = max(50.0, min(100.0, raw))
+    else:
+        total = max(0.0, min(45.0, raw))
+
+    total = round(total, 2)
+    checks_score = round(checks_score, 2)
+    clipping_penalty = round(clipping_penalty, 2)
+    halo_penalty = round(halo_penalty, 2)
+    goal_alignment = round(goal_alignment, 2)
+    summary = (
+        f"score {total:.1f}/100 (checks {passed_checks}/{total_checks}, "
+        f"clip -{clipping_penalty:.1f}, halo -{halo_penalty:.1f}, align {goal_alignment:+.1f})"
+    )
+    return TrialScore(
+        total=total,
+        checks_score=checks_score,
+        clipping_penalty=clipping_penalty,
+        halo_penalty=halo_penalty,
+        goal_alignment=goal_alignment,
+        passed_checks=passed_checks,
+        total_checks=total_checks,
+        warnings_count=len(warnings),
+        failed_checks_count=len(failed_checks),
+        has_halo_bleed=has_halo_bleed,
+        summary=summary,
+    )
+
+
+@dataclass(frozen=True)
+class TrialCandidate:
+    """One bounded sandbox trial candidate stored in the per-run TrialLedger."""
+
+    trial_index: int
+    actions: tuple[Any, ...]
+    plan: AgentPlan
+    report: AgentReport
+    metrics_delta: dict[str, Any]
+    score: TrialScore
+    action_label: str = ""
+    rendered: bool = True
+
+    @property
+    def can_apply(self) -> bool:
+        return bool(self.report.can_apply)
+
+    def summary_dict(self) -> dict[str, Any]:
+        return {
+            "trial_index": int(self.trial_index),
+            "can_apply": bool(self.report.can_apply),
+            "status": str(self.report.status),
+            "rendered": bool(self.rendered),
+            "action_label": str(self.action_label),
+            "score": self.score.to_dict(),
+            "failed_checks": list(self.metrics_delta.get("failed_checks", ())),
+            "warnings_count": len(self.metrics_delta.get("warnings", ())),
+        }
+
+
+def compare_trial_candidates(
+    current: TrialCandidate,
+    previous: TrialCandidate | None,
+    best: TrialCandidate | None,
+) -> dict[str, Any]:
+    """Emit structured comparative reflexion between Trial #k, Trial #k-1, and the best valid trial."""
+    if previous is None:
+        is_best = best is not None and best.trial_index == current.trial_index
+        should_backtrack = bool(best is not None and best.can_apply and not current.can_apply)
+        return {
+            "comparison_label": f"Trial #{current.trial_index} (initial)",
+            "current_trial_index": int(current.trial_index),
+            "previous_trial_index": None,
+            "current_score": float(current.score.total),
+            "previous_score": None,
+            "score_delta": None,
+            "clipping_penalty_delta": None,
+            "halo_penalty_delta": None,
+            "checks_passed_delta": None,
+            "trend": "initial",
+            "best_trial_index": int(best.trial_index) if best is not None else None,
+            "best_score": float(best.score.total) if best is not None else None,
+            "is_best": bool(is_best),
+            "should_backtrack": should_backtrack,
+            "summary": (
+                f"Trial #{current.trial_index} initial score {current.score.total:.1f}/100 "
+                f"({'valid' if current.can_apply else 'blocked'})."
+            ),
+        }
+
+    score_delta = round(current.score.total - previous.score.total, 2)
+    clip_delta = round(current.score.clipping_penalty - previous.score.clipping_penalty, 2)
+    halo_delta = round(current.score.halo_penalty - previous.score.halo_penalty, 2)
+    checks_delta = int(current.score.passed_checks - previous.score.passed_checks)
+    if not current.can_apply and previous.can_apply:
+        trend = "regressed"
+    elif current.can_apply and not previous.can_apply:
+        trend = "improved"
+    elif score_delta >= 0.5:
+        trend = "improved"
+    elif score_delta <= -0.5:
+        trend = "regressed"
+    else:
+        trend = "unchanged"
+
+    is_best = best is not None and best.trial_index == current.trial_index
+    should_backtrack = bool(
+        best is not None
+        and best.can_apply
+        and best.trial_index != current.trial_index
+        and ((not current.can_apply) or (best.score.total >= current.score.total + _BACKTRACK_SCORE_MARGIN))
+    )
+    label = f"Trial #{current.trial_index} vs #{previous.trial_index}"
+    if should_backtrack and best is not None:
+        summary = (
+            f"{label}: {trend} ({score_delta:+.1f} pts -> {current.score.total:.1f}/100; "
+            f"Trial #{best.trial_index} remains stronger at {best.score.total:.1f}/100 — "
+            f"repair or backtrack to Trial #{best.trial_index})."
+        )
+    else:
+        summary = (
+            f"{label}: {trend} ({score_delta:+.1f} pts -> {current.score.total:.1f}/100; "
+            f"clip {clip_delta:+.1f}, halo {halo_delta:+.1f})."
+        )
+    return {
+        "comparison_label": label,
+        "current_trial_index": int(current.trial_index),
+        "previous_trial_index": int(previous.trial_index),
+        "current_score": float(current.score.total),
+        "previous_score": float(previous.score.total),
+        "score_delta": score_delta,
+        "clipping_penalty_delta": clip_delta,
+        "halo_penalty_delta": halo_delta,
+        "checks_passed_delta": checks_delta,
+        "trend": trend,
+        "best_trial_index": int(best.trial_index) if best is not None else None,
+        "best_score": float(best.score.total) if best is not None else None,
+        "is_best": bool(is_best),
+        "should_backtrack": should_backtrack,
+        "summary": summary,
+    }
+
+
+class TrialLedger:
+    """Bounded per-run ledger tracking scored sandbox trials and best valid candidate."""
+
+    def __init__(self, max_candidates: int = MAX_TRIAL_CANDIDATES) -> None:
+        if type(max_candidates) is not int or not 1 <= max_candidates <= 32:
+            raise ValueError("max_candidates must be between 1 and 32.")
+        self.max_candidates = max_candidates
+        self._candidates: list[TrialCandidate] = []
+        self._best: TrialCandidate | None = None
+
+    def __len__(self) -> int:
+        return len(self._candidates)
+
+    @property
+    def candidates(self) -> tuple[TrialCandidate, ...]:
+        return tuple(self._candidates)
+
+    def best(self) -> TrialCandidate | None:
+        return self._best
+
+    def latest(self) -> TrialCandidate | None:
+        return self._candidates[-1] if self._candidates else None
+
+    def rendered_candidates(self) -> tuple[TrialCandidate, ...]:
+        return tuple(
+            sorted(
+                (c for c in self._candidates if c.report.trial_preview is not None),
+                key=lambda c: c.trial_index,
+            )
+        )
+
+    def record(self, candidate: TrialCandidate) -> dict[str, Any]:
+        stored = replace(candidate, metrics_delta=copy.deepcopy(candidate.metrics_delta))
+        prev = self._candidates[-1] if self._candidates else None
+        self._candidates.append(stored)
+        if stored.can_apply:
+            # Ties (>=) prefer the newer valid trial so progressive full-retouch passes advance cleanly.
+            if self._best is None or stored.score.total >= self._best.score.total:
+                self._best = stored
+        while len(self._candidates) > self.max_candidates:
+            evict_idx = self._select_eviction_index()
+            if evict_idx is None:
+                break
+            self._candidates.pop(evict_idx)
+        return compare_trial_candidates(stored, prev, self._best)
+
+    def _select_eviction_index(self) -> int | None:
+        latest_idx = len(self._candidates) - 1
+        best_trial_id = self._best.trial_index if self._best is not None else None
+        victims = [
+            (
+                1 if cand.can_apply else 0,
+                cand.score.total,
+                cand.trial_index,
+                idx,
+            )
+            for idx, cand in enumerate(self._candidates)
+            if idx != latest_idx and cand.trial_index != best_trial_id
+        ]
+        if not victims:
+            return None
+        victims.sort()
+        return victims[0][3]
+
+    def find_matching(
+        self,
+        sig_fn: Callable[[tuple[Any, ...]], Any],
+        actions: tuple[Any, ...],
+        plan: AgentPlan,
+        *,
+        allow_stale_blocked: bool = False,
+    ) -> TrialCandidate | None:
+        sig = sig_fn(actions)
+        ordered: list[TrialCandidate] = []
+        if self._best is not None:
+            ordered.append(self._best)
+        ordered.extend(reversed(self._candidates))
+        seen: set[int] = set()
+        for cand in ordered:
+            if id(cand) in seen:
+                continue
+            seen.add(id(cand))
+            if (not cand.can_apply) and not allow_stale_blocked:
+                continue
+            if (
+                sig_fn(cand.actions) == sig
+                and cand.plan.decision == plan.decision
+                and cand.plan.checks == plan.checks
+            ):
+                return cand
+        return None
+
+    def to_summary_list(self) -> list[dict[str, Any]]:
+        return [cand.summary_dict() for cand in self._candidates]
 
 
 def _cancelled(cancel):
@@ -231,9 +623,15 @@ def _cancelled(cancel):
 
 
 def evaluate_trial_candidate(request, plan: AgentPlan, actions, render: Callable[[EditValues], np.ndarray],
-                             *, cancel=None, allow_detail: bool = False) -> tuple[AgentReport, dict]:
+                             *, cancel=None, allow_detail: bool = False,
+                             allow_ca: bool | None = None) -> tuple[AgentReport, dict]:
     """Render and measure one candidate transaction without mutating StateStore."""
     _cancelled(cancel)
+    def _blocked_report(rep: AgentReport, delta_doc: dict[str, Any]) -> tuple[AgentReport, dict[str, Any]]:
+        sc = score_trial_candidate(rep, delta_doc, plan=plan, goal=request.goal, question=getattr(request, "question", ""))
+        return replace(rep, score=sc), delta_doc
+
+    ca_allowed = allow_detail if allow_ca is None else allow_ca
     if not actions:
         report = AgentReport("no_edit", trace=("observe", "diagnose", plan.decision))
         return report, {"can_apply": False, "failed_checks": [], "warnings": [], "reason": "no_edit"}
@@ -241,19 +639,37 @@ def evaluate_trial_candidate(request, plan: AgentPlan, actions, render: Callable
     if notice or len(actions) != 1:
         msg_en = notice or "Only one trial transaction is supported."
         report = AgentReport("blocked", notices=((msg_en, "本轮需补充依据或缩减为一组可撤销的试调。"),))
-        return report, {"can_apply": False, "failed_checks": ["policy"], "warnings": [msg_en], "reason": msg_en}
+        return _blocked_report(report, {"can_apply": False, "failed_checks": ["policy"], "warnings": [msg_en], "reason": msg_en})
     baseline = EditValues.from_dict(request.parameters)
     action, = actions
     changes = action.changes or ((action.parameter, action.new_value),)
     candidate = replace(baseline, **dict(changes))
     detail_changed = candidate.detail != baseline.detail
-    if detail_changed and not allow_detail:
-        msg_en = "Inspect Detail at 100%. These reduced previews cannot verify sharpening or noise reduction."
-        report = AgentReport("blocked", notices=((
-            msg_en,
-            "请在 100% 视图检查细节。缩略预览不能验证锐化或降噪效果。"),))
-        return report, {"can_apply": False, "failed_checks": ["detail_requires_100pct"],
-                        "warnings": [msg_en], "reason": msg_en}
+    ca_changed = (
+        candidate.lens_corrections.ca_red != baseline.lens_corrections.ca_red
+        or candidate.lens_corrections.ca_blue != baseline.lens_corrections.ca_blue
+    )
+    detail_blocked = detail_changed and not allow_detail
+    ca_blocked = ca_changed and not ca_allowed
+    if detail_blocked or ca_blocked:
+        if detail_blocked and ca_blocked:
+            msg_en = (
+                "Inspect Detail and high-contrast corners at 100%. These reduced previews "
+                "cannot verify sharpening, noise reduction, or lateral chromatic aberration."
+            )
+            msg_zh = "请在 100% 视图检查细节与高反差边角。缩略预览不能验证锐化、降噪或横向色差效果。"
+            failed_gate = ["detail_requires_100pct", "ca_requires_100pct"]
+        elif detail_blocked:
+            msg_en = "Inspect Detail at 100%. These reduced previews cannot verify sharpening or noise reduction."
+            msg_zh = "请在 100% 视图检查细节。缩略预览不能验证锐化或降噪效果。"
+            failed_gate = ["detail_requires_100pct"]
+        else:
+            msg_en = "Inspect high-contrast corners at 100%. These reduced previews cannot verify lateral chromatic aberration."
+            msg_zh = "请在 100% 视图检查高反差边角。缩略预览不能验证横向色差校正效果。"
+            failed_gate = ["ca_requires_100pct"]
+        report = AgentReport("blocked", notices=((msg_en, msg_zh),))
+        return _blocked_report(report, {"can_apply": False, "failed_checks": failed_gate,
+                                        "warnings": [msg_en], "reason": msg_en})
     trace = ("observe", "diagnose", "recommend", "render_trial", "verify", "await_user")
     try:
         before = np.array(_pixels(render(baseline)), copy=True)
@@ -267,7 +683,7 @@ def evaluate_trial_candidate(request, plan: AgentPlan, actions, render: Callable
         report = AgentReport("blocked", trace=trace[:4], notices=((
             msg_en,
             "无法生成试调。本轮未修改照片；请手动检查或重新分析。"),))
-        return report, {"can_apply": False, "failed_checks": ["render_error"], "warnings": [msg_en], "reason": msg_en}
+        return _blocked_report(report, {"can_apply": False, "failed_checks": ["render_error"], "warnings": [msg_en], "reason": msg_en})
     for pixels in (before, after):
         pixels.setflags(write=False)
     same_geometry = before.shape == after.shape and _aligned(baseline, candidate)
@@ -294,6 +710,9 @@ def evaluate_trial_candidate(request, plan: AgentPlan, actions, render: Callable
     if detail_changed and allow_detail:
         notices.append(("Detail change tested after 100% crop inspection; confirm texture and noise in the native crop.",
                         "已在 100% 原生裁剪核验后生成细节试调；请结合细节缩略图复核纹理与噪点。"))
+    if ca_changed and ca_allowed:
+        notices.append(("Lateral CA tested after 100% crop inspection; confirm high-contrast corner fringes in the native crop.",
+                        "已在 100% 原生裁剪核验后生成横向色差试调；请结合边角原生裁剪复核紫边/彩边。"))
     failed = any(r.verdict in ("failed", "unaligned") for r in results)
     warnings: list[str] = []
     if before.shape == after.shape and np.array_equal(before, after):
@@ -359,8 +778,6 @@ def evaluate_trial_candidate(request, plan: AgentPlan, actions, render: Callable
     whole_luma_delta = (right["whole"]["mean_luminance"] - left["whole"]["mean_luminance"]) if same_geometry else None
     ceiling_delta = (right["whole"]["display_ceiling_fraction"] - left["whole"]["display_ceiling_fraction"]) if same_geometry else None
     floor_delta = (right["whole"]["display_floor_fraction"] - left["whole"]["display_floor_fraction"]) if same_geometry else None
-    report = AgentReport("blocked" if failed else "review", not failed,
-                         tuple(results), tuple(notices), trace, before, after)
     metrics_delta = {
         "can_apply": not failed,
         "same_geometry": same_geometry,
@@ -370,6 +787,17 @@ def evaluate_trial_candidate(request, plan: AgentPlan, actions, render: Callable
         "failed_checks": failed_checks,
         "warnings": warnings,
     }
+    prelim_report = AgentReport("blocked" if failed else "review", not failed,
+                                tuple(results), tuple(notices), trace, before, after)
+    trial_score = score_trial_candidate(
+        prelim_report,
+        metrics_delta,
+        plan=plan,
+        goal=request.goal,
+        question=getattr(request, "question", ""),
+    )
+    report = replace(prelim_report, score=trial_score)
+    metrics_delta["score"] = trial_score.to_dict()
     return report, metrics_delta
 
 
@@ -415,10 +843,19 @@ def _detect_radial_halo_bleed(
     )
 
 
-def build_reflexion_prompt_summary(report: AgentReport, metrics_delta: dict) -> dict:
-    """Summarize trial check outcomes and visual self-critique prompts for the agent loop."""
+def build_reflexion_prompt_summary(
+    report: AgentReport,
+    metrics_delta: dict,
+    *,
+    score: TrialScore | None = None,
+    comparison: dict[str, Any] | None = None,
+) -> dict:
+    """Summarize trial check outcomes, objective score, and comparative reflexion for the agent loop."""
     reasons = list(metrics_delta.get("failed_checks", [])) + list(metrics_delta.get("warnings", []))
-    needs_repair = (not report.can_apply) or bool(metrics_delta.get("warnings"))
+    should_backtrack = bool(comparison and comparison.get("should_backtrack"))
+    needs_repair = (not report.can_apply) or bool(metrics_delta.get("warnings")) or should_backtrack
+    if should_backtrack and "regressed_vs_best" not in reasons:
+        reasons.append("regressed_vs_best")
     if not report.can_apply:
         instruction = (
             "Trial checks FAILED (" + (", ".join(reasons) or "policy check failed") + "). "
@@ -438,7 +875,15 @@ def build_reflexion_prompt_summary(report: AgentReport, metrics_delta: dict) -> 
             'workflow.decision="recommend" and copy the EXACT verified actions array into top-level "actions" '
             '(leaving "actions" empty or setting decision="inspect" disables the user\'s Apply button).'
         )
-    return {"needs_repair": needs_repair, "reasons": reasons, "instruction": instruction}
+    if comparison and comparison.get("summary"):
+        instruction = f"{comparison['summary']} {instruction}"
+    out: dict[str, Any] = {"needs_repair": needs_repair, "reasons": reasons, "instruction": instruction}
+    eff_score = score or report.score
+    if eff_score is not None:
+        out["score"] = eff_score.to_dict()
+    if comparison is not None:
+        out["comparison"] = dict(comparison)
+    return out
 
 
 def check_trial(request, feedback, render: Callable[[EditValues], np.ndarray], *, cancel=None):

@@ -268,3 +268,400 @@ def test_create_mask_supports_legacy_and_extended_range_edge_schema():
     assert action_edit.new_value[0].luma_max == 0.28
     assert abs(action_edit.new_value[0].luma_feather - 0.06) < 1e-6
 
+
+def test_coach_action_items_grouping_and_selective_subset_composition():
+    from photocoach.coach_actions import (
+        MaskCapacityError,
+        apply_action_subset,
+        compose_action_subset,
+        extract_action_items,
+        group_action_items,
+    )
+    from photocoach.composition import Composition
+    from photocoach.spots import SpotRemoval
+
+    existing_mask = RadialGradient("g-exist", "Existing", (0.1, 0.1), (0.4, 0.4), exposure_ev=0.1)
+    existing_spot = SpotRemoval("s-exist", (0.3, 0.3), (0.5, 0.3))
+    baseline = EditValues(
+        composition=Composition((0.05, 0.05, 0.95, 0.95), angle=1.5),
+        spots=(existing_spot,),
+        local_gradients=(existing_mask,),
+        goal="Keep crisp natural separation",
+    )
+    proposal = [
+        {"operation": "add", "parameter": "exposure_ev", "value": 0.45},
+        {"operation": "set_curve", "points": [[0.0, 0.0], [0.25, 0.28], [1.0, 1.0]]},
+        {"operation": "set", "parameter": "vibrance", "value": 0.18},
+        {"operation": "set", "parameter": "color_mixer.blue.saturation", "value": -18.0},
+        {"operation": "set", "parameter": "color_mixer.orange.lightness", "value": 12.0},
+        {"operation": "set", "parameter": "color_grading.shadows.hue", "value": 215.0},
+        {"operation": "set", "parameter": "color_grading.shadows.saturation", "value": 0.22},
+        mask_action(),
+        {
+            "operation": "create_mask",
+            "kind": "linear",
+            "name": "Sky Trim",
+            "start": [0.5, 0.05],
+            "end": [0.5, 0.45],
+            "exposure_ev": -0.35,
+            "warmth": -0.1,
+            "highlights": -0.25,
+            "shadows": 0.0,
+            "inverted": False,
+            "angle": 0.0,
+            "feather": 0.0,
+        },
+        {"operation": "set", "parameter": "detail.sharpening", "value": 42.0},
+        {"operation": "set", "parameter": "detail.luminance_nr", "value": 16.0},
+        {"operation": "set", "parameter": "lens_corrections.ca_red", "value": 24.0},
+        {"operation": "set", "parameter": "lens_corrections.vignetting_ev", "value": -0.25},
+        {"operation": "set", "parameter": f"local_gradients.{existing_mask.id}.warmth", "value": 0.25},
+    ]
+    full_action, = resolve_actions(proposal, baseline, size=(1200, 800))
+    items = extract_action_items(full_action, baseline)
+    assert len(items) == len(proposal)
+    grouped = group_action_items(items)
+    assert [g for g, _ in grouped] == ["light", "color", "local_masks", "lens_detail"]
+
+    # Selecting all items matches the original action bit-exactly.
+    recomposed_all = compose_action_subset(full_action, [it.id for it in items], baseline)
+    assert recomposed_all == full_action
+
+    # Partial subset mutates ONLY selected leaf fields and preserves unchecked fields/geometry/spots/goal.
+    wanted_paths = {
+        "exposure_ev",
+        "color_mixer.blue.saturation",
+        "color_grading.shadows.saturation",
+        "detail.sharpening",
+        f"local_gradients.{existing_mask.id}.warmth",
+    }
+    first_new_mask = next(it for it in items if it.kind == "append_mask")
+    selected_ids = [it.id for it in items if it.path in wanted_paths or it.id == first_new_mask.id]
+    subset_action = compose_action_subset(full_action, selected_ids, baseline)
+    assert subset_action is not None and subset_action != full_action
+    applied = apply_action_subset(baseline, full_action, selected_ids)
+
+    assert applied.exposure_ev == pytest.approx(0.45)
+    assert applied.rgb_curve == baseline.rgb_curve
+    assert applied.vibrance == baseline.vibrance
+    assert applied.color_mixer.bands[5][1] == pytest.approx(-18.0)  # blue saturation
+    assert applied.color_mixer.bands[1][2] == pytest.approx(0.0)    # orange lightness untouched
+    assert applied.color_grading.shadows.hue == pytest.approx(0.0)  # hue untouched
+    assert applied.color_grading.shadows.saturation == pytest.approx(0.22)
+    assert applied.detail.sharpening == pytest.approx(42.0)
+    assert applied.detail.luminance_nr == pytest.approx(0.0)        # unchecked detail field untouched
+    assert applied.lens_corrections == baseline.lens_corrections
+    assert len(applied.local_gradients) == 2
+    assert applied.local_gradients[0].warmth == pytest.approx(0.25)
+    assert applied.local_gradients[1] == first_new_mask.target_value
+    assert applied.composition == baseline.composition
+    assert applied.spots == baseline.spots
+    assert applied.goal == baseline.goal
+    assert applied.base_rendering == baseline.base_rendering
+
+    # Empty & no-op subsets return None; unknown IDs raise ValueError; mask capacity enforces 4-mask max.
+    assert compose_action_subset(full_action, [], baseline) is None
+    assert apply_action_subset(baseline, full_action, []) == baseline
+    noop_action, = resolve_actions([{"operation": "set", "parameter": "exposure_ev", "value": 0.45}], baseline)
+    assert compose_action_subset(noop_action, [noop_action.items[0].id], replace(baseline, exposure_ev=0.45)) is None
+    with pytest.raises(ValueError, match="Unknown coach action item"):
+        compose_action_subset(full_action, ["bad:id"], baseline)
+    full_masks_base = replace(
+        baseline,
+        local_gradients=tuple(LinearGradient(f"m{i}", f"Mask {i}", (0.1, 0.1), (0.9, 0.9)) for i in range(4)),
+    )
+    with pytest.raises(MaskCapacityError):
+        compose_action_subset(full_action, [first_new_mask.id], full_masks_base)
+
+    # Lighting recipes also decompose cleanly into selectable items.
+    beam_action = make_lighting_action("mountain_beam", EditValues())
+    beam_items = extract_action_items(beam_action, EditValues())
+    assert {g for g, _ in group_action_items(beam_items)} == {"light", "color", "local_masks"}
+    beam_masks_only = [it.id for it in beam_items if it.group == "local_masks"]
+    masks_only_vals = apply_action_subset(EditValues(), beam_action, beam_masks_only)
+    assert masks_only_vals.exposure_ev == 0.0 and len(masks_only_vals.local_gradients) == 2
+
+    # StateStore.apply_changes rolls back cleanly on invalid parameter mid-transaction.
+    store = StateStore()
+    store.activate(Path("synthetic-rollback.ARW"), "photo-rb")
+    before_rev = store.current.revision
+    with pytest.raises(ValueError, match="Unknown editing parameter"):
+        store.apply_changes([("exposure_ev", 0.5), ("nonexistent_field", 1.0)], primary_parameter="exposure_ev")
+    assert not store.gesture_active
+    assert store.current.revision == before_rev
+    assert store.current.exposure_ev == 0.0
+    assert store.undo_stack == []
+
+    # Legacy dotted parameter CoachAction and reordered+appended local_gradients preserve bit-exact semantics.
+    from photocoach.coach_actions import CoachAction
+
+    legacy_dotted = CoachAction(
+        "legacy-dot",
+        "detail.sharpening -> 30 · color_mixer.blue.saturation -> -12",
+        "detail.sharpening",
+        30.0,
+        changes=(("detail.sharpening", 30.0), ("color_mixer.blue.saturation", -12.0)),
+    )
+    dotted_items = extract_action_items(legacy_dotted, baseline)
+    assert [it.kind for it in dotted_items] == ["set_subparam", "set_subparam"]
+    dotted_subset = compose_action_subset(legacy_dotted, [dotted_items[0].id], baseline)
+    assert dotted_subset is not None
+    dotted_vals = apply_action_subset(baseline, legacy_dotted, [dotted_items[0].id])
+    assert dotted_vals.detail.sharpening == pytest.approx(30.0)
+    assert dotted_vals.color_mixer.bands[5][1] == baseline.color_mixer.bands[5][1]
+
+    g1 = LinearGradient("g1", "One", (0.1, 0.1), (0.5, 0.5))
+    g2 = LinearGradient("g2", "Two", (0.2, 0.2), (0.8, 0.8))
+    g3 = LinearGradient("g3", "Three", (0.3, 0.3), (0.9, 0.9))
+    base_two = replace(baseline, local_gradients=(g1, g2))
+    reordered = CoachAction(
+        "legacy-reorder",
+        "Reorder and add mask",
+        "local_gradients",
+        (g2, g1, g3),
+        changes=(("local_gradients", (g2, g1, g3)),),
+    )
+    reorder_items = extract_action_items(reordered, base_two)
+    assert len(reorder_items) == 1 and reorder_items[0].kind == "set_field"
+    assert [g.id for g in apply_action_subset(base_two, reordered, [reorder_items[0].id]).local_gradients] == ["g2", "g1", "g3"]
+
+    # Mask capacity boundary: 3 existing + 1 selected succeeds; 3 existing + 2 selected raises MaskCapacityError.
+    three_masks_base = replace(
+        baseline,
+        local_gradients=tuple(LinearGradient(f"b{i}", f"Base {i}", (0.1, 0.1), (0.9, 0.9)) for i in range(3)),
+    )
+    two_new_masks_action, = resolve_actions(
+        [
+            mask_action(),
+            {
+                "operation": "create_mask",
+                "kind": "linear",
+                "name": "Top Sky",
+                "start": [0.5, 0.1],
+                "end": [0.5, 0.5],
+                "exposure_ev": -0.3,
+                "warmth": 0.0,
+                "highlights": -0.1,
+                "shadows": 0.0,
+                "inverted": False,
+                "angle": 0.0,
+                "feather": 0.0,
+            },
+        ],
+        EditValues(),
+    )
+    two_new_items = extract_action_items(two_new_masks_action, three_masks_base)
+    assert len(apply_action_subset(three_masks_base, two_new_masks_action, [two_new_items[0].id]).local_gradients) == 4
+    with pytest.raises(MaskCapacityError):
+        compose_action_subset(two_new_masks_action, [it.id for it in two_new_items], three_masks_base)
+    with pytest.raises(ValueError):
+        compose_action_subset(full_action, "not-a-sequence", baseline)
+
+
+
+
+
+def test_round35_candidate_steering_and_style_drift():
+    from photocoach.coach import validate_candidate_refinement_context
+    from photocoach.coach_actions import (
+        CANDIDATE_STEER_LABELS,
+        CANDIDATE_STEER_ORDER,
+        build_candidate_refinement_context,
+        build_candidate_steering_question,
+        candidate_steer_available,
+        candidate_style_drift,
+        extract_action_items,
+        format_refine_drift_notice,
+        values_after_action,
+    )
+    from photocoach.gradients import RadialGradient
+
+    assert CANDIDATE_STEER_ORDER == ("subtler", "stronger", "protect_highlights", "tighter_mask", "keep_colors")
+    assert set(CANDIDATE_STEER_LABELS) == set(CANDIDATE_STEER_ORDER)
+
+    base = EditValues(base_rendering="natural_v1")
+    light_act, = resolve_actions([
+        {"operation": "set", "parameter": "exposure_ev", "value": 0.30},
+        {"operation": "set", "parameter": "highlights", "value": -0.20},
+        {"operation": "set", "parameter": "vibrance", "value": 0.25},
+    ], base)
+    light_items = extract_action_items(light_act, base)
+    assert candidate_steer_available("protect_highlights", light_items) is True
+    assert candidate_steer_available("tighter_mask", light_items) is False
+    assert candidate_steer_available("unknown_steer", light_items) is False
+
+    mask_act, = resolve_actions([
+        {"operation": "set", "parameter": "contrast", "value": 0.12},
+        {
+            "operation": "create_mask", "kind": "radial", "name": "Subject Key",
+            "start": [0.25, 0.25], "end": [0.75, 0.75],
+            "exposure_ev": 0.35, "highlights": 0.0, "shadows": 0.0, "warmth": 0.0,
+            "inverted": False, "angle": 0.0, "feather": 0.75,
+            "luma_min": 0.0, "luma_max": 0.70, "luma_feather": 0.12, "edge_aware": True,
+        },
+    ], base)
+    mask_items = extract_action_items(mask_act, base)
+    assert candidate_steer_available("tighter_mask", mask_items) is True
+
+    # Bounded EN/ZH steering prompts with truncation
+    long_targets = [f"Target {i} " + ("x" * 90) for i in range(8)]
+    q_en = build_candidate_steering_question(
+        "protect_highlights", trial_index=2, score=88.5, can_apply=True, target_labels=long_targets, lang="en"
+    )
+    q_zh = build_candidate_steering_question(
+        "protect_highlights", trial_index=2, score=88.5, can_apply=True, target_labels=long_targets, lang="zh"
+    )
+    assert len(q_en) <= 2000 and "Refine Trial 2 (88.5/100, valid)" in q_en and "(+2 more)" in q_en
+    assert len(q_zh) <= 2000 and "继续微调试调 2（88.5/100，通过核验）" in q_zh and "另有 2 项" in q_zh
+    with pytest.raises(ValueError, match="Unknown candidate steer"):
+        build_candidate_steering_question("bad_steer")
+
+    # Context builder + strict schema/security validator
+    anchor_light = values_after_action(base, light_act)
+    assert anchor_light is not None
+    ctx = build_candidate_refinement_context(
+        "protect_highlights", base, anchor_light,
+        trial_index=2, candidate_score=88.5, candidate_can_apply=True,
+        selected_subset_only=False, target_labels=("Exposure +0.30 EV", "Highlights -0.20"),
+    )
+    validated = validate_candidate_refinement_context(ctx)
+    assert validated == ctx and validated is not ctx
+    assert validate_candidate_refinement_context(None) is None
+    with pytest.raises(ValueError):
+        validate_candidate_refinement_context({**ctx, "steer_id": "invalid"})
+    with pytest.raises(ValueError):
+        validate_candidate_refinement_context({**ctx, "candidate_score": float("nan")})
+    with pytest.raises(ValueError):
+        validate_candidate_refinement_context({**ctx, "base_parameters": {**ctx["base_parameters"], "photo_id": "leak"}})
+
+    # Style-drift verification across protect_highlights, subtler, stronger, keep_colors, and tighter_mask (fresh UUIDs)
+    good_hl = replace(anchor_light, highlights=-0.42, whites=-0.15)
+    dr_ok = candidate_style_drift("protect_highlights", base, anchor_light, good_hl)
+    assert dr_ok["within_scope"] is True and dr_ok["out_of_scope"] == [] and set(dr_ok["changed"]) == {"highlights", "whites"}
+    bad_hl = replace(anchor_light, highlights=-0.42, saturation=1.35)
+    dr_bad = candidate_style_drift("protect_highlights", base, anchor_light, bad_hl)
+    assert dr_bad["within_scope"] is False and "saturation" in dr_bad["out_of_scope"]
+
+    # Subtler shrinks toward base; uninvited non-scalar root or magnitude overshoot fails
+    subtler_ok = replace(base, exposure_ev=0.18, highlights=-0.10, vibrance=0.12)
+    assert candidate_style_drift("subtler", base, anchor_light, subtler_ok)["within_scope"] is True
+    subtler_overshoot = replace(base, exposure_ev=0.50, highlights=-0.10, vibrance=0.12)
+    assert candidate_style_drift("subtler", base, anchor_light, subtler_overshoot)["within_scope"] is False
+    subtler_uninvited = replace(subtler_ok, rgb_curve=((0.0, 0.0), (0.5, 0.58), (1.0, 1.0)))
+    dr_uninv = candidate_style_drift("subtler", base, anchor_light, subtler_uninvited)
+    assert dr_uninv["within_scope"] is False and "rgb_curve" in dr_uninv["out_of_scope"]
+
+    # Stronger grows in same direction; reversing sign fails
+    stronger_ok = replace(base, exposure_ev=0.45, highlights=-0.30, vibrance=0.35)
+    assert candidate_style_drift("stronger", base, anchor_light, stronger_ok)["within_scope"] is True
+    stronger_rev = replace(base, exposure_ev=-0.20, highlights=-0.30, vibrance=0.35)
+    assert candidate_style_drift("stronger", base, anchor_light, stronger_rev)["within_scope"] is False
+
+    # Keep colors preserves vibrance/saturation/WB/grading and allows light refinements
+    keep_ok = replace(anchor_light, shadows=0.20, contrast=0.10)
+    assert candidate_style_drift("keep_colors", base, anchor_light, keep_ok)["within_scope"] is True
+    keep_bad = replace(anchor_light, shadows=0.20, vibrance=0.05)
+    assert candidate_style_drift("keep_colors", base, anchor_light, keep_bad)["within_scope"] is False
+
+    # Tighter mask pairs uncommitted newly-added radial masks across fresh UUIDs
+    anchor_mask = values_after_action(base, mask_act)
+    assert anchor_mask is not None
+    orig_m = anchor_mask.local_gradients[0]
+    tighter_m = replace(orig_m, id="fresh_uuid_turn2", feather=0.38)
+    assert candidate_style_drift(
+        "tighter_mask", base, anchor_mask, replace(anchor_mask, local_gradients=(tighter_m,))
+    )["within_scope"] is True
+    wider_m = replace(orig_m, id="fresh_uuid_turn2", feather=0.92)
+    dr_wide = candidate_style_drift(
+        "tighter_mask", base, anchor_mask, replace(anchor_mask, local_gradients=(wider_m,))
+    )
+    assert dr_wide["within_scope"] is False and dr_wide["magnitude_violations"]
+    drifted_ev_m = replace(orig_m, id="fresh_uuid_turn2", feather=0.38, exposure_ev=0.55)
+    dr_ev = candidate_style_drift(
+        "tighter_mask", base, anchor_mask, replace(anchor_mask, local_gradients=(drifted_ev_m,))
+    )
+    assert dr_ev["within_scope"] is False and dr_ev["out_of_scope"]
+
+    # Missing proposal & bilingual formatting (no raw snake_case tokens)
+    dr_none = candidate_style_drift("keep_colors", base, anchor_light, None)
+    assert dr_none["within_scope"] is False and dr_none["has_proposal"] is False
+    en_ok = format_refine_drift_notice(dr_ok, zh=False)
+    zh_ok = format_refine_drift_notice(dr_ok, zh=True)
+    en_bad = format_refine_drift_notice(dr_bad, zh=False)
+    zh_bad = format_refine_drift_notice(dr_bad, zh=True)
+    assert "stayed within scope" in en_ok and "Highlights" in en_ok and "exposure_ev" not in en_ok
+    assert "在范围内保持风格一致" in zh_ok and "高光" in zh_ok
+    assert "style drift detected" in en_bad and "Saturation" in en_bad
+    assert "检测到风格偏移" in zh_bad and "饱和度" in zh_bad
+
+
+def test_round35_adversarial_style_drift_edge_cases():
+    from photocoach.coach import validate_candidate_refinement_context
+    from photocoach.coach_actions import (
+        build_candidate_refinement_context,
+        candidate_steer_available,
+        candidate_style_drift,
+        extract_action_items,
+        values_after_action,
+    )
+    from photocoach.color_grading import ColorGrading, ColorWheel
+    from photocoach.gradients import LinearGradient
+
+    base = EditValues(base_rendering="natural_v1")
+    # 1. subtler rejects erasing back to baseline & mask overshoot/relocation
+    mask_act, = resolve_actions([
+        {
+            "operation": "create_mask", "kind": "radial", "name": "Subject Key\x7f",
+            "start": [0.25, 0.25], "end": [0.75, 0.75],
+            "exposure_ev": 0.40, "highlights": 0.0, "shadows": 0.0, "warmth": 0.0,
+            "inverted": False, "angle": 0.0, "feather": 0.65,
+            "luma_min": 0.0, "luma_max": 1.0, "luma_feather": 0.15, "edge_aware": False,
+        },
+    ], base)
+    anchor_m = values_after_action(base, mask_act)
+    assert anchor_m is not None
+    # DEL stripped cleanly from target_labels so validator accepts it
+    ctx = build_candidate_refinement_context(
+        "subtler", base, anchor_m, trial_index=99, candidate_score=120.0,
+        target_labels=("Subject Key\x7f · +0.40 EV",),
+    )
+    validated = validate_candidate_refinement_context(ctx)
+    assert validated["trial_index"] is None and validated["candidate_score"] == 100.0
+    assert "\x7f" not in validated["selected_targets"][0]
+
+    assert candidate_style_drift("subtler", base, anchor_m, base)["within_scope"] is False
+    subtler_m_ok = replace(anchor_m.local_gradients[0], id="new_m", exposure_ev=0.22)
+    assert candidate_style_drift("subtler", base, anchor_m, replace(anchor_m, local_gradients=(subtler_m_ok,)))["within_scope"] is True
+    subtler_m_over = replace(anchor_m.local_gradients[0], id="new_m", exposure_ev=0.80)
+    assert candidate_style_drift("subtler", base, anchor_m, replace(anchor_m, local_gradients=(subtler_m_over,)))["within_scope"] is False
+    subtler_m_moved = replace(anchor_m.local_gradients[0], id="new_m", exposure_ev=0.22, start=(0.10, 0.10))
+    assert candidate_style_drift("subtler", base, anchor_m, replace(anchor_m, local_gradients=(subtler_m_moved,)))["within_scope"] is False
+
+    # 2. subtler checks color_grading numeric subfields
+    anchor_cg = replace(base, color_grading=ColorGrading(shadows=ColorWheel(210.0, 0.30, 0.0)))
+    cg_ok = replace(base, color_grading=ColorGrading(shadows=ColorWheel(210.0, 0.15, 0.0)))
+    cg_over = replace(base, color_grading=ColorGrading(shadows=ColorWheel(210.0, 0.55, 0.0)))
+    assert candidate_style_drift("subtler", base, anchor_cg, cg_ok)["within_scope"] is True
+    assert candidate_style_drift("subtler", base, anchor_cg, cg_over)["within_scope"] is False
+
+    # 3. keep_colors rejects base_rendering swap and mask warmth shift
+    assert candidate_style_drift("keep_colors", base, anchor_m, replace(anchor_m, base_rendering="legacy_v1"))["within_scope"] is False
+    warm_m = replace(anchor_m.local_gradients[0], id="new_m", exposure_ev=0.30, warmth=0.45)
+    dr_warm = candidate_style_drift("keep_colors", base, anchor_m, replace(anchor_m, local_gradients=(warm_m,)))
+    assert dr_warm["within_scope"] is False and any("warmth" in x for x in dr_warm["out_of_scope"])
+
+    # 4. tighter_mask disabled for plain LinearGradient without luma_range & rejects no-op luma_feather edit
+    lin_act, = resolve_actions([
+        {
+            "operation": "create_mask", "kind": "linear", "name": "Sky Grad",
+            "start": [0.0, 0.0], "end": [0.0, 0.5],
+            "exposure_ev": -0.35, "highlights": 0.0, "shadows": 0.0, "warmth": 0.0,
+            "inverted": False, "angle": 0.0, "feather": 0.0,
+            "luma_min": 0.0, "luma_max": 1.0, "luma_feather": 0.15, "edge_aware": False,
+        },
+    ], base)
+    assert candidate_steer_available("tighter_mask", extract_action_items(lin_act, base)) is False
+    anchor_lin = values_after_action(base, lin_act)
+    assert anchor_lin is not None
+    noop_lf = replace(anchor_lin.local_gradients[0], id="new_l", luma_feather=0.05)
+    assert candidate_style_drift("tighter_mask", base, anchor_lin, replace(anchor_lin, local_gradients=(noop_lf,)))["within_scope"] is False

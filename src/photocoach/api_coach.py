@@ -18,7 +18,14 @@ from urllib.parse import urlsplit, quote, urlencode
 import numpy as np
 from PIL import Image
 
-from .coach import CoachFeedback, CoachRequest, validate_follow_up_context
+from .coach import (
+    CoachFeedback,
+    CoachRequest,
+    selected_region_context,
+    validate_candidate_refinement_context,
+    validate_coach_roi,
+    validate_follow_up_context,
+)
 from .state import EditValues
 from .detail import DetailControls
 from .coach_agent import PLAN_SCHEMA, action_policy, evidence_context, parse_plan
@@ -182,26 +189,32 @@ corners, then use Feather, drag the center to move or either corner to resize. R
 do not imply a gradient precisely follows a mountain/sky boundary. Clipping is a display-only red/blue
 SDR ceiling/floor overlay, not RAW clipping or recoverability. Masks/overlays are never automatically applied.
 Spot removal (spots) stores up to 64 manual non-destructive circular heal/clone patches in original-oriented normalized coordinates for sensor dust and distraction cleanup; users edit spots directly in Spot removal rather than via Coach actions.
+Export (Original size or no-upscale Max long edge 64-32768 px, JPEG quality 1-100 default 95, 16-bit TIFF, and luminance-only Output sharpening None/Screen/Print) and main-canvas Split Wipe / Hold (\\) comparison are user-controlled UI operations rather than Coach actions.
+Look presets (Edit -> Presets) provide 5 read-only built-in starter looks (Warm Film, Crisp Editorial, Muted Matte, High-Contrast B&W, Cool Twilight), up to 64 local user presets, and portable photocoach-preset-bundle JSON Import/Export; applying a preset is one Undo step updating tone/curve/Color Mixer/Color Grading/Detail/vignetting_ev while preserving crop/spots/distortion/CA/goal with Apply WB and Apply masks off by default, and preset save/apply/rename/delete/import/export are user-controlled UI operations rather than Coach actions.
 Crop and straighten opens a local draft: drag corners or move the crop, choose an
 aspect ratio, or set a clockwise angle from -15 to +15 degrees, then Apply (one Undo).
 composition.crop is [left, top, right, bottom], normalized within the edge-trimmed
 straightened canvas; composition.angle is clockwise degrees. Straightening trims
 empty corners and resamples linear RGB. Before/current previews may have different
 aspect ratios after a crop: compare their own parameter snapshots, not pixel positions.
-Manual lens corrections use lens_corrections.distortion (-100 to +100, neutral 0)
-and lens_corrections.vignetting_ev (-2 to +2 EV, neutral 0). Negative distortion
-corrects barrel bending; positive corrects pincushion. A centered safe trim avoids
-empty edges; this is not an automatic calibrated lens profile or perspective tool.
-Positive Vignetting brightens original corners in linear light, negative darkens.
-Distortion resets Fit; Vignetting preserves zoom. Reset lens corrections is one Undo.
-Baseline keeps CURRENT composition and distortion, with neutral vignetting and tone/color.
+Manual lens corrections use lens_corrections.distortion (-100 to +100, neutral 0),
+lens_corrections.vignetting_ev (-2 to +2 EV, neutral 0), lens_corrections.ca_red
+(-100 to +100, neutral 0), and lens_corrections.ca_blue (-100 to +100, neutral 0).
+Negative distortion corrects barrel bending; positive corrects pincushion. A centered
+safe trim avoids empty edges; this is not an automatic calibrated lens profile or
+perspective tool. Positive Vignetting brightens original corners in linear light,
+negative darkens. CA Red/Cyan and CA Blue/Yellow radially scale Red and Blue channels
+by up to +/-0.5% relative to Green around the sensor center in linear RGB to reduce
+lateral chromatic aberration; inspect high-contrast corners at 100%.
+Distortion resets Fit; Vignetting and lateral CA preserve zoom. Reset lens corrections is one Undo.
+Baseline keeps CURRENT composition and distortion, with neutral vignetting, CA, and tone/color.
 Exposure (exposure_ev) is -5 to +5 EV. Contrast is -1 to +1 with neutral 0.
 Highlights and Shadows are -1 to +1, neutral 0: positive lifts,
 negative darkens. They are global luminance-weighted linear-light gains before display
 clipping, not masks or RAW reconstruction. The histogram shows sampled whole-photo
 final 8-bit SDR RGB, independent of zoom; its floor/ceiling indicators do not establish
 RAW clipping or recoverability. application_evidence includes reduced-preview statistics,
-not the UI's native-image histogram.
+not the UI's native-image histogram. When selected_region is included in the JSON context, prioritize diagnosing that user-pointed normalized [left, top, right, bottom] region of the current preview.
 Whites and Blacks are -1 to +1, neutral 0. UI sliders show normalized values.
 They reshape encoded RGB endpoints: clamp(c + .25*whites*c**4 + .25*blacks*(1-c)**4).
 Whites chiefly affects bright tones; Blacks chiefly affects dark tones. Positive lifts,
@@ -235,16 +248,18 @@ and the color in advice so navigation can locate it. Color Grading (color_gradin
 Never infer a lighting recipe from the question. Name visible evidence, its location, and the intended check.
 Choose a reversible adjustment only when justified. Use set for an absolute target or add for a delta.
 Numeric parameters use editor field names, including detail.sharpening, lens_corrections.distortion,
+lens_corrections.ca_red, lens_corrections.ca_blue,
 color_mixer.blue.saturation, color_grading.shadows.hue, color_grading.shadows.saturation, color_grading.shadows.luminance, color_grading.blend, color_grading.balance, and local_gradients.<existing id>.warmth. Use set_curve for explicit curve points,
 set_wb for sensor gains, and create_mask for a new mask. Its start/end are normalized CURRENT preview
 coordinates. Specify every local adjustment explicitly, including zero for unused fields, zero angle
 and feather for linear masks, and luma_min/luma_max/luma_feather/edge_aware (neutral defaults 0, 1, 0.15, false; narrow luma_max and set edge_aware=true whenever isolating a dark subject against brighter sky). Existing saved mask coordinates in parameters are in original-oriented space.
 Keep the prose consistent with the proposed action list. Undo and baseline comparison
-are available; baseline uses neutral tone/color and the current composition and distortion (neutral vignetting), not
+are available; baseline uses neutral tone/color and the current composition and distortion (neutral vignetting and CA), not
 a snapshot of the last AI request.
 
 Pipeline: camera or explicitly relative-gain white balance during LibRaw linear decoding;
 crop/straighten with bilinear sampling in linear RGB (identity/native crop is exact);
+lateral CA Red/Blue radial channel rescaling and spots/vignetting in linear RGB;
 exposure multiplies decoded linear sRGB by 2**EV; Highlights/Shadows apply a shared RGB
 gain 2**(shadows*.18**2/(Y**2+.18**2) + highlights*Y**2/(Y**2+.5**2)), where Y is
 nonnegative linear sRGB luminance after exposure; SDR clipping and sRGB encoding; Whites/Blacks endpoint shaping; contrast about encoded
@@ -260,6 +275,13 @@ or regressed relative to the stated goal). Clearly separate objective pixel/hist
 from inferred cause and subjective taste/preference. When the edit already serves the goal or was
 intentionally reverted, prefer workflow.decision='stop' with actions=[] rather than reversing
 yourself or piling on new adjustments.
+
+Candidate refinement steering (when candidate_refinement is present in the JSON context):
+The user selected an uncommitted trial candidate (`candidate_parameters`, optionally from a subset)
+and asked to refine it along `steer_id` without applying it yet (`parameters` is still the live photo).
+Treat `candidate_parameters` as your starting look, change only what `steer_id` requests without
+drifting into unrelated controls, and return the complete refined edit as one transaction relative to
+live `parameters` so the user can preview before explicitly applying.
 """
 
 _V1_TRIAL_RULES = """Sharpness/noise/focus need a 100% inspection: do not propose Detail changes from these previews.
@@ -278,15 +300,19 @@ _FINAL_SCHEMA_KEYS = ", ".join((*FEEDBACK_FIELDS, "actions", "workflow"))
 AGENT_INSTRUCTIONS = COACH_INSTRUCTIONS.replace(_V1_TRIAL_RULES, _AGENT_TRIAL_RULES) + f"""
 Multi-step Agent Tools & Visual Self-Critique:
 - You have read-only diagnostic and sandbox trial tools. Use them intentionally rather than guessing.
-- Call inspect_region_100pct before proposing any Detail adjustments (sharpening, masking, luminance_nr, chroma_nr) or answering fine-focus/noise questions.
+- Call inspect_region_100pct before proposing any Detail adjustments (sharpening, masking, luminance_nr, chroma_nr) or lateral CA edits (lens_corrections.ca_red, lens_corrections.ca_blue on high-contrast corners), or answering fine-focus/noise questions.
 - When proposing a large tonal lift (exposure_ev change >= +1.5 EV or shadows >= +0.25), call inspect_region_100pct on the darkest subject area first to check noise; consider detail.luminance_nr / detail.chroma_nr only from that evidence.
 - Call inspect_raw_headroom before claiming RAW highlight recoverability or sensor clipping.
 - Call detect_scene_lighting_anchors only when local directional/subject relighting is genuinely needed.
 - Realism-First Local Adjustment Policy: prefer natural global tone (exposure_ev, shadows, highlights, rgb_curve, color_grading, color_mixer) and broad linear gradients over artificial spotlights. Never invent glowing spotlight orbs on dusk, overcast, or backlit scenes where none naturally exists.
 - Anti-Halo Rule: when lifting a dark silhouette or foreground subject backed by a brighter smooth sky (check sky_backed_silhouette / subject_luma_p85), NEVER place an unmasked warm radial mask spanning onto the sky; keep exposure_ev <= +0.45, warmth <= +0.18, feather >= 0.80, set edge_aware=true, and set luma_max around subject_luma_p85 + 0.04 (with tight luma_feather ~0.06..0.12) or call build_lighting_rig (which automatically configures luma_max and edge_aware). When refining an existing mask, modify local_gradients.<id>.<param> rather than stacking duplicates.
 - Call analyze_color_zones to measure 8-band hue and CIELAB cast statistics, and search_editing_playbook for PhotoCoach-exact editing recipes (including 3-way Color Grading via color_grading.<shadows|midtones|highlights>.<hue|saturation|luminance>, blend, and balance; note that hue requires saturation > 0 to affect pixels).
+- Call inspect_region_diagnostics whenever selected_region is supplied (omit box to inspect the user's canvas ROI) or before creating/adjusting a local mask around a specific highlight, shadow, or edge subject to measure local p05/p50/p95 luminance, per-channel clipping, backdrop contrast delta, halo_risk, dominant hue bands, and quantitative mask_anchors (luma_min/luma_max/edge_aware); call inspect_region_100pct at selected_region.center when native detail/CA inspection of that spot is needed.
 - On a follow-up review (`follow_up` present), compare `follow_up.prior_advice`, `follow_up.parameter_deltas`, and `before` vs `current` `application_evidence`, give a direct verdict in `answer` separating measured evidence from subjective preference, and prefer `decision="stop"` with `actions=[]` when the goal is met or the edit was intentionally reverted.
-- When decision is recommend, call propose_and_preview_trial at least once before your final answer and inspect the rendered trial image carefully for flat/grey blacks, color casts, clipping, or glowing radial halos / yellow sky spill around subject silhouettes (halo_bleed). If checks fail or any halo/unnatural transition appears, dial back magnitude, add luma_max + edge_aware, or switch to global/linear toning, and call propose_and_preview_trial again within your remaining turn budget.
+- When decision is recommend, call propose_and_preview_trial at least once before your final answer and inspect the rendered trial image carefully for flat/grey blacks, color casts, clipping, or glowing radial halos / yellow sky spill around subject silhouettes (halo_bleed). Each call also returns an objective technical check score and Trial #k vs #k-1 comparative reflexion: if checks fail, warnings appear, or a later trial scores worse than an earlier verified trial, dial back magnitude, add luma_max + edge_aware, or backtrack to the cleaner verified trial within your remaining turn budget.
+- Use exact JSON types, parameter IDs and units in trial calls. Detail luminance/chroma NR use 0–100; Color Grading saturation uses 0–1 (UI 18% is JSON number 0.18), and hue uses degrees from 0 inclusive to 360 exclusive. For add, validate the resulting value against the current edit. When a trial returns invalid_arguments or invalid_proposal, use validation_field, the error, and retry_guidance to fix the named issue before calling again. A rejected call produced no trial image; never present it as verified.
+- Call inspect_presets_and_snapshots to inspect curated starter looks, saved user presets, and photo snapshots read-only (never mutate presets/snapshots via Coach actions); never repeat identical tool calls or oscillate parameters across turns.
+- When `candidate_refinement` is present, refine the uncommitted `candidate_parameters` strictly inside `steer_id` scope (never drift into untouched color/grading/mask fields), verify with `propose_and_preview_trial`, and fix any `steering_drift` warning before finalizing one complete proposal relative to live `parameters`.
 - Final answer: emit one JSON object with exactly these top-level keys: {_FINAL_SCHEMA_KEYS}. Every workflow MUST contain 1 to 3 findings AND 1 to 3 checks (even for stop/inspect/clarify — use a visual check with metric "visual" and direction "visual"). If your sandbox trial passed and you recommend it, set workflow.decision="recommend" and copy the exact verified actions array into top-level actions (do NOT leave actions=[] or set decision="inspect" just to tell the user to review the trial; leaving actions empty disables the Apply button). Use actions=[] only for stop/inspect/clarify. Emit it directly on the turn after your last tool result with no prose outside JSON.
 """
 
@@ -304,7 +330,7 @@ RETOUCH_AGENT_INSTRUCTIONS = (
         _COACH_SCOPE_LIMITS,
         "Full Retouch Mode is active: pursue a complete, polished, visually compelling final photograph rather than a timid one-slider nudge. "
         "You may combine up to 18 coordinated adjustments in one undoable transaction across Exposure & White Balance, Highlights/Shadows/Whites/Blacks, "
-        "Contrast & RGB Curve, HSL Color Mixer, 3-Way Color Grading (shadows/midtones/highlights + blend/balance), Lens Vignetting, and up to 4 Local Linear/Radial Lighting Masks "
+        "Contrast & RGB Curve, HSL Color Mixer, 3-Way Color Grading (shadows/midtones/highlights + blend/balance), Lens Vignetting & Lateral CA, and up to 4 Local Linear/Radial Lighting Masks "
         "(plus Detail adjustments after inspect_region_100pct).",
     )
     .replace("Keep each field under 1200 characters.", f"Keep each field under {MAX_FEEDBACK_FIELD_CHARS} characters.")
@@ -313,7 +339,7 @@ Multi-Pass Full Retouch Workflow (Visual Self-Critique Loop):
 - Do NOT stop after a timid single-slider exposure tweak if the image still looks flat, gray, color-cast, or unfinished.
 - Pass 1 (Base Tone & Exposure): Inspect the scene (using inspect_region_100pct on dark regions before large >= +1.5 EV / shadows >= +0.25 lifts, or inspect_raw_headroom / analyze_color_zones / detect_scene_lighting_anchors as helpful) and run your first propose_and_preview_trial.
 - Inspect the returned full-resolution 768px TRIAL image critically: check shadow depth (ensure blacks don't wash to milky gray), color cast/harmony, subject separation, highlight roll-off, and match to the user's goal/mood.
-- Pass 2+ (Color, Curve, Grading & Natural Local Shaping): Run another propose_and_preview_trial with the COMPLETE desired action list from baseline (each trial evaluates against baseline parameters, NOT incrementally on top of previous trials!) adding RGB S-curve shaping, HSL Color Mixer hue/sat/luma separation, 3-way Color Grading split-toning, lens vignetting, and restrained edge-aware / luma-range local masks ONLY if the scene genuinely benefits without creating glowing sky orbs. Iterate until the rendered trial looks like a true darkroom photograph, never fake or over-lit.
+- Pass 2+ (Color, Curve, Grading & Natural Local Shaping): Run another propose_and_preview_trial with the COMPLETE desired action list from baseline (each trial evaluates against baseline parameters, NOT incrementally on top of previous trials!) adding RGB S-curve shaping, HSL Color Mixer hue/sat/luma separation, 3-way Color Grading split-toning, lens vignetting/CA, and restrained edge-aware / luma-range local masks ONLY if the scene genuinely benefits without creating glowing sky orbs. Iterate until the rendered trial looks like a true darkroom photograph, never fake or over-lit.
 - Pragmatic checks: On low-light, backlit, candlelit, or high-contrast scenes where lifting dark subjects naturally lets small light sources brighten slightly, NEVER set display_ceiling_fraction: preserve (it blocks useful trials); combine mean_luminance with descriptive visual checks.
 - Finalize with workflow.decision="recommend" and copy ALL exact verified actions (up to 18 items) into top-level actions.
 """
@@ -539,13 +565,129 @@ def _json_load(value):
 
 
 def _extract_json_text(value: str) -> str:
-    """Strip optional <think>...</think> blocks and Markdown ```json ... ``` fences around a JSON object reply."""
-    stripped = re.sub(r"\A\s*<think>.*?</think>\s*", "", value.strip(), flags=re.DOTALL | re.I)
+    """Strip optional BOM, leading <think>...</think> blocks, and Markdown ```json ... ``` fences around a JSON reply."""
+    stripped = value.strip().lstrip("\ufeff").strip()
+    stripped = re.sub(r"\A(?:\s*<think>.*?</think>)+\s*", "", stripped, flags=re.DOTALL | re.I)
     if stripped.startswith("```"):
-        match = re.match(r"^```(?:json)?\s*\r?\n(.*?)\r?\n?```\s*$", stripped, re.DOTALL | re.I)
+        match = re.match(r"^```(?:json\b)?\s*(.*?)\s*```\s*$", stripped, re.DOTALL | re.I)
         if match:
             return match.group(1).strip()
     return stripped
+
+
+_TOOL_NAME_PREFIXES = ("functions.", "default_api:", "default_api.", "tools.")
+_SAFE_TOOL_NAME_RE = re.compile(r"\A[A-Za-z0-9_.-]{1,128}\Z")
+_SAFE_CALL_ID_RE = re.compile(r"\A[A-Za-z0-9_.:-]{1,64}\Z")
+
+
+def _normalize_tool_name(raw_name: Any) -> tuple[str, bool]:
+    """Strip whitespace and known protocol prefixes from a tool name, returning (clean_name, drifted)."""
+    if not isinstance(raw_name, str) or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_name):
+        raise ValueError("Tool name must be a printable string.")
+    trimmed = raw_name.strip()
+    if not trimmed:
+        raise ValueError("Tool name must not be empty.")
+    cleaned = trimmed
+    for prefix in _TOOL_NAME_PREFIXES:
+        if trimmed.startswith(prefix):
+            candidate = trimmed[len(prefix):].strip()
+            if not candidate:
+                raise ValueError("Tool name prefix has empty tool identifier.")
+            cleaned = candidate
+            break
+    if cleaned.endswith((".", ":")) or _SAFE_TOOL_NAME_RE.fullmatch(cleaned) is None:
+        raise ValueError("Tool name contains invalid characters.")
+    return cleaned, cleaned != raw_name
+
+
+def _parse_tool_arguments_with_drift(raw_args: Any) -> tuple[dict[str, Any], bool]:
+    """Decode tool-call arguments, unwrapping BOM/<think>/markdown fences when stringified."""
+    drifted = False
+    if isinstance(raw_args, str):
+        stripped = raw_args.strip()
+        if not stripped:
+            return {}, False
+        cleaned = _extract_json_text(stripped)
+        drifted = cleaned != stripped
+        args = _json_load(cleaned)
+    else:
+        args = raw_args
+    if not isinstance(args, dict):
+        raise ValueError("Tool arguments must be a JSON object.")
+    return args, drifted
+
+
+def _extract_inline_text_tool_calls(joined: str) -> tuple[list[Any], list[str]]:
+    """Recover bounded inline <tool_call> or standalone tool JSON envelopes emitted in text during tool turns."""
+    from .agent_tools import ToolCall
+
+    if not isinstance(joined, str) or not joined.strip():
+        return [], []
+    stripped = re.sub(r"\A(?:\s*<think>.*?</think>)+\s*", "", joined.strip().lstrip("\ufeff"), flags=re.DOTALL | re.I)
+    tag_blocks = re.findall(r"<tool_call>\s*(.*?)\s*</tool_call>", stripped, flags=re.DOTALL | re.I)
+    candidates: list[Any] = []
+    if tag_blocks:
+        if len(tag_blocks) > 4:
+            return [], []
+        for block in tag_blocks:
+            try:
+                obj = _json_load(_extract_json_text(block))
+            except (ValueError, TypeError):
+                return [], []
+            if not isinstance(obj, dict):
+                return [], []
+            candidates.append(obj)
+    else:
+        try:
+            obj = _json_load(_extract_json_text(stripped))
+        except (ValueError, TypeError):
+            return [], []
+        if not isinstance(obj, dict):
+            return [], []
+        if set(obj) & set(FEEDBACK_FIELDS) or "workflow" in obj:
+            return [], []
+        if not (set(obj) <= {"name", "tool", "arguments", "parameters", "args", "id"}) or not (
+            "name" in obj or "tool" in obj
+        ):
+            return [], []
+        candidates.append(obj)
+
+    extracted: list[ToolCall] = []
+    drifts: list[str] = ["inline_text_tool_call"]
+    seen_ids: set[str] = set()
+    for idx, obj in enumerate(candidates):
+        raw_name = obj.get("name") if "name" in obj else obj.get("tool")
+        try:
+            clean_name, name_drifted = _normalize_tool_name(raw_name)
+            if name_drifted:
+                drifts.append("prefixed_tool_name")
+            if "arguments" in obj:
+                args, args_drifted = _parse_tool_arguments_with_drift(obj["arguments"])
+            elif "parameters" in obj:
+                args, args_drifted = _parse_tool_arguments_with_drift(obj["parameters"])
+            elif "args" in obj:
+                args, args_drifted = _parse_tool_arguments_with_drift(obj["args"])
+            else:
+                args, args_drifted = {}, True
+                drifts.append("omitted_tool_arguments")
+            if args_drifted and ("arguments" in obj or "parameters" in obj or "args" in obj):
+                drifts.append("wrapped_tool_arguments")
+        except (ValueError, TypeError):
+            return [], []
+        raw_id = obj.get("id")
+        if (
+            isinstance(raw_id, str)
+            and _SAFE_CALL_ID_RE.fullmatch(raw_id) is not None
+            and raw_id not in seen_ids
+        ):
+            cid = raw_id
+        else:
+            cid = f"inline_call_{idx}"
+            while cid in seen_ids:
+                cid = f"{cid}_{len(seen_ids)}"
+        seen_ids.add(cid)
+        extracted.append(ToolCall(cid, clean_name, args))
+    return extracted, drifts
 
 
 def _png_data_uri(pixels: np.ndarray) -> str:
@@ -601,6 +743,14 @@ def _context(request: CoachRequest, include_before: bool) -> dict:
         follow_up = validate_follow_up_context(request.follow_up, state_version=request.state_version)
         assert follow_up is not None
         result["follow_up"] = {**follow_up, "before_preview_included": bool(include_before)}
+    if getattr(request, "roi", None) is not None:
+        roi = validate_coach_roi(request.roi)
+        assert roi is not None
+        result["selected_region"] = selected_region_context(roi)
+    if getattr(request, "candidate_refinement", None) is not None:
+        cand_ref = validate_candidate_refinement_context(request.candidate_refinement)
+        assert cand_ref is not None
+        result["candidate_refinement"] = cand_ref
     return result
 
 
@@ -1060,14 +1210,17 @@ def _parse_response(config: ApiConfig, request: CoachRequest, body: bytes) -> Ap
                 texts.append(part["text"])
             if not texts:
                 raise ValueError
-            answer = _json_load("".join(texts))
+            answer = _json_load(_extract_json_text("".join(texts)))
             usage = document.get("usageMetadata") or {}
             input_tokens = _token_count(usage, "promptTokenCount")
             candidate_tokens = _token_count(usage, "candidatesTokenCount")
             thought_tokens = _token_count(usage, "thoughtsTokenCount") if "thoughtsTokenCount" in usage else 0
             output_tokens = candidate_tokens + thought_tokens if candidate_tokens is not None and thought_tokens is not None else None
         elif config.protocol == "responses":
-            if document.get("status") != "completed" or document.get("error") or document.get("incomplete_details"):
+            incomplete = document.get("incomplete_details")
+            if isinstance(incomplete, dict) and incomplete.get("reason") == "max_output_tokens":
+                raise ApiError("output_limit")
+            if document.get("status") != "completed" or document.get("error") or incomplete:
                 raise ValueError
             texts = []
             for item in document["output"]:
@@ -1082,17 +1235,20 @@ def _parse_response(config: ApiConfig, request: CoachRequest, body: bytes) -> Ap
                     raise ValueError
             if len(texts) != 1:
                 raise ValueError
-            answer = _json_load(texts[0])
+            answer = _json_load(_extract_json_text(texts[0]))
             usage = document.get("usage") or {}
             input_tokens, output_tokens = _token_count(usage, "input_tokens"), _token_count(usage, "output_tokens")
         else:
             if len(document["choices"]) != 1:
                 raise ValueError
             choice = document["choices"][0]
+            if choice.get("finish_reason") == "length":
+                raise ApiError("output_limit")
             message = choice["message"]
-            if choice.get("finish_reason") != "stop" or message.get("refusal") or message.get("tool_calls"):
+            if (choice.get("finish_reason") != "stop" or message.get("refusal")
+                    or message.get("tool_calls") or not isinstance(message.get("content"), str)):
                 raise ValueError
-            answer = _json_load(message["content"])
+            answer = _json_load(_extract_json_text(message["content"]))
             usage = document.get("usage") or {}
             input_tokens, output_tokens = _token_count(usage, "prompt_tokens"), _token_count(usage, "completion_tokens")
         return _parse_feedback_document(config, request, answer, input_tokens, output_tokens)
@@ -1104,6 +1260,12 @@ def _parse_response(config: ApiConfig, request: CoachRequest, body: bytes) -> Ap
         raise ApiError("invalid_response") from None
 
 
+def _ns_to_ms(value: Any) -> float | None:
+    if isinstance(value, bool) or type(value) is not int or value < 0:
+        return None
+    return round(value / 1_000_000.0, 2)
+
+
 @dataclass(frozen=True)
 class ModelTurnResponse:
     tool_calls: tuple[Any, ...]
@@ -1113,6 +1275,7 @@ class ModelTurnResponse:
     output_tokens: int | None
     raw_text: str = ""
     live_photo_response: bool = False
+    diagnostics: dict[str, Any] = field(default_factory=dict)
 
 
 def build_tool_turn_payload(config: ApiConfig, system_prompt: str, messages: list[dict[str, Any]],
@@ -1354,6 +1517,8 @@ def parse_tool_turn_response(config: ApiConfig, request: CoachRequest, body: byt
         raw_assistant: dict[str, Any]
         input_tokens: int | None = None
         output_tokens: int | None = None
+        ollama_diag: dict[str, Any] | None = None
+        schema_drifts: list[str] = []
 
         if config.protocol == "ollama":
             from .ollama_client import chat_result, LocalError
@@ -1367,18 +1532,71 @@ def parse_tool_turn_response(config: ApiConfig, request: CoachRequest, body: byt
             except LocalError as err:
                 raise ValueError(err.detail or str(err)) from None
             message = document["message"]
-            raw_assistant = {"role": "assistant", "raw_message": message}
             if isinstance(message.get("content"), str) and message["content"].strip():
                 texts.append(message["content"])
-            for idx, tc in enumerate(message.get("tool_calls") or ()):
+            raw_tcs = message.get("tool_calls") or ()
+            norm_tcs = []
+            msg_drifted = False
+            for idx, tc in enumerate(raw_tcs):
                 fn = tc["function"]
-                raw_args = fn["arguments"]
-                args = _json_load(raw_args) if isinstance(raw_args, str) else raw_args
-                if not isinstance(args, dict):
-                    raise ValueError
-                calls.append(ToolCall(str(tc.get("id") or f"call_{idx}"), fn["name"], args))
+                clean_name, name_drifted = _normalize_tool_name(fn.get("name"))
+                if name_drifted:
+                    schema_drifts.append("prefixed_tool_name")
+                if "arguments" not in fn:
+                    args = {}
+                    schema_drifts.append("omitted_tool_arguments")
+                    args_drifted = True
+                else:
+                    raw_arg = fn["arguments"]
+                    args, wrapped = _parse_tool_arguments_with_drift(raw_arg)
+                    if isinstance(raw_arg, str):
+                        args_drifted = True
+                        if wrapped:
+                            schema_drifts.append("wrapped_tool_arguments")
+                        else:
+                            schema_drifts.append("ollama_string_args")
+                    else:
+                        args_drifted = False
+                calls.append(ToolCall(str(tc.get("id") or f"call_{idx}"), clean_name, args))
+                if name_drifted or args_drifted:
+                    msg_drifted = True
+                    new_fn = dict(fn)
+                    new_fn["name"] = clean_name
+                    new_fn["arguments"] = args
+                    new_tc = dict(tc)
+                    new_tc["function"] = new_fn
+                    norm_tcs.append(new_tc)
+                else:
+                    norm_tcs.append(tc)
+            if msg_drifted:
+                new_msg = dict(message)
+                new_msg["tool_calls"] = norm_tcs
+                raw_assistant = {"role": "assistant", "raw_message": new_msg}
+            else:
+                raw_assistant = {"role": "assistant", "raw_message": message}
             input_tokens = _token_count(document, "prompt_eval_count")
             output_tokens = _token_count(document, "eval_count")
+            thinking_text = message.get("thinking")
+            thinking_chars = len(thinking_text) if isinstance(thinking_text, str) else 0
+            eval_ns = document.get("eval_duration")
+            eval_ms = _ns_to_ms(eval_ns)
+            ollama_diag = {
+                "done_reason": str(document.get("done_reason") or ""),
+                "thinking_present": bool(thinking_chars > 0),
+                "thinking_chars": int(thinking_chars),
+            }
+            for src_key, dst_key in (
+                ("total_duration", "total_duration_ms"),
+                ("load_duration", "load_duration_ms"),
+                ("prompt_eval_duration", "prompt_eval_duration_ms"),
+            ):
+                ms_val = _ns_to_ms(document.get(src_key))
+                if ms_val is not None:
+                    ollama_diag[dst_key] = ms_val
+            if eval_ms is not None:
+                ollama_diag["eval_duration_ms"] = eval_ms
+            if output_tokens is not None and output_tokens > 0 and type(eval_ns) is int and eval_ns > 0:
+                ollama_diag["eval_tok_per_sec"] = round((output_tokens * 1_000_000_000.0) / eval_ns, 2)
 
         elif config.protocol == "gemini":
             if document.get("error") or document.get("promptFeedback", {}).get("blockReason"):
@@ -1389,23 +1607,55 @@ def parse_tool_turn_response(config: ApiConfig, request: CoachRequest, body: byt
             if len(candidates) != 1 or candidates[0].get("finishReason") != "STOP":
                 raise ValueError
             parts = candidates[0]["content"]["parts"]
-            raw_assistant = {"role": "assistant", "raw_parts": parts}
+            norm_parts = []
+            parts_drifted = False
             for idx, part in enumerate(parts):
                 if part.get("thought") is True:
+                    norm_parts.append(part)
                     continue
                 if "functionCall" in part:
                     if not allow_tools:
                         raise ValueError
                     fc = part["functionCall"]
-                    name = fc["name"]
-                    args = fc.get("args", {})
-                    if not isinstance(name, str) or not isinstance(args, dict):
+                    if not isinstance(fc, dict):
                         raise ValueError
-                    calls.append(ToolCall(str(fc.get("id") or ""), name, args))
+                    clean_name, name_drifted = _normalize_tool_name(fc.get("name"))
+                    if name_drifted:
+                        schema_drifts.append("prefixed_tool_name")
+                    if "args" not in fc:
+                        args = {}
+                        schema_drifts.append("omitted_tool_arguments")
+                        args_drifted = True
+                    else:
+                        raw_fc_args = fc["args"]
+                        if isinstance(raw_fc_args, str):
+                            args, wrapped = _parse_tool_arguments_with_drift(raw_fc_args)
+                            schema_drifts.append("gemini_string_args")
+                            if wrapped:
+                                schema_drifts.append("wrapped_tool_arguments")
+                            args_drifted = True
+                        elif isinstance(raw_fc_args, dict):
+                            args = raw_fc_args
+                            args_drifted = False
+                        else:
+                            raise ValueError
+                    calls.append(ToolCall(str(fc.get("id") or ""), clean_name, args))
+                    if name_drifted or args_drifted:
+                        parts_drifted = True
+                        new_fc = dict(fc)
+                        new_fc["name"] = clean_name
+                        new_fc["args"] = args
+                        new_part = dict(part)
+                        new_part["functionCall"] = new_fc
+                        norm_parts.append(new_part)
+                    else:
+                        norm_parts.append(part)
                 elif isinstance(part.get("text"), str):
                     texts.append(part["text"])
+                    norm_parts.append(part)
                 else:
                     raise ValueError
+            raw_assistant = {"role": "assistant", "raw_parts": norm_parts if parts_drifted else parts}
             usage = document.get("usageMetadata") or {}
             input_tokens = _token_count(usage, "promptTokenCount")
             candidate_tokens = _token_count(usage, "candidatesTokenCount")
@@ -1413,21 +1663,60 @@ def parse_tool_turn_response(config: ApiConfig, request: CoachRequest, body: byt
             output_tokens = candidate_tokens + thought_tokens if candidate_tokens is not None and thought_tokens is not None else None
 
         elif config.protocol == "responses":
-            if document.get("status") != "completed" or document.get("error") or document.get("incomplete_details"):
+            incomplete = document.get("incomplete_details")
+            if isinstance(incomplete, dict) and incomplete.get("reason") == "max_output_tokens":
+                raise ApiError("output_limit")
+            if document.get("status") != "completed" or document.get("error") or incomplete:
                 raise ValueError
             output_items = document["output"]
-            raw_assistant = {"role": "assistant", "raw_output": output_items}
+            norm_output = []
+            output_drifted = False
+            seen_call_ids: set[str] = set()
             for idx, item in enumerate(output_items):
                 kind = item.get("type")
                 if kind == "function_call":
                     if not allow_tools:
                         raise ValueError
-                    raw_args = item.get("arguments", "{}")
-                    args = _json_load(raw_args) if isinstance(raw_args, str) else raw_args
-                    if not isinstance(item.get("name"), str) or not isinstance(args, dict):
-                        raise ValueError
-                    call_id = str(item.get("call_id") or item.get("id") or f"call_{idx}")
-                    calls.append(ToolCall(call_id, item["name"], args))
+                    clean_name, name_drifted = _normalize_tool_name(item.get("name"))
+                    if name_drifted:
+                        schema_drifts.append("prefixed_tool_name")
+                    if "arguments" not in item:
+                        args = {}
+                        schema_drifts.append("omitted_tool_arguments")
+                        args_drifted = True
+                    else:
+                        raw_arg = item["arguments"]
+                        args, wrapped = _parse_tool_arguments_with_drift(raw_arg)
+                        if isinstance(raw_arg, dict):
+                            args_drifted = True
+                            schema_drifts.append("object_tool_arguments")
+                        else:
+                            args_drifted = wrapped
+                        if wrapped:
+                            schema_drifts.append("wrapped_tool_arguments")
+                    raw_call_id = item.get("call_id")
+                    fallback_id = item.get("id")
+                    if isinstance(raw_call_id, str) and raw_call_id.strip() and raw_call_id not in seen_call_ids:
+                        call_id = raw_call_id
+                        cid_drifted = False
+                    else:
+                        candidate_cid = fallback_id.strip() if isinstance(fallback_id, str) else ""
+                        call_id = candidate_cid if candidate_cid and candidate_cid not in seen_call_ids else f"call_{idx}"
+                        while call_id in seen_call_ids:
+                            call_id = f"{call_id}_{len(seen_call_ids)}"
+                        cid_drifted = True
+                        schema_drifts.append("omitted_call_id")
+                    seen_call_ids.add(call_id)
+                    calls.append(ToolCall(call_id, clean_name, args))
+                    if name_drifted or args_drifted or cid_drifted:
+                        output_drifted = True
+                        new_item = dict(item)
+                        new_item["call_id"] = call_id
+                        new_item["name"] = clean_name
+                        new_item["arguments"] = json.dumps(args, ensure_ascii=False, allow_nan=False)
+                        norm_output.append(new_item)
+                    else:
+                        norm_output.append(item)
                 elif kind == "message":
                     if item.get("status", "completed") != "completed":
                         raise ValueError
@@ -1435,8 +1724,12 @@ def parse_tool_turn_response(config: ApiConfig, request: CoachRequest, body: byt
                         if part.get("type") != "output_text" or not isinstance(part.get("text"), str):
                             raise ValueError
                         texts.append(part["text"])
+                    norm_output.append(item)
                 elif kind != "reasoning":
                     raise ValueError
+                else:
+                    norm_output.append(item)
+            raw_assistant = {"role": "assistant", "raw_output": norm_output if output_drifted else output_items}
             usage = document.get("usage") or {}
             input_tokens, output_tokens = _token_count(usage, "input_tokens"), _token_count(usage, "output_tokens")
 
@@ -1444,27 +1737,176 @@ def parse_tool_turn_response(config: ApiConfig, request: CoachRequest, body: byt
             if len(document["choices"]) != 1:
                 raise ValueError
             choice = document["choices"][0]
+            if choice.get("finish_reason") == "length":
+                raise ApiError("output_limit")
             message = choice["message"]
-            reasons = ("stop", "tool_calls") if allow_tools else ("stop",)
+            reasons = ("stop", "tool_calls", "function_call") if allow_tools else ("stop",)
             if choice.get("finish_reason") not in reasons or message.get("refusal"):
                 raise ValueError
-            raw_assistant = {"role": "assistant", "raw_message": message}
+            raw_tcs = message.get("tool_calls") or ()
+            legacy_fc = message.get("function_call")
+            if not allow_tools and (raw_tcs or legacy_fc is not None):
+                raise ValueError
             if isinstance(message.get("content"), str) and message["content"].strip():
                 texts.append(message["content"])
-            for idx, tc in enumerate(message.get("tool_calls") or ()):
-                if not allow_tools:
-                    raise ValueError
-                fn = tc["function"]
-                raw_args = fn.get("arguments", "{}")
-                args = _json_load(raw_args) if isinstance(raw_args, str) else raw_args
-                if not isinstance(fn.get("name"), str) or not isinstance(args, dict):
-                    raise ValueError
-                calls.append(ToolCall(str(tc.get("id") or f"call_{idx}"), fn["name"], args))
+            if not raw_tcs and isinstance(legacy_fc, dict) and allow_tools:
+                clean_name, name_drifted = _normalize_tool_name(legacy_fc.get("name"))
+                if name_drifted:
+                    schema_drifts.append("prefixed_tool_name")
+                if "arguments" not in legacy_fc:
+                    args = {}
+                    schema_drifts.append("omitted_tool_arguments")
+                else:
+                    args, args_drifted = _parse_tool_arguments_with_drift(legacy_fc["arguments"])
+                    if args_drifted:
+                        schema_drifts.append("wrapped_tool_arguments")
+                schema_drifts.append("legacy_function_call")
+                cid = "call_0"
+                calls.append(ToolCall(cid, clean_name, args))
+                raw_assistant = {
+                    "role": "assistant",
+                    "raw_message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [{
+                            "id": cid,
+                            "type": "function",
+                            "function": {
+                                "name": clean_name,
+                                "arguments": json.dumps(args, ensure_ascii=False, allow_nan=False),
+                            },
+                        }],
+                    },
+                }
+            else:
+                norm_tcs = []
+                msg_drifted = False
+                seen_chat_ids: set[str] = set()
+                for idx, tc in enumerate(raw_tcs):
+                    fn = tc["function"]
+                    clean_name, name_drifted = _normalize_tool_name(fn.get("name"))
+                    if name_drifted:
+                        schema_drifts.append("prefixed_tool_name")
+                    if "arguments" not in fn:
+                        args = {}
+                        schema_drifts.append("omitted_tool_arguments")
+                        args_drifted = True
+                    else:
+                        raw_arg = fn["arguments"]
+                        args, wrapped = _parse_tool_arguments_with_drift(raw_arg)
+                        if isinstance(raw_arg, dict):
+                            args_drifted = True
+                            schema_drifts.append("object_tool_arguments")
+                        else:
+                            args_drifted = wrapped
+                        if wrapped:
+                            schema_drifts.append("wrapped_tool_arguments")
+                    raw_cid = tc.get("id")
+                    if isinstance(raw_cid, str) and raw_cid.strip() and raw_cid not in seen_chat_ids:
+                        cid = raw_cid
+                        cid_drifted = False
+                    else:
+                        cid = f"call_{idx}"
+                        while cid in seen_chat_ids:
+                            cid = f"{cid}_{len(seen_chat_ids)}"
+                        cid_drifted = True
+                        schema_drifts.append("omitted_call_id")
+                    seen_chat_ids.add(cid)
+                    calls.append(ToolCall(cid, clean_name, args))
+                    if name_drifted or args_drifted or cid_drifted:
+                        msg_drifted = True
+                        new_fn = dict(fn)
+                        new_fn["name"] = clean_name
+                        new_fn["arguments"] = json.dumps(args, ensure_ascii=False, allow_nan=False)
+                        new_tc = dict(tc)
+                        new_tc["id"] = cid
+                        new_tc["function"] = new_fn
+                        norm_tcs.append(new_tc)
+                    else:
+                        norm_tcs.append(tc)
+                if msg_drifted:
+                    new_msg = dict(message)
+                    new_msg["tool_calls"] = norm_tcs
+                    raw_assistant = {"role": "assistant", "raw_message": new_msg}
+                else:
+                    raw_assistant = {"role": "assistant", "raw_message": message}
             usage = document.get("usage") or {}
             input_tokens, output_tokens = _token_count(usage, "prompt_tokens"), _token_count(usage, "completion_tokens")
 
+        if not calls and allow_tools and not require_schema:
+            inline_calls, inline_drifts = _extract_inline_text_tool_calls("".join(texts))
+            if inline_calls:
+                calls.extend(inline_calls)
+                schema_drifts.extend(inline_drifts)
+                if config.protocol == "gemini":
+                    raw_assistant = {
+                        "role": "assistant",
+                        "raw_parts": [{"functionCall": {"id": c.call_id, "name": c.name, "args": c.arguments}} for c in calls],
+                    }
+                elif config.protocol == "responses":
+                    raw_assistant = {
+                        "role": "assistant",
+                        "raw_output": [
+                            {
+                                "type": "function_call",
+                                "call_id": c.call_id,
+                                "name": c.name,
+                                "arguments": json.dumps(c.arguments, ensure_ascii=False, allow_nan=False),
+                            }
+                            for c in calls
+                        ],
+                    }
+                elif config.protocol == "ollama":
+                    raw_assistant = {
+                        "role": "assistant",
+                        "raw_message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {"id": c.call_id, "function": {"name": c.name, "arguments": c.arguments}}
+                                for c in calls
+                            ],
+                        },
+                    }
+                else:
+                    raw_assistant = {
+                        "role": "assistant",
+                        "raw_message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": c.call_id,
+                                    "type": "function",
+                                    "function": {
+                                        "name": c.name,
+                                        "arguments": json.dumps(c.arguments, ensure_ascii=False, allow_nan=False),
+                                    },
+                                }
+                                for c in calls
+                            ],
+                        },
+                    }
+
+        def _turn_diag(*, prose_fallback: bool) -> dict[str, Any]:
+            diag: dict[str, Any] = {
+                "protocol": config.protocol,
+                "model": config.model,
+                "tool_call_count": len(calls),
+                "tool_call_names": [c.name for c in calls[:16]],
+                "prose_fallback": prose_fallback,
+            }
+            if schema_drifts:
+                diag["schema_drift"] = sorted(set(schema_drifts))
+            if ollama_diag is not None:
+                diag["ollama"] = dict(ollama_diag)
+            return diag
+
         if calls:
-            return ModelTurnResponse(tuple(calls), None, raw_assistant, input_tokens, output_tokens, "".join(texts))
+            return ModelTurnResponse(
+                tuple(calls), None, raw_assistant, input_tokens, output_tokens,
+                "".join(texts), diagnostics=_turn_diag(prose_fallback=False),
+            )
 
         joined = "".join(texts).strip()
         if not joined:
@@ -1472,11 +1914,17 @@ def parse_tool_turn_response(config: ApiConfig, request: CoachRequest, body: byt
         try:
             answer = _json_load(_extract_json_text(joined))
             parsed = _parse_feedback_document(config, request, answer, input_tokens, output_tokens)
-            return ModelTurnResponse((), parsed.feedback, raw_assistant, input_tokens, output_tokens, joined)
+            return ModelTurnResponse(
+                (), parsed.feedback, raw_assistant, input_tokens, output_tokens,
+                joined, diagnostics=_turn_diag(prose_fallback=False),
+            )
         except (ValueError, TypeError, KeyError):
             if require_schema:
                 raise
-            return ModelTurnResponse((), None, raw_assistant, input_tokens, output_tokens, joined)
+            return ModelTurnResponse(
+                (), None, raw_assistant, input_tokens, output_tokens,
+                joined, diagnostics=_turn_diag(prose_fallback=True),
+            )
     except ApiError:
         raise
     except (TypeError, ValueError, OverflowError, KeyError, AttributeError, IndexError, UnicodeError) as exc:
@@ -1586,15 +2034,37 @@ class ApiCoach:
         cancel_event = cancel_event if cancel_event is not None else threading.Event()
         if cancel_event.is_set():
             raise ApiError("cancelled")
-        payload = json.dumps(
-            build_tool_turn_payload(self.config, system_prompt, messages, tools,
-                                    force_final_schema=force_final_schema),
-            ensure_ascii=False, allow_nan=False,
-        ).encode("utf-8")
+        payload_doc = build_tool_turn_payload(
+            self.config, system_prompt, messages, tools,
+            force_final_schema=force_final_schema,
+        )
+        payload = json.dumps(payload_doc, ensure_ascii=False, allow_nan=False).encode("utf-8")
         _, body = self._dispatch(payload, cancel_event, progress)
         response = parse_tool_turn_response(
             self.config, request, body,
             allow_tools=bool(tools) and not force_final_schema,
             require_schema=force_final_schema,
         )
-        return replace(response, live_photo_response=self.transport is None and _https_transport is _PRODUCTION_TRANSPORT)
+        merged_diag = dict(response.diagnostics)
+        merged_diag["tools_offered"] = bool(tools) and not force_final_schema
+        merged_diag["schema_enforced"] = bool(force_final_schema)
+        merged_diag["payload_bytes"] = len(payload)
+        if self.config.protocol == "ollama":
+            ollama_meta = dict(merged_diag.get("ollama") or {})
+            options_doc = payload_doc.get("options") if isinstance(payload_doc.get("options"), dict) else {}
+            if type(options_doc.get("num_ctx")) is int:
+                ollama_meta["num_ctx"] = options_doc["num_ctx"]
+            if type(options_doc.get("num_predict")) is int:
+                ollama_meta["num_predict"] = options_doc["num_predict"]
+            ollama_meta["think_disabled"] = payload_doc.get("think") is False
+            ollama_meta["payload_images"] = sum(
+                len(m.get("images") or ())
+                for m in (payload_doc.get("messages") or ())
+                if isinstance(m, dict)
+            )
+            merged_diag["ollama"] = ollama_meta
+        return replace(
+            response,
+            live_photo_response=self.transport is None and _https_transport is _PRODUCTION_TRANSPORT,
+            diagnostics=merged_diag,
+        )

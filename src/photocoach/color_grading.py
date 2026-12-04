@@ -23,6 +23,7 @@ _CENTER_SHADOWS = np.float32(1.0 / 3.0)
 _CENTER_HIGHLIGHTS = np.float32(2.0 / 3.0)
 _HALF_WIDTH_MIN = np.float32(0.18)
 _HALF_WIDTH_SPAN = np.float32(0.42)
+_COLOR_GRADING_BLOCK_PX = 65_536
 
 
 def _finite_bound(
@@ -164,48 +165,61 @@ def _wheel_delta(wheel: ColorWheel) -> tuple[np.float32, np.float32, np.float32]
 
 def _compute_zone_weights_into(
     y: np.ndarray,
-    u: np.ndarray,
-    w_s: np.ndarray,
-    w_m: np.ndarray,
-    w_h: np.ndarray,
+    u: np.ndarray | None,
+    w_s: np.ndarray | None,
+    w_m: np.ndarray | None,
+    w_h: np.ndarray | None,
     tmp: np.ndarray,
     blend: float,
     balance: float,
+    *,
+    need_s: bool = True,
+    need_m: bool = True,
+    need_h: bool = True,
 ) -> None:
     """Populate smooth partition-of-unity shadow/midtone/highlight weights in float32."""
     if balance == 0.0:
-        np.copyto(u, y)
+        u_src = y
     else:
+        assert u is not None
         k = np.float32(2.0 ** float(balance))
         np.multiply(y, np.float32(k - 1.0), out=tmp)
         tmp += np.float32(1.0)
         np.multiply(y, k, out=u)
         u /= tmp
+        u_src = u
 
     h = _HALF_WIDTH_MIN + _HALF_WIDTH_SPAN * np.float32(blend)
     inv_2h = np.float32(1.0 / (2.0 * float(h)))
 
-    # Shadow -> Midtone transition S_a(u)
-    np.subtract(u, _CENTER_SHADOWS - h, out=tmp)
-    tmp *= inv_2h
-    np.clip(tmp, np.float32(0.0), np.float32(1.0), out=tmp)
-    np.multiply(tmp, np.float32(2.0), out=w_m)
-    np.subtract(np.float32(3.0), w_m, out=w_m)
-    w_m *= tmp
-    w_m *= tmp  # w_m now holds sa = S(a)
-    np.subtract(np.float32(1.0), w_m, out=w_s)
+    if need_s or need_m:
+        assert w_m is not None
+        # Shadow -> Midtone transition S_a(u)
+        np.subtract(u_src, _CENTER_SHADOWS - h, out=tmp)
+        tmp *= inv_2h
+        np.clip(tmp, np.float32(0.0), np.float32(1.0), out=tmp)
+        np.multiply(tmp, np.float32(2.0), out=w_m)
+        np.subtract(np.float32(3.0), w_m, out=w_m)
+        w_m *= tmp
+        w_m *= tmp  # w_m now holds sa = S(a)
+        if need_s:
+            assert w_s is not None
+            np.subtract(np.float32(1.0), w_m, out=w_s)
 
-    # Midtone -> Highlight transition S_b(u)
-    np.subtract(u, _CENTER_HIGHLIGHTS - h, out=tmp)
-    tmp *= inv_2h
-    np.clip(tmp, np.float32(0.0), np.float32(1.0), out=tmp)
-    np.multiply(tmp, np.float32(2.0), out=w_h)
-    np.subtract(np.float32(3.0), w_h, out=w_h)
-    w_h *= tmp
-    w_h *= tmp  # w_h now holds sb = S(b)
-
-    w_m -= w_h
-    np.maximum(w_m, np.float32(0.0), out=w_m)
+    if need_m or need_h:
+        assert w_h is not None
+        # Midtone -> Highlight transition S_b(u)
+        np.subtract(u_src, _CENTER_HIGHLIGHTS - h, out=tmp)
+        tmp *= inv_2h
+        np.clip(tmp, np.float32(0.0), np.float32(1.0), out=tmp)
+        np.multiply(tmp, np.float32(2.0), out=w_h)
+        np.subtract(np.float32(3.0), w_h, out=w_h)
+        w_h *= tmp
+        w_h *= tmp  # w_h now holds sb = S(b)
+        if need_m:
+            assert w_m is not None
+            w_m -= w_h
+            np.maximum(w_m, np.float32(0.0), out=w_m)
 
 
 def zone_weights(
@@ -260,44 +274,76 @@ def apply_color_grading(
     src = arr if arr.dtype == np.float32 else arr.astype(np.float32, copy=False)
     if scratch is None:
         scratch = Scratch()
-    shape = src.shape[:2]
-    y = scratch.get("cg_y", shape, np.float32)
-    u = scratch.get("cg_u", shape, np.float32)
-    w_s = scratch.get("cg_ws", shape, np.float32)
-    w_m = scratch.get("cg_wm", shape, np.float32)
-    w_h = scratch.get("cg_wh", shape, np.float32)
-    env = scratch.get("cg_env", shape, np.float32)
-    tmp = scratch.get("cg_tmp", shape, np.float32)
-
-    # Display-space luma proxy Y in [0, 1]
-    np.multiply(src[..., 0], np.float32(0.2126), out=y)
-    np.multiply(src[..., 1], np.float32(0.7152), out=tmp)
-    y += tmp
-    np.multiply(src[..., 2], np.float32(0.0722), out=tmp)
-    y += tmp
-    np.clip(y, np.float32(0.0), np.float32(1.0), out=y)
-
-    _compute_zone_weights_into(y, u, w_s, w_m, w_h, tmp, grading.blend, grading.balance)
-
-    # Smooth endpoint envelope 4 * y * (1 - y) anchors pure black/white and prevents gamut blowups.
-    np.subtract(np.float32(1.0), y, out=env)
-    env *= y
-    env *= np.float32(4.0)
-
     ds = _wheel_delta(grading.shadows)
     dm = _wheel_delta(grading.midtones)
     dh = _wheel_delta(grading.highlights)
+    need_s = not grading.shadows.is_identity
+    need_m = not grading.midtones.is_identity
+    need_h = not grading.highlights.is_identity
+    need_u = grading.balance != 0.0 or (int(need_s) + int(need_m) + int(need_h) >= 2)
 
     out = src if in_place else np.empty(src.shape, dtype=np.float32)
-    for channel in range(3):
-        np.multiply(w_s, ds[channel], out=tmp)
-        if dm[channel] != 0.0:
-            np.multiply(w_m, dm[channel], out=u)
-            tmp += u
-        if dh[channel] != 0.0:
-            np.multiply(w_h, dh[channel], out=u)
-            tmp += u
-        tmp *= env
-        np.add(src[..., channel], tmp, out=out[..., channel])
-        np.clip(out[..., channel], np.float32(0.0), np.float32(1.0), out=out[..., channel])
+    height, width = src.shape[:2]
+    rows_per_block = max(1, _COLOR_GRADING_BLOCK_PX // max(1, width))
+    for top in range(0, height, rows_per_block):
+        src_blk = src[top : top + rows_per_block]
+        out_blk = out[top : top + rows_per_block]
+        shape = src_blk.shape[:2]
+        red = scratch.get("hsl_r", shape, np.float32)
+        green = scratch.get("hsl_g", shape, np.float32)
+        blue = scratch.get("hsl_b", shape, np.float32)
+        np.copyto(red, src_blk[..., 0])
+        np.copyto(green, src_blk[..., 1])
+        np.copyto(blue, src_blk[..., 2])
+        y = scratch.get("cg_y", shape, np.float32)
+        u = scratch.get("cg_u", shape, np.float32) if need_u else None
+        w_s = scratch.get("cg_ws", shape, np.float32) if need_s else None
+        w_m = scratch.get("cg_wm", shape, np.float32) if (need_s or need_m) else None
+        w_h = scratch.get("cg_wh", shape, np.float32) if (need_m or need_h) else None
+        env = scratch.get("cg_env", shape, np.float32)
+        tmp = scratch.get("cg_tmp", shape, np.float32)
+
+        # Display-space luma proxy Y in [0, 1]
+        np.multiply(red, np.float32(0.2126), out=y)
+        np.multiply(green, np.float32(0.7152), out=tmp)
+        y += tmp
+        np.multiply(blue, np.float32(0.0722), out=tmp)
+        y += tmp
+        np.clip(y, np.float32(0.0), np.float32(1.0), out=y)
+
+        _compute_zone_weights_into(
+            y, u, w_s, w_m, w_h, tmp, grading.blend, grading.balance,
+            need_s=need_s, need_m=need_m, need_h=need_h,
+        )
+
+        # Smooth endpoint envelope 4 * y * (1 - y) anchors pure black/white and prevents gamut blowups.
+        np.subtract(np.float32(1.0), y, out=env)
+        env *= y
+        env *= np.float32(4.0)
+
+        for channel, plane in enumerate((red, green, blue)):
+            has_delta = False
+            if need_s and ds[channel] != 0.0:
+                np.multiply(w_s, ds[channel], out=tmp)
+                has_delta = True
+            if need_m and dm[channel] != 0.0:
+                if has_delta:
+                    np.multiply(w_m, dm[channel], out=u)
+                    tmp += u
+                else:
+                    np.multiply(w_m, dm[channel], out=tmp)
+                    has_delta = True
+            if need_h and dh[channel] != 0.0:
+                if has_delta:
+                    np.multiply(w_h, dh[channel], out=u)
+                    tmp += u
+                else:
+                    np.multiply(w_h, dh[channel], out=tmp)
+                    has_delta = True
+            if has_delta:
+                if not (need_s and ds[channel] != 0.0):
+                    tmp += np.float32(0.0)
+                tmp *= env
+                plane += tmp
+            np.clip(plane, np.float32(0.0), np.float32(1.0), out=out_blk[..., channel])
     return out

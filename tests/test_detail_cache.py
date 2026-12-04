@@ -143,3 +143,170 @@ def test_engine_budget_reuse_wb_source_and_clear(monkeypatch, tmp_path):
     assert engine._geometry.retained_bytes == 0 and engine.retained_bytes <= budget
     engine.clear()
     assert engine.retained_bytes == 0
+
+
+@pytest.mark.parametrize("mode", ["detail", "edge_mask", "both"])
+def test_detail_geometry_cache_reuses_halo_regions_for_detail_and_edge_masks(monkeypatch, tmp_path, mode):
+    import photocoach.app as desktop
+    import photocoach.imaging as imaging
+    from photocoach.detail import CAMERA_RAW_DETAIL
+    from photocoach.gradients import RadialGradient
+    from photocoach.lens import LensCorrections
+
+    rng = np.random.default_rng(1501)
+    full_linear = rng.uniform(0.02, 0.88, (360, 520, 3)).astype(np.float32)
+    full_linear.setflags(write=False)
+    half_linear = full_linear[::2, ::2].copy()
+    half_linear.setflags(write=False)
+
+    path = tmp_path / "halo_cache.ARW"
+    path.write_bytes(b"halo-cache-raw")
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+
+    def decode(source, options, *, half_size):
+        arr = half_linear if half_size else full_linear
+        meta = {
+            "sha256": digest,
+            "visible_size": [520, 360],
+            "output_size": [arr.shape[1], arr.shape[0]],
+            "half_size": half_size,
+            "orientation_flip": 0,
+        }
+        return DecodedPhoto(arr, meta, options, half_size, source)
+
+    monkeypatch.setattr(imaging, "decode_raw", decode)
+    engine = desktop.PreviewEngine()
+    engine.load(path)
+
+    comp = Composition((0.02, 0.02, 0.98, 0.98), angle=3.25)
+    sz = output_size((520, 360), comp)
+    detail_ctrl = CAMERA_RAW_DETAIL if mode in ("detail", "both") else EditValues().detail
+    masks = (
+        (RadialGradient("r1", "Subject", (0.2, 0.2), (0.8, 0.8), exposure_ev=0.35, edge_aware=True),)
+        if mode in ("edge_mask", "both")
+        else ()
+    )
+    state = EditState(
+        digest,
+        path,
+        "halo-session",
+        composition=comp,
+        lens_corrections=LensCorrections(distortion=18.0),
+        detail=detail_ctrl,
+        local_gradients=masks,
+    )
+    rect0 = (120, 80, 340, 240)
+    rect_pan = (144, 104, 364, 264)
+    req0 = DetailRequest(1, sz, rect0, step=1, source_size=(520, 360))
+    req_pan = DetailRequest(2, sz, rect_pan, step=1, source_size=(520, 360))
+
+    px0, _, _ = engine.detail(state, req0)
+    assert engine._geometry.builds == 1
+    assert engine._geometry.hits == 0
+    np.testing.assert_array_equal(px0, render_region(full_linear, state.values, req0))
+    full_u8 = quantize_srgb(render_photo(full_linear, state.values))
+    np.testing.assert_array_equal(px0, full_u8[rect0[1]:rect0[3], rect0[0]:rect0[2]])
+
+    # Warm tonal edit reuses the cached halo-padded geometry patch (0 extra builds).
+    edited = replace(state, exposure_ev=0.45, contrast=0.15)
+    px_edit, _, _ = engine.detail(edited, req0)
+    assert engine._geometry.builds == 1
+    assert engine._geometry.hits == 1
+    np.testing.assert_array_equal(px_edit, render_region(full_linear, edited.values, req0))
+
+    # Nearby 24px pan falls inside margin=128 around halo-padded geom_rect -> hit!
+    px_pan, _, _ = engine.detail(edited, req_pan)
+    assert engine._geometry.builds == 1
+    assert engine._geometry.hits == 2
+    np.testing.assert_array_equal(px_pan, render_region(full_linear, edited.values, req_pan))
+    engine.clear()
+
+
+def test_preview_engine_budget_and_decoded_cache_eviction_counter(monkeypatch, tmp_path):
+    import photocoach.app as desktop
+    import photocoach.imaging as imaging
+    from photocoach.detail import CAMERA_RAW_DETAIL
+    from photocoach.gradients import RadialGradient
+    from photocoach.lens import LensCorrections
+
+    budget = 4_200_000
+    monkeypatch.setattr(desktop, "LINEAR_CACHE_BYTES", budget)
+    monkeypatch.setattr(desktop, "SMALL_RESERVE_BYTES", 256 * 192 * 12)
+    engine = desktop.PreviewEngine()
+    path = tmp_path / "budget.ARW"
+    path.write_bytes(b"budget-raw")
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+
+    def decode(source, options, *, half_size):
+        size = (256, 192) if half_size else (512, 384)
+        arr = np.full((size[1], size[0], 3), 0.2 * options.wb_gains[0], np.float32)
+        arr.setflags(write=False)
+        meta = {
+            "sha256": digest,
+            "visible_size": [512, 384],
+            "output_size": list(size),
+            "half_size": half_size,
+            "orientation_flip": 0,
+        }
+        return DecodedPhoto(arr, meta, options, half_size, source)
+
+    monkeypatch.setattr(imaging, "decode_raw", decode)
+    engine.load(path)
+    state = EditState(
+        digest,
+        path,
+        "budget-session",
+        composition=Composition(angle=3.25),
+        lens_corrections=LensCorrections(distortion=12.0),
+        local_gradients=(RadialGradient("g1", "Mask", (0.2, 0.2), (0.8, 0.8), exposure_ev=0.2, edge_aware=True),),
+    )
+    sz = output_size((512, 384), state.composition)
+    req = DetailRequest(1, sz, (100, 100, 260, 220), source_size=(512, 384), adjusting_edge=160)
+    engine.adjusting(state, req)
+    assert engine.retained_bytes <= budget
+
+    # Switch to combined detail + edge-aware halo and clear stale adjusting buffer if tight.
+    det_state = replace(state, detail=CAMERA_RAW_DETAIL)
+    engine.detail(det_state, req)
+    assert engine.retained_bytes <= budget
+    assert engine._geometry.retained_bytes > 0
+    assert engine.cache.eviction_count >= 1
+
+    # Custom WB full-size detail replaces the prior full reconstruction and increments eviction_count.
+    evictions_before = engine.cache.eviction_count
+    wb_state = replace(det_state, raw_options=RawOptions("custom", (1.25, 1.0, 0.9)))
+    engine.detail(wb_state, req)
+    assert engine.retained_bytes <= budget
+    assert engine.cache.eviction_count > evictions_before
+    engine.clear()
+    assert engine.retained_bytes == 0
+
+
+def test_render_region_composed_rect_validation_and_unpadded_halo_fallback():
+    from photocoach.detail import CAMERA_RAW_DETAIL
+
+    rng = np.random.default_rng(1502)
+    linear = rng.uniform(0.05, 0.85, (180, 260, 3)).astype(np.float32)
+    linear.setflags(write=False)
+    comp = Composition(angle=3.0)
+    sz = output_size((260, 180), comp)
+    rect = (40, 30, 180, 140)
+    req = DetailRequest(1, sz, rect, step=1)
+
+    with pytest.raises(ValueError, match="Cached geometry differs"):
+        render_region(linear, EditValues(composition=comp), req, composed_region=np.zeros((10, 10, 3), np.float32))
+    with pytest.raises(ValueError, match="Cached geometry differs"):
+        render_region(
+            linear,
+            EditValues(composition=comp),
+            req,
+            composed_region=np.zeros((110, 140, 3), np.float32),
+            composed_rect=(0, 0, sz[0] + 1, sz[1]),
+        )
+
+    # Passing unpadded composed_region (for rect) when halo > 0 falls back safely without slicing errors.
+    unpadded = np.zeros((rect[3] - rect[1], rect[2] - rect[0], 3), np.float32)
+    values = EditValues(composition=comp, detail=CAMERA_RAW_DETAIL)
+    actual = render_region(linear, values, req, composed_region=unpadded, workers=1)
+    expected = render_region(linear, values, req, workers=1)
+    np.testing.assert_array_equal(actual, expected)

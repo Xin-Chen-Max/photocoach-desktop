@@ -168,3 +168,87 @@ def test_responsive_toolbar_keeps_actions_visible(window):
             assert window.photo_toolbar.rect().contains(part.geometry())
         a,b,c = [part.geometry() for part in window.photo_toolbar.parts]
         assert not a.intersects(b) and not a.intersects(c) and not b.intersects(c)
+
+
+def test_composition_dialog_cancel_preserves_baseline_and_view(window):
+    import time
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    from photocoach.composition_ui import CompositionDialog
+
+    application = QApplication.instance()
+    window.change_compare(True)
+    center, zoom = window.preview.center, window.preview.zoom
+    before_state = window.store.current
+    dialog = CompositionDialog(
+        window,
+        np.full((80, 120, 3), 0.25, np.float32),
+        (6000, 4000),
+        before_state.values,
+        lang="en",
+    )
+    dialog.show()
+    try:
+        deadline = time.monotonic() + 8.0
+        while not dialog.apply_button.isEnabled():
+            application.processEvents()
+            assert time.monotonic() < deadline
+            time.sleep(0.002)
+        dialog.canvas.setFocus()
+        QTest.keyClick(dialog.canvas, Qt.Key.Key_Right)
+        QTest.keyClick(dialog.canvas, Qt.Key.Key_Escape)
+        application.processEvents()
+        assert not dialog.isVisible()
+    finally:
+        if dialog.isVisible():
+            dialog.reject()
+        worker_deadline = time.monotonic() + 8.0
+        while dialog._worker is not None and time.monotonic() < worker_deadline:
+            application.processEvents()
+            time.sleep(0.002)
+        dialog.deleteLater()
+        application.processEvents()
+    assert window.store.current == before_state
+    assert window.store.current.compare_baseline
+    assert window.preview.center == center and window.preview.zoom == zoom
+    assert window.api_budget.attempts == window.coach.calls == 0
+
+
+def test_curve_keyboard_passive_selection_preserves_baseline_and_nudge_returns_to_edited(window):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+
+    application = QApplication.instance()
+    window.curve_section.set_expanded(True)
+    window.change_compare(True)
+    center, zoom = window.preview.center, window.preview.zoom
+    before_state = window.store.current
+    events_before = len(window.store.events)
+
+    window.edit_scroll.ensureWidgetVisible(window.curve)
+    window.curve.setFocus()
+    application.processEvents()
+
+    # Passive selection, boundary no-op, and Esc clear must NOT leave Baseline or mutate StateStore
+    QTest.keyClick(window.curve, Qt.Key.Key_BracketRight)
+    QTest.keyClick(window.curve, Qt.Key.Key_End)
+    QTest.keyClick(window.curve, Qt.Key.Key_Home)
+    QTest.keyClick(window.curve, Qt.Key.Key_Left)  # endpoint X=0.0 -> no-op
+    QTest.keyClick(window.curve, Qt.Key.Key_Down)  # endpoint Y=0.0 -> no-op
+    application.processEvents()
+    assert window.store.current == before_state
+    assert window.store.current.compare_baseline
+    assert len(window.store.events) == events_before
+    assert window.preview.center == center and window.preview.zoom == zoom
+    assert window.api_budget.attempts == window.coach.calls == 0
+
+    # Actual keyboard nudge returns to Edited at exact zoom/center and commits 1 Undo entry
+    QTest.keyClick(window.curve, Qt.Key.Key_Up)
+    window.curve.finish()
+    application.processEvents()
+    assert not window.store.current.compare_baseline
+    assert window.edited_button.isChecked() and not window.compare.isChecked()
+    assert window.preview.center == center and window.preview.zoom == zoom
+    assert len(window.store.undo_stack) == 1
+    assert window.store.current.rgb_curve[0][1] == pytest.approx(0.01)
+    assert window.api_budget.attempts == window.coach.calls == 0

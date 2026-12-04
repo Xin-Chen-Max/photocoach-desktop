@@ -58,9 +58,9 @@ def parameter_cases():
     for value in (30., 90.):
         add(f'detail_masking_{value:g}', replace(anchor, detail=replace(anchor.detail, masking=value)), anchor)
     add('camera_raw_detail_preset', replace(base, detail=CAMERA_RAW_DETAIL))
-    for name in ('distortion', 'vignetting_ev'):
+    for name in ('distortion', 'vignetting_ev', 'ca_red', 'ca_blue'):
         for sign in (-1, 1):
-            value = sign * (25 if name == 'distortion' else .7)
+            value = sign * (.7 if name == 'vignetting_ev' else 25)
             add(f'lens_{name}_{value:+g}', replace(base, lens_corrections=LensCorrections(**{name: value})))
     add('crop', replace(base, composition=Composition((.1, .1, .9, .9))))
     for angle in (-3.25, 3.25):

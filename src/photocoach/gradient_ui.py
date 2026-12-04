@@ -75,7 +75,8 @@ class GradientEditor(QWidget):
         self.brush_size.setPageStep(20)
         self.brush_size.setValue(round(DEFAULT_BRUSH_RADIUS * 1000))
         self.brush_size.setAccessibleName('Brush size')
-        self.brush_size.setToolTip('Brush diameter relative to the shorter image edge (0.5% to 35%).')
+        self.brush_size.setToolTip('Brush diameter relative to the shorter image edge (0.5% to 35%). Double-click to reset.')
+        self.brush_size.doubleClicked.connect(lambda: self._reset_brush_slider(self.brush_size, round(DEFAULT_BRUSH_RADIUS * 1000)))
         brush_layout.addWidget(self.brush_size_label)
         brush_layout.addWidget(self.brush_size)
         self.brush_feather_label = ParameterLabel()
@@ -83,7 +84,8 @@ class GradientEditor(QWidget):
         self.brush_feather.setRange(0, 100)
         self.brush_feather.setValue(round(DEFAULT_BRUSH_FEATHER * 100))
         self.brush_feather.setAccessibleName('Brush feather')
-        self.brush_feather.setToolTip('Soft transition inside the brush edge: 0% is hard, 100% fades from center.')
+        self.brush_feather.setToolTip('Soft transition inside the brush edge: 0% is hard, 100% fades from center. Double-click to reset.')
+        self.brush_feather.doubleClicked.connect(lambda: self._reset_brush_slider(self.brush_feather, round(DEFAULT_BRUSH_FEATHER * 100)))
         brush_layout.addWidget(self.brush_feather_label)
         brush_layout.addWidget(self.brush_feather)
         self.brush_panel.setVisible(False)
@@ -105,14 +107,22 @@ class GradientEditor(QWidget):
         body.addLayout(switches)
         self.sliders = {}
         self.labels = {}
+        slider_tips = {
+            'exposure_ev': 'Local exposure shift inside this mask (-3.00 to +3.00 EV). Double-click to reset.',
+            'highlights': 'Local highlight adjustment inside this mask (-1.00 to +1.00). Double-click to reset.',
+            'shadows': 'Local shadow adjustment inside this mask (-1.00 to +1.00). Double-click to reset.',
+            'warmth': 'Local warmth color temperature tint (-1.00 to +1.00). Double-click to reset.',
+        }
         for name, title, limit in (('exposure_ev', 'Exposure', 300), ('highlights', 'Highlights', 100), ('shadows', 'Shadows', 100), ('warmth', 'Warmth', 100)):
             label = ParameterLabel()
             slider = EditSlider(Qt.Orientation.Horizontal)
             slider.setRange(-limit, limit)
             slider.setAccessibleName(f'Local gradient {title}')
+            slider.setToolTip(slider_tips[name])
             slider.sliderPressed.connect(self.gestureStarted)
             slider.sliderReleased.connect(self.gestureEnded)
             slider.valueChanged.connect(lambda value, key=name: self._change(**{key: value / 100}))
+            slider.doubleClicked.connect(lambda s=slider, key=name: self._reset_mask_field(s, key, 0.0))
             self.sliders[name] = slider
             self.labels[name] = label
             body.addWidget(label)
@@ -121,20 +131,22 @@ class GradientEditor(QWidget):
         self.feather = EditSlider(Qt.Orientation.Horizontal)
         self.feather.setRange(0, 100)
         self.feather.setAccessibleName('Radial feather')
-        self.feather.setToolTip('Soft transition inside the ellipse: 0% is a hard edge, 100% fades from the center.')
+        self.feather.setToolTip('Soft transition inside the ellipse: 0% is a hard edge, 100% fades from the center. Double-click to reset.')
         self.feather.sliderPressed.connect(self.gestureStarted)
         self.feather.sliderReleased.connect(self.gestureEnded)
         self.feather.valueChanged.connect(lambda value: self._change(feather=value / 100))
+        self.feather.doubleClicked.connect(lambda: self._reset_mask_field(self.feather, 'feather', 0.5))
         body.addWidget(self.feather_label)
         body.addWidget(self.feather)
         self.angle_label = ParameterLabel()
         self.angle = EditSlider(Qt.Orientation.Horizontal)
         self.angle.setRange(-90, 90)
         self.angle.setAccessibleName('Radial angle')
-        self.angle.setToolTip('Tilt angle of the radial light beam (-90° to +90°).')
+        self.angle.setToolTip('Tilt angle of the radial light beam (-90° to +90°). Double-click to reset.')
         self.angle.sliderPressed.connect(self.gestureStarted)
         self.angle.sliderReleased.connect(self.gestureEnded)
         self.angle.valueChanged.connect(lambda value: self._change(angle=float(value)))
+        self.angle.doubleClicked.connect(lambda: self._reset_mask_field(self.angle, 'angle', 0.0))
         body.addWidget(self.angle_label)
         body.addWidget(self.angle)
         self.edge_aware = QCheckBox('Edge-aware')
@@ -144,10 +156,11 @@ class GradientEditor(QWidget):
         self.luma_min = EditSlider(Qt.Orientation.Horizontal)
         self.luma_min.setRange(0, 100)
         self.luma_min.setAccessibleName('Mask luma minimum')
-        self.luma_min.setToolTip('Minimum perceptual luminance targeted by this mask (0% = shadows, 100% = whites).')
+        self.luma_min.setToolTip('Minimum perceptual luminance targeted by this mask (0% = shadows, 100% = whites). Double-click to reset.')
         self.luma_min.sliderPressed.connect(self.gestureStarted)
         self.luma_min.sliderReleased.connect(self.gestureEnded)
         self.luma_min.valueChanged.connect(self._on_luma_min_changed)
+        self.luma_min.doubleClicked.connect(lambda: self._reset_mask_field(self.luma_min, 'luma_min', 0.0))
         body.addWidget(self.luma_min_label)
         body.addWidget(self.luma_min)
         self.luma_max_label = ParameterLabel()
@@ -155,10 +168,11 @@ class GradientEditor(QWidget):
         self.luma_max.setRange(0, 100)
         self.luma_max.setValue(100)
         self.luma_max.setAccessibleName('Mask luma maximum')
-        self.luma_max.setToolTip('Maximum perceptual luminance targeted by this mask (lower to exclude bright skies and avoid halos).')
+        self.luma_max.setToolTip('Maximum perceptual luminance targeted by this mask (lower to exclude bright skies and avoid halos). Double-click to reset.')
         self.luma_max.sliderPressed.connect(self.gestureStarted)
         self.luma_max.sliderReleased.connect(self.gestureEnded)
         self.luma_max.valueChanged.connect(self._on_luma_max_changed)
+        self.luma_max.doubleClicked.connect(lambda: self._reset_mask_field(self.luma_max, 'luma_max', 1.0))
         body.addWidget(self.luma_max_label)
         body.addWidget(self.luma_max)
         self.luma_feather_label = ParameterLabel()
@@ -166,10 +180,11 @@ class GradientEditor(QWidget):
         self.luma_feather.setRange(0, 100)
         self.luma_feather.setValue(round(DEFAULT_LUMA_FEATHER * 100))
         self.luma_feather.setAccessibleName('Mask luma feather')
-        self.luma_feather.setToolTip('Soft falloff width around the luminance range boundaries.')
+        self.luma_feather.setToolTip('Soft falloff width around the luminance range boundaries. Double-click to reset.')
         self.luma_feather.sliderPressed.connect(self.gestureStarted)
         self.luma_feather.sliderReleased.connect(self.gestureEnded)
         self.luma_feather.valueChanged.connect(lambda value: self._change(luma_feather=value / 100))
+        self.luma_feather.doubleClicked.connect(lambda: self._reset_mask_field(self.luma_feather, 'luma_feather', DEFAULT_LUMA_FEATHER))
         body.addWidget(self.luma_feather_label)
         body.addWidget(self.luma_feather)
         self.redraw = QPushButton('Redraw mask')
@@ -234,6 +249,22 @@ class GradientEditor(QWidget):
         self._drawing_brush = bool(active)
         self.brush_panel.setVisible(isinstance(self.selected, BrushMask) or self._drawing_brush)
         self.done.setEnabled(self.selected is not None or self.edit_on_photo.isChecked() or self._drawing_brush)
+
+    def _reset_brush_slider(self, slider: EditSlider, default_val: int) -> None:
+        if slider.isSliderDown():
+            slider.setSliderDown(False)
+        if slider.value() != default_val:
+            slider.setValue(default_val)
+
+    def _reset_mask_field(self, slider: EditSlider, field: str, default: float) -> None:
+        if slider.isSliderDown():
+            slider.setSliderDown(False)
+            self.gestureEnded.emit()
+        current = self.selected
+        if current is None or not hasattr(current, field):
+            return
+        if getattr(current, field) != default:
+            self._change(**{field: default})
 
     def _brush_tool_updated(self, *_):
         self.brush_size_label.setText(f'Brush size  {self.brush_size.value() / 10:.1f}%')
@@ -381,7 +412,7 @@ class GradientController:
         self.editor.set_values(state.local_gradients if state else (), self.drawing_id)
         self.window.coach_text.set_edit_values(state.values if state else None)
         current = self.editor.selected
-        if current and not self.layer.new_drawing:
+        if current and not self.layer.new_drawing and all(self.window.preview.source_size):
             size = self.window.preview.full_size
             if isinstance(current, BrushMask):
                 points = [self.layer.canvas_point(p) for s in current.strokes for p in s.points]
@@ -425,6 +456,8 @@ class GradientController:
         if not redraw and len(self.editor.values) >= 4:
             return
         self.window.pick_wb.setChecked(False)
+        if hasattr(self.window, 'coach_roi_button'):
+            self.window.coach_roi_button.setChecked(False)
         if hasattr(self.window, 'spots_editor'):
             self.window.spots_editor.edit_on_photo.setChecked(False)
         selected = self.editor.selected
@@ -509,7 +542,16 @@ class GradientController:
             self.window.clipping.blockSignals(True)
             self.window.clipping.setChecked(False)
             self.window.clipping.blockSignals(False)
+        if self.editor.show_mask.isChecked() or self.window.clipping.isChecked():
+            if hasattr(self.window, "histogram"):
+                self.window.histogram.set_channel_clipping_checked(False)
+            if hasattr(self.window.preview, "set_channel_clipping_mode"):
+                self.window.preview.set_channel_clipping_mode("off")
         if self.editor.edit_on_photo.isChecked():
+            if hasattr(self.window, 'set_split_compare') and getattr(self.window, '_split_compare', False):
+                self.window.set_split_compare(False)
+            if hasattr(self.window, 'coach_roi_button'):
+                self.window.coach_roi_button.setChecked(False)
             if hasattr(self.window, 'spots_editor'):
                 self.window.spots_editor.edit_on_photo.setChecked(False)
         else:
@@ -524,13 +566,22 @@ class GradientController:
         self.window.preview.overlay_generation += 1
         self.window.preview.clear_overlay()
         self.window.preview.update()
-        self.show_notice()
+        if hasattr(self.window, '_refresh_view_notice'):
+            self.window._refresh_view_notice()
+        else:
+            self.show_notice()
         if self.window.store.current and not self.window._exporting:
             self.window.request_preview(interactive=self.window.store.gesture_active)
 
     def show_notice(self):
-        self.window.view_notice.setText('SDR: red highs / blue blacks' if self.window.clipping.isChecked() else
-                                        'Selected mask overlay' if self.editor.show_mask.isChecked() and self.editor.selected else '')
+        from .i18n import tr
+        self.window.view_notice.setText(
+            tr('SDR: red highs / blue blacks', 'SDR 溢出：红高光 / 蓝暗部')
+            if self.window.clipping.isChecked()
+            else tr('Selected mask overlay', '当前蒙版覆盖层')
+            if self.editor.show_mask.isChecked() and self.editor.selected
+            else ''
+        )
 
     def end_geometry(self, cancel=False):
         window = self.window

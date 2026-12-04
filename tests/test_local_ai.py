@@ -1073,6 +1073,126 @@ def test_ollama_tool_turns_keep_native_thinking_strip_history_and_use_8192_budge
     assert "format" in final_turn and "tools" not in final_turn
 
 
+def test_local_models_dialog_accessibility_tab_order_high_dpi_and_esc(tmp_path):
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtGui import QFontDatabase
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QAbstractItemView, QAbstractSpinBox, QComboBox, QWidget
+    from photocoach.i18n import set_global_language
+    from photocoach.local_models_ui import LocalModelsDialog
+    from photocoach.theme import STYLE
+
+    app = QApplication.instance() or QApplication([])
+    font_ids = [
+        fid
+        for path in ("C:/Windows/Fonts/segoeui.ttf", "C:/Windows/Fonts/msyh.ttc")
+        if (fid := QFontDatabase.addApplicationFont(path)) >= 0
+    ]
+    assets_dir = (Path(__file__).resolve().parents[1] / "src/photocoach/assets").as_posix()
+    store = runtime.LocalSettingsStore(tmp_path / "local.json")
+    rt = runtime.LocalRuntime(store=store)
+    hw = runtime.LocalHardwareInfo(
+        system_ram_bytes=32 * 1024**3,
+        vram_bytes=16 * 1024**3,
+        free_disk_bytes=120 * 1024**3,
+        gpu_name="RTX 4080",
+    )
+    try:
+        for lang in ("en", "zh"):
+            set_global_language(lang)
+            dlg = LocalModelsDialog(
+                None,
+                rt,
+                runtime.LocalConfig(model_dir=str(tmp_path / "models")),
+                hardware=hw,
+            )
+            try:
+                dlg.setStyleSheet(STYLE.replace("@assets@", assets_dir))
+                dlg.show()
+                app.processEvents()
+
+                assert dlg.accessibleName().strip()
+                assert dlg.body_scroll.focusPolicy() == Qt.FocusPolicy.NoFocus
+                assert dlg.model_table.tabKeyNavigation() is False
+                assert dlg.minimumSizeHint().width() <= 560
+                assert dlg.minimumSizeHint().height() <= 280
+
+                # Column 4 renders untruncated content width at tight/narrow widths and stretches cleanly when wider.
+                assert dlg.model_table.columnWidth(4) >= dlg.model_table.sizeHintForColumn(4)
+                dlg.resize(900, 640)
+                app.processEvents()
+                assert dlg.model_table.columnWidth(4) >= max(210, dlg.model_table.sizeHintForColumn(4))
+
+                # Narrow 2.0x DPI-equivalent dimensions keep pinned action/footer rows inside dialog and 0px body hbar.
+                dlg.resize(540, 340)
+                app.processEvents()
+                assert dlg.body_scroll.horizontalScrollBar().maximum() == 0
+                assert dlg.model_table.columnWidth(4) >= dlg.model_table.sizeHintForColumn(4)
+                controls = (
+                    dlg.detect, dlg.download, dlg.verify, dlg.delete_button,
+                    dlg.use, dlg.cancel_button, dlg.stop,
+                    dlg.install, dlg.choose_engine, dlg.close_button,
+                )
+                for ctrl in controls:
+                    assert dlg.rect().contains(ctrl.mapTo(dlg, QPoint(ctrl.width() - 1, ctrl.height() - 1)))
+
+                # Every tabbable control has a non-empty localized accessibleName and deterministic visual order.
+                ordered = [
+                    dlg.service_mode, dlg.port, dlg.models, dlg.calls, dlg.folder, dlg.browse,
+                    dlg.model_table, dlg.detect, dlg.download, dlg.verify, dlg.delete_button,
+                    dlg.use, dlg.cancel_button, dlg.stop, dlg.install, dlg.choose_engine, dlg.close_button,
+                ]
+                for ctrl in ordered:
+                    assert ctrl.accessibleName().strip(), ctrl
+                expected = [ctrl for ctrl in ordered if ctrl.isEnabled()]
+                chain = []
+                cur = dlg.service_mode
+                seen = set()
+                while id(cur) not in seen and len(seen) < 200:
+                    seen.add(id(cur))
+                    if (cur.focusPolicy() & Qt.FocusPolicy.TabFocus) and cur.isVisibleTo(dlg) and cur.isEnabled():
+                        if not isinstance(cur.parentWidget(), (QAbstractSpinBox, QComboBox)):
+                            if not (cur.parentWidget() and isinstance(cur.parentWidget().parentWidget(), QAbstractItemView)):
+                                if cur in expected:
+                                    chain.append(cur)
+                    cur = cur.nextInFocusChain()
+                assert chain == expected
+
+                # Existing mode disables folder/browse/choose_engine cleanly
+                dlg.service_mode.setCurrentIndex(dlg.service_mode.findData("existing"))
+                app.processEvents()
+                assert not dlg.folder.isEnabled() and not dlg.browse.isEnabled() and not dlg.choose_engine.isEnabled()
+                dlg.service_mode.setCurrentIndex(dlg.service_mode.findData("managed"))
+                app.processEvents()
+
+                # Busy Esc cancellation sets pending close + feedback, and resets _pending_close cleanly
+                busy_cancel = threading.Event()
+                dlg.worker = object()
+                dlg.cancel = busy_cancel
+                QTest.keyClick(dlg, Qt.Key.Key_Escape)
+                app.processEvents()
+                assert busy_cancel.is_set() and dlg._pending_close is not None and dlg.isVisible()
+                assert "Cancelling" in dlg.status.text() or "正在取消" in dlg.status.text()
+                dlg.worker = None
+                dlg.finished_operation(("stopped", dlg.config), None)
+                app.processEvents()
+                assert not dlg.isVisible() and dlg._pending_close is None
+
+                dlg.show()
+                app.processEvents()
+                QTest.keyClick(dlg, Qt.Key.Key_Escape)
+                app.processEvents()
+                assert not dlg.isVisible()
+            finally:
+                dlg.close()
+                dlg.deleteLater()
+    finally:
+        set_global_language("en")
+        for fid in font_ids:
+            QFontDatabase.removeApplicationFont(fid)
+        app.processEvents()
+
+
 
 
 

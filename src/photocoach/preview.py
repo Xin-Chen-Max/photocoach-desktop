@@ -6,8 +6,6 @@ from PIL import Image
 from dataclasses import dataclass
 import math
 from concurrent.futures import CancelledError
-from concurrent.futures import ThreadPoolExecutor
-import os
 
 from .adjustments import render_edit, required_halo
 from .detail import DETAIL_HALO_PX
@@ -15,18 +13,24 @@ from .imaging import quantize_srgb
 from .state import EditValues
 from .composition import output_size, sample_composition
 from .render_timing import timed
-from .scratch import ScratchPool
+from .scratch import (
+    STRIP_POOL as _STRIP_POOL,
+    STRIP_WORKERS as _STRIP_WORKERS,
+    ScratchPool,
+    in_strip_worker,
+    run_strip_tasks,
+    strip_worker_scope,
+)
 from .gradients import RenderGeometry
+
+
+_DEFAULT_RENDER_EDIT = render_edit
+_DEFAULT_SAMPLE_COMPOSITION = sample_composition
 
 
 LINEAR_CACHE_BYTES = 512 * 1024 * 1024
 SMALL_RESERVE_BYTES = 1600 * 1600 * 3 * 4
 DISPLAY_CACHE_BYTES = 64 * 1024 * 1024
-
-# One image job remains active. Within it, at most four independent native row
-# strips can run; never submit the whole image to an unbounded future queue.
-_STRIP_WORKERS = min(4, max(1, os.cpu_count() or 1))
-_STRIP_POOL = ThreadPoolExecutor(max_workers=_STRIP_WORKERS, thread_name_prefix="photo-strip")
 
 
 def oriented_size(metadata: dict) -> tuple[int, int]:
@@ -57,8 +61,9 @@ def visible_region(full_size, viewport, center, zoom: float, dpr: float) -> tupl
 
 
 def render_region(linear: np.ndarray, values: EditValues, request: DetailRequest, *,
-                  composed_region: np.ndarray | None = None, cancel=None, workers=None,
-                  timer=None) -> np.ndarray:
+                  composed_region: np.ndarray | None = None,
+                  composed_rect: tuple[int, int, int, int] | None = None,
+                  cancel=None, workers=None, timer=None) -> np.ndarray:
     """Pointwise full-resolution processing in strips; display-only BOX reduction.
 
     At 100% (step=1), these are exactly the full export's 8-bit pixels. Smaller
@@ -73,83 +78,143 @@ def render_region(linear: np.ndarray, values: EditValues, request: DetailRequest
             and 0 <= top < bottom <= request.full_size[1]):
         raise ValueError("Invalid detail region.")
     width, height = right - left, bottom - top
-    if composed_region is not None and (composed_region.shape != (height, width, 3)
-                                       or composed_region.dtype != np.float32):
-        raise ValueError("Cached geometry differs from the requested native region.")
+    if composed_region is not None:
+        c_left, c_top, c_right, c_bottom = request.rect if composed_rect is None else composed_rect
+        if not (0 <= c_left < c_right <= request.full_size[0] and 0 <= c_top < c_bottom <= request.full_size[1]):
+            raise ValueError("Cached geometry differs from the requested native region.")
+        if composed_region.shape != (c_bottom - c_top, c_right - c_left, 3) or composed_region.dtype != np.float32:
+            raise ValueError("Cached geometry differs from the requested native region.")
+    else:
+        c_left = c_top = c_right = c_bottom = 0
     output_w, output_h = math.ceil(width / step), math.ceil(height / step)
     # Leave room in the display budget for the separate <=1600px quick image.
     if output_w * output_h * 3 + 1600 * 1600 * 3 > DISPLAY_CACHE_BYTES:
         raise MemoryError("The visible detail exceeds the display buffer budget. Resize the window or zoom in.")
     result = np.empty((output_h, output_w, 3), dtype=np.uint8)
-    rows = max(step, (128 // step) * step)
+    halo = required_halo(values)
+    base_rows = 256 if halo > 0 else 128
+    max_rows = max(step, (base_rows // step) * step)
+    parallel = _STRIP_WORKERS if workers is None else max(1, min(_STRIP_WORKERS, workers))
+    n_strips = math.ceil(height / max_rows)
+    if in_strip_worker() or width * height < 500_000 or n_strips <= 1:
+        parallel = 1
+    if parallel > 1 and n_strips > 1 and (height % step == 0):
+        target_strips = math.ceil(n_strips / parallel) * parallel if (halo == 0 or n_strips <= parallel) else n_strips
+        balanced = math.ceil(height / target_strips / step) * step
+        rows = min(max_rows, max(step, balanced))
+    else:
+        rows = max_rows
     pool = ScratchPool()
+    need_geo_out = bool(
+        values.composition.angle
+        or values.lens_corrections.distortion
+        or (linear.shape[1], linear.shape[0]) != request.full_size
+    )
+    use_default_geo = sample_composition is _DEFAULT_SAMPLE_COMPOSITION
+    use_default_edit = render_edit is _DEFAULT_RENDER_EDIT
+
     def strip(offset):
-        if cancel is not None and cancel.is_set():
-            raise CancelledError()
-        scratch = pool.for_thread()
-        count = min(rows, height - offset)
-        halo = required_halo(values)
-        if halo > 0:
-            p_left = max(0, left - halo)
-            p_right = min(request.full_size[0], right + halo)
-            p_top = max(0, top + offset - halo)
-            p_bottom = min(request.full_size[1], top + offset + count + halo)
-            with timed(timer, "geometry"):
-                region = sample_composition(linear, values.composition,
-                                            rect=(p_left, p_top, p_right, p_bottom),
-                                            scratch=scratch, distortion=values.lens_corrections.distortion)
-            padded = render_edit(region, values, cancel=cancel, timer=timer, scratch=scratch,
-                geometry=RenderGeometry((linear.shape[1],linear.shape[0]),values.composition,
-                                        (p_left,p_top,p_right,p_bottom),(p_right-p_left,p_bottom-p_top),values.lens_corrections.distortion),
-                source_linear=linear)
-            rendered = padded[top + offset - p_top : top + offset - p_top + count,
-                              left - p_left : left - p_left + width]
-        else:
-            with timed(timer, "geometry"):
-                region = (sample_composition(linear, values.composition,
-                                            rect=(left, top+offset, right, top+offset+count),
-                                            scratch=scratch, distortion=values.lens_corrections.distortion)
-                          if composed_region is None else composed_region[offset:offset+count])
-            rendered = render_edit(region, values, cancel=cancel, timer=timer, scratch=scratch,
-                geometry=RenderGeometry((linear.shape[1],linear.shape[0]),values.composition,
-                                        (left,top+offset,right,top+offset+count),(width,count),values.lens_corrections.distortion),
-                source_linear=linear)
-        if step != 1:
-            size = (output_w, math.ceil(count / step))
-            with timed(timer, "reduction"):
-                rendered = np.stack([np.asarray(Image.fromarray(rendered[:, :, channel]).resize(
-                    size, Image.Resampling.BOX)) for channel in range(3)], axis=2)
-        with timed(timer, "quantize"):
-            return offset, count, quantize_srgb(rendered)
+        with strip_worker_scope():
+            if cancel is not None and cancel.is_set():
+                raise CancelledError()
+            scratch = pool.for_thread()
+            count = min(rows, height - offset)
+            if halo > 0:
+                p_left = max(0, left - halo)
+                p_right = min(request.full_size[0], right + halo)
+                p_top = max(0, top + offset - halo)
+                p_bottom = min(request.full_size[1], top + offset + count + halo)
+                pw, ph = p_right - p_left, p_bottom - p_top
+                with timed(timer, "geometry"):
+                    if (composed_region is not None and c_left <= p_left and c_top <= p_top
+                            and c_right >= p_right and c_bottom >= p_bottom):
+                        region = composed_region[p_top - c_top : p_bottom - c_top,
+                                                 p_left - c_left : p_right - c_left]
+                    else:
+                        geo_out = scratch.get("rr_geo", (ph, pw, 3), np.float32) if (need_geo_out and use_default_geo) else None
+                        geo_kw = {"out": geo_out} if geo_out is not None else {}
+                        region = sample_composition(linear, values.composition,
+                                                    rect=(p_left, p_top, p_right, p_bottom),
+                                                    scratch=scratch, distortion=values.lens_corrections.distortion,
+                                                    **geo_kw)
+                geo = RenderGeometry(
+                    (linear.shape[1], linear.shape[0]), values.composition,
+                    (p_left, p_top, p_right, p_bottom), (pw, ph), values.lens_corrections.distortion,
+                )
+                if use_default_edit:
+                    v_x0 = left - p_left
+                    v_y0 = top + offset - p_top
+                    rendered = render_edit(
+                        region, values, cancel=cancel, timer=timer, scratch=scratch,
+                        geometry=geo, source_linear=linear,
+                        valid_rect=(v_x0, v_y0, v_x0 + width, v_y0 + count),
+                        out=scratch.get("rr_out", (count, width, 3), np.float32),
+                    )
+                else:
+                    padded = render_edit(
+                        region, values, cancel=cancel, timer=timer, scratch=scratch,
+                        geometry=geo, source_linear=linear,
+                    )
+                    rendered = padded[top + offset - p_top : top + offset - p_top + count,
+                                      left - p_left : left - p_left + width]
+            else:
+                with timed(timer, "geometry"):
+                    if (composed_region is not None and c_left <= left and c_top <= top + offset
+                            and c_right >= right and c_bottom >= top + offset + count):
+                        region = composed_region[top + offset - c_top : top + offset + count - c_top,
+                                                 left - c_left : right - c_left]
+                    else:
+                        geo_out = scratch.get("rr_geo", (count, width, 3), np.float32) if (need_geo_out and use_default_geo) else None
+                        geo_kw = {"out": geo_out} if geo_out is not None else {}
+                        region = sample_composition(linear, values.composition,
+                                                    rect=(left, top+offset, right, top+offset+count),
+                                                    scratch=scratch, distortion=values.lens_corrections.distortion,
+                                                    **geo_kw)
+                geo = RenderGeometry(
+                    (linear.shape[1], linear.shape[0]), values.composition,
+                    (left, top + offset, right, top + offset + count), (width, count),
+                    values.lens_corrections.distortion,
+                )
+                if use_default_edit:
+                    rendered = render_edit(
+                        region, values, cancel=cancel, timer=timer, scratch=scratch,
+                        geometry=geo, source_linear=linear,
+                        out=scratch.get("rr_out", (count, width, 3), np.float32),
+                    )
+                else:
+                    rendered = render_edit(
+                        region, values, cancel=cancel, timer=timer, scratch=scratch,
+                        geometry=geo, source_linear=linear,
+                    )
+            if step != 1:
+                size = (output_w, math.ceil(count / step))
+                with timed(timer, "reduction"):
+                    rendered = np.stack([np.asarray(Image.fromarray(rendered[:, :, channel]).resize(
+                        size, Image.Resampling.BOX)) for channel in range(3)], axis=2)
+            with timed(timer, "quantize"):
+                return offset, count, quantize_srgb(rendered, scratch=scratch)
     # Small views avoid thread handoff. Identical strips/reduction boundaries
     # preserve exact pixels at every scale, independent of completion order.
-    parallel = _STRIP_WORKERS if workers is None else max(1, min(_STRIP_WORKERS, workers))
-    if width * height < 2_000_000:
-        parallel = 1
-    offsets = range(0, height, rows)
-    for batch in range(0, len(offsets), parallel):
-        if cancel is not None and cancel.is_set():
-            raise CancelledError()
-        selected = offsets[batch:batch+parallel]
-        futures = []
-        try:
-            if parallel > 1:
-                for offset in selected:
-                    futures.append(_STRIP_POOL.submit(strip, offset))
-            for item in (future.result() for future in futures) if futures else map(strip, selected):
-                offset, count, pixels = item
-                result[offset // step:(offset + count + step - 1) // step] = pixels
-        finally:
-            # Do not let obsolete strips outlive this image job or its decoded
-            # buffers. A cancelled worker checks between bounded tone blocks.
-            for future in futures:
-                future.cancel()
-            for future in futures:
-                if not future.cancelled():
-                    try:
-                        future.result()
-                    except Exception:
-                        pass
+    offsets = list(range(0, height, rows))
+    if parallel == 1:
+        for offset in offsets:
+            if cancel is not None and cancel.is_set():
+                raise CancelledError()
+            _, count, pixels = strip(offset)
+            result[offset // step : (offset + count + step - 1) // step] = pixels
+    else:
+        def store_strip(strip_result) -> None:
+            offset, count, pixels = strip_result
+            result[offset // step : (offset + count + step - 1) // step] = pixels
+
+        run_strip_tasks(
+            offsets,
+            strip,
+            workers=parallel,
+            cancel=cancel,
+            pool=_STRIP_POOL,
+            on_result=store_strip,
+        )
     result.setflags(write=False)
     return result
 

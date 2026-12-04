@@ -325,32 +325,37 @@ def test_reader_is_modeless_retains_size_and_follows_question_and_state(applicat
 
 def test_reader_disclosure_scroll_and_navigation_are_local(application):
     panel = CoachResponsePanel()
-    panel.output.show_feedback(feedback(answer="A long answer. " * 120, next_step_or_stop="Use the RGB curve."))
-    panel.reader_button.trigger()
+    try:
+        panel.output.show_feedback(feedback(answer="A long answer. " * 120, next_step_or_stop="Use the RGB curve."))
+        panel.reader_button.trigger()
+        application.processEvents()
+        panel.reader_sections[2].click()
+        assert panel.reader_output.verticalScrollBar().value() > 0
+        panel.reader_output.anchorClicked.emit(QUrl("photocoach:evidence"))
+        assert panel.reader_output.evidence_expanded and not panel.output.evidence_expanded
+        assert "Observed: Dark rocks." in panel.reader_output.toPlainText()
+        scrollbar = panel.reader_output.verticalScrollBar()
+        scrollbar.setValue(scrollbar.maximum() // 2)
+        position = scrollbar.value()
+        panel.output.keep_as_reference("photo-a", "session-a", 8)
+        assert panel.reader_output.evidence_expanded and scrollbar.value() == position
+        controls = []
+        panel.locateRequested.connect(controls.append)
+        panel.reader_output.anchorClicked.emit(QUrl("https://example.invalid"))
+        panel.reader_output.anchorClicked.emit(QUrl("photocoach:locate/saturation"))
+        assert controls == [] and panel.reader.isVisible()
+        panel.reader_output.anchorClicked.emit(QUrl("photocoach:locate/rgb_curve"))
+        assert controls == ["rgb_curve"] and panel.reader.isHidden()
+        panel.output.show_feedback(feedback(answer="New response."))
+        panel.reader_button.trigger()
+        assert "New response." in panel.reader_output.toPlainText()
+        assert not panel.reader_output.evidence_expanded
+        assert panel.reader_output.verticalScrollBar().value() == 0
+    finally:
+        panel.reader.close()
+        panel.close()
+        panel.deleteLater()
     application.processEvents()
-    panel.reader_sections[2].click()
-    assert panel.reader_output.verticalScrollBar().value() > 0
-    panel.reader_output.anchorClicked.emit(QUrl("photocoach:evidence"))
-    assert panel.reader_output.evidence_expanded and not panel.output.evidence_expanded
-    assert "Observed: Dark rocks." in panel.reader_output.toPlainText()
-    scrollbar = panel.reader_output.verticalScrollBar()
-    scrollbar.setValue(scrollbar.maximum() // 2)
-    position = scrollbar.value()
-    panel.output.keep_as_reference("photo-a", "session-a", 8)
-    assert panel.reader_output.evidence_expanded and scrollbar.value() == position
-    controls = []
-    panel.locateRequested.connect(controls.append)
-    panel.reader_output.anchorClicked.emit(QUrl("https://example.invalid"))
-    panel.reader_output.anchorClicked.emit(QUrl("photocoach:locate/saturation"))
-    assert controls == [] and panel.reader.isVisible()
-    panel.reader_output.anchorClicked.emit(QUrl("photocoach:locate/rgb_curve"))
-    assert controls == ["rgb_curve"] and panel.reader.isHidden()
-    panel.output.show_feedback(feedback(answer="New response."))
-    panel.reader_button.trigger()
-    assert "New response." in panel.reader_output.toPlainText()
-    assert not panel.reader_output.evidence_expanded
-    assert panel.reader_output.verticalScrollBar().value() == 0
-    panel.deleteLater()
 
 
 def test_hidden_reader_does_not_relayout_during_edits(application, monkeypatch):
@@ -807,3 +812,1413 @@ def test_send_review_dialog_zero_jitter_on_turns_and_details(application):
 
     dialog.reject()
     dialog.deleteLater()
+
+
+def test_send_review_dialog_bilingual_zh_auto_reveal_details_and_compact_15x_fit(
+    application,
+) -> None:
+    import time
+    import numpy as np
+    from PySide6.QtCore import QPoint
+    from photocoach.api_coach import ApiConfig, CoachRequest
+    from photocoach.budget import SessionBudget
+    from photocoach.coach_ui import SendReviewDialog
+    from photocoach.i18n import set_global_language
+    from photocoach.state import EDIT_PIPELINE_VERSION, EditValues
+
+    preview = np.full((32, 48, 3), 120, dtype=np.uint8)
+    request = CoachRequest(
+        request_id="req-zh-1",
+        photo_id="photo-1",
+        session_id="sess-1",
+        state_version=2,
+        before_state_version=0,
+        pipeline_version=EDIT_PIPELINE_VERSION,
+        goal="Keep sky texture clean.",
+        question="Should I lift shadows?",
+        parameters=EditValues(goal="Keep sky texture clean.", exposure_ev=0.25).to_dict(),
+        before_parameters=EditValues(goal="Keep sky texture clean.", exposure_ev=0.0).to_dict(),
+        recent_operations=(
+            {
+                "sequence": 1,
+                "type": "parameter",
+                "parameter": "exposure_ev",
+                "state_version": 2,
+                "before": 0.0,
+                "after": 0.25,
+            },
+        ),
+        before_preview=preview,
+        current_preview=preview,
+        source_size=(640, 480),
+    )
+    config = ApiConfig(model="gpt-5-mini")
+    budget = SessionBudget(call_limit=5)
+
+    set_global_language("zh")
+    dialog = SendReviewDialog(None, request, config, budget)
+    try:
+        dialog.resize(493, 473)
+        dialog.show()
+        for _ in range(5):
+            application.processEvents()
+
+        vp = dialog.body_scroll.viewport()
+        skip_bottom = dialog.skip_session.mapTo(vp, QPoint(0, dialog.skip_session.height())).y()
+        details_bottom = dialog.details_button.mapTo(
+            vp, QPoint(0, dialog.details_button.height())
+        ).y()
+        assert skip_bottom <= vp.height(), (skip_bottom, vp.height())
+        assert details_bottom <= vp.height(), (details_bottom, vp.height())
+
+        from PySide6.QtWidgets import QPushButton
+
+        assert dialog.skip_session.text() == "本次会话不再提示确认"
+        assert dialog.details_button.text() == "查看发送详情"
+        btn_texts = [btn.text() for btn in dialog.findChildren(QPushButton)]
+        assert "发送" in btn_texts
+        assert "取消" in btn_texts
+        assert "咨询 AI 教练" in dialog.windowTitle()
+        label_texts = [lbl.text() for lbl in dialog.findChildren(type(dialog._summary_label))]
+        assert any("提问" in txt for txt in label_texts)
+        assert any("编辑目标" in txt for txt in label_texts)
+
+        dialog.details_button.click()
+        for _ in range(5):
+            time.sleep(0.01)
+            application.processEvents()
+        assert dialog.details.isVisible()
+        assert dialog.body_scroll.verticalScrollBar().value() > 0
+        details_text = "\n".join(
+            lbl.text() for lbl in dialog.details.findChildren(type(dialog._summary_label))
+        )
+        assert "模型" in details_text and "发送目标" in details_text
+
+        dialog.details_button.click()
+        for _ in range(5):
+            time.sleep(0.01)
+            application.processEvents()
+        assert not dialog.details.isVisible()
+        assert dialog.body_scroll.verticalScrollBar().value() == 0
+    finally:
+        set_global_language("en")
+        dialog.reject()
+        dialog.deleteLater()
+        application.processEvents()
+
+
+def test_coach_action_display_labels_startup_reply_options_and_trial_apply_cta(
+    application,
+) -> None:
+    import numpy as np
+    from photocoach.coach import CoachFeedback
+    from photocoach.coach_actions import CoachAction
+    from photocoach.coach_agent import AgentReport
+    from photocoach.coach_view import CoachResponsePanel
+    from photocoach.i18n import set_global_language
+
+    set_global_language("en")
+    panel = CoachResponsePanel()
+    try:
+        assert panel.more_button.text() == "Reply options"
+
+        preview = np.full((32, 48, 3), 120, dtype=np.uint8)
+        actions = (
+            CoachAction(
+                id="a1",
+                label="lens_corrections.ca_red → 30",
+                parameter="lens_corrections.ca_red",
+                new_value=30,
+            ),
+            CoachAction(
+                id="a2",
+                label="detail.sharpening → 40",
+                parameter="detail.sharpening",
+                new_value=40,
+            ),
+            CoachAction(
+                id="a3",
+                label="color_grading.shadows.hue → 210°",
+                parameter="color_grading.shadows.hue",
+                new_value=210,
+            ),
+            CoachAction(
+                id="a4",
+                label="color_mixer.red.hue → 15",
+                parameter="color_mixer",
+                new_value=None,
+            ),
+            CoachAction(
+                id="a5",
+                label="shadows → 0.22",
+                parameter="shadows",
+                new_value=0.22,
+            ),
+        )
+        report = AgentReport(
+            status="review",
+            can_apply=True,
+            current_preview=preview,
+            trial_preview=preview,
+        )
+        feedback = CoachFeedback(
+            photo_id="photo-1",
+            session_id="sess-1",
+            state_version=1,
+            main_change="Lift shadows gently and tame edge fringing.",
+            reason="Edge contrast shows slight chromatic fringing.",
+            next_step_or_stop="Check highlights after applying.",
+            observe_and_stop_when="Stop when sky texture holds.",
+            evidence=("highlight margin ok",),
+            actions=actions,
+            agent_report=report,
+        )
+        panel.output.show_feedback(feedback)
+        application.processEvents()
+
+        raw_tokens = (
+            "lens_corrections.",
+            "detail.",
+            "color_grading.",
+            "color_mixer.",
+            "exposure_ev",
+            "shadows →",
+        )
+        en_rendered = "\n".join(
+            [
+                panel.changes_label.text(),
+                panel.output.toPlainText(),
+                panel.output.response_text(),
+                panel.reader_output.toPlainText(),
+            ]
+        )
+        for token in raw_tokens:
+            assert token not in en_rendered, (token, en_rendered)
+        assert "CA Red/Cyan" in en_rendered
+        assert "Sharpening" in en_rendered
+        assert "Color Mixer · Red Hue" in en_rendered
+        panel.copy_response()
+        assert panel.copy_button.text() == "Copied"
+
+        assert "#3566a5" in panel.trial_apply.styleSheet().lower()
+
+        panel.set_language("zh")
+        set_global_language("zh")
+        panel.output.show_feedback(feedback)
+        application.processEvents()
+        zh_rendered = "\n".join(
+            [
+                panel.changes_label.text(),
+                panel.output.toPlainText(),
+                panel.reader_output.toPlainText(),
+            ]
+        )
+        for token in raw_tokens:
+            assert token not in zh_rendered, (token, zh_rendered)
+        assert "色彩分级 · 阴影色相 Shadows Hue" in zh_rendered
+        assert "混色器 · 红色色相 Red Hue" in zh_rendered
+        assert "红青色差" in zh_rendered
+        assert "锐化" in zh_rendered
+        assert "定位到 高光 Highlights →" in zh_rendered
+        assert "色彩分级 · Shadows Hue" not in zh_rendered
+        assert "混色器 · Red Hue" not in zh_rendered
+        panel.copy_response()
+        assert panel.copy_button.text() == "已复制"
+
+        blocked_report = AgentReport(
+            status="blocked",
+            can_apply=False,
+            current_preview=preview,
+            trial_preview=preview,
+        )
+        blocked_feedback = CoachFeedback(
+            photo_id="photo-1",
+            session_id="sess-1",
+            state_version=2,
+            main_change="Hold edits.",
+            reason="Pending check.",
+            next_step_or_stop="Inspect shadow region.",
+            observe_and_stop_when="Wait.",
+            evidence=(),
+            actions=actions,
+            agent_report=blocked_report,
+        )
+        panel.output.show_feedback(blocked_feedback)
+        application.processEvents()
+        assert "#3566a5" not in panel.trial_apply.styleSheet().lower()
+    finally:
+        set_global_language("en")
+        panel.close()
+        panel.deleteLater()
+        application.processEvents()
+
+
+def test_secondary_coach_dialogs_accessibility_tab_order_high_dpi_and_trial_keyboard(application, tmp_path) -> None:
+    import numpy as np
+    from PySide6.QtCore import QPoint
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QAbstractButton, QAbstractItemView, QAbstractSpinBox, QComboBox, QScrollArea, QTextBrowser, QTextEdit, QWidget
+    from photocoach.api_coach import ApiConfig, GEMINI_ENDPOINT
+    from photocoach.budget import SessionBudget
+    from photocoach.coach import CoachFeedback, build_request
+    from photocoach.coach_actions import CoachAction
+    from photocoach.coach_agent import AgentReport
+    from photocoach.coach_ui import ApiSettingsDialog, SendReviewDialog, TextProbeReviewDialog
+    from photocoach.coach_view import CoachResponsePanel, TrialCompareWidget
+    from photocoach.i18n import set_global_language
+    from photocoach.settings import SettingsStore
+    from photocoach.state import StateStore
+
+    def _audit_dialog(dlg):
+        assert dlg.accessibleName().strip()
+        for sa in dlg.findChildren(QScrollArea):
+            if sa.isVisibleTo(dlg):
+                assert sa.focusPolicy() == Qt.FocusPolicy.NoFocus
+                assert sa.horizontalScrollBar().maximum() == 0
+        for te in dlg.findChildren(QTextEdit):
+            if not isinstance(te, QTextBrowser):
+                assert te.tabChangesFocus() is True
+        tabbable = []
+        for w in dlg.findChildren(QWidget):
+            if not w.isVisibleTo(dlg) or not (w.focusPolicy() & Qt.FocusPolicy.TabFocus):
+                continue
+            if isinstance(w.parentWidget(), (QAbstractSpinBox, QComboBox)):
+                continue
+            if w.parentWidget() and isinstance(w.parentWidget().parentWidget(), QAbstractItemView):
+                continue
+            assert w.accessibleName().strip(), (w.metaObject().className(), w.objectName())
+            pos = w.mapTo(dlg, QPoint(0, 0))
+            tabbable.append((pos.y(), pos.x(), w))
+        return tabbable
+
+    def _walk_tabbable(dlg, start, allowed):
+        chain = []
+        cur = start
+        seen = set()
+        while id(cur) not in seen and len(seen) < 200:
+            seen.add(id(cur))
+            if (cur.focusPolicy() & Qt.FocusPolicy.TabFocus) and cur.isVisibleTo(dlg) and cur.isEnabled():
+                if cur in allowed:
+                    chain.append(cur)
+            cur = cur.nextInFocusChain()
+        return chain
+
+    px = np.full((64, 96, 3), 120, dtype=np.uint8)
+    ss = StateStore()
+    st = ss.activate(Path("synth-r22.ARW"), "photo-r22")
+    req = build_request(st, st, [], px, px, question="Fix exposure")
+    cfg = ApiConfig(GEMINI_ENDPOINT, "gemini-3.5-flash", "gemini")
+    budget = SessionBudget(call_limit=5)
+
+    try:
+        for lang in ("en", "zh"):
+            set_global_language(lang)
+
+            sr = SendReviewDialog(None, req, cfg, budget)
+            try:
+                sr.show()
+                sr.details_button.setChecked(True)
+                application.processEvents()
+                sr_tabs = [w for _, _, w in _audit_dialog(sr)]
+                sr_chain = _walk_tabbable(sr, sr.question_view, sr_tabs)
+                assert [sr_chain.index(w) for w in (
+                    sr.question_view, sr.goal_view, sr.include_before, sr.retouch_mode,
+                    sr.agent_loop_enabled, sr.agent_max_turns, sr.skip_session,
+                    sr.details_button, sr.context, sr.send_button, sr.cancel_button,
+                )] == list(range(11))
+                QTest.keyClick(sr, Qt.Key.Key_Escape)
+                application.processEvents()
+                assert not sr.isVisible()
+            finally:
+                sr.close()
+                sr.deleteLater()
+
+            asd = ApiSettingsDialog(
+                None,
+                None,
+                budget,
+                settings_store=SettingsStore(tmp_path / f"settings-{lang}.json"),
+                credentials=NoVault(),
+            )
+            try:
+                asd.show()
+                asd.protocol.setCurrentIndex(asd.protocol.findData("gemini"))
+                asd.key_source.setCurrentIndex(asd.key_source.findData("environment"))
+                asd.more_models_button.show()
+                asd.model_choices.setEnabled(True)
+                asd.connection_details_button.setChecked(True)
+                asd.advanced_button.setChecked(True)
+                application.processEvents()
+                asd_tabs = [w for _, _, w in _audit_dialog(asd)]
+                asd_chain = _walk_tabbable(asd, asd.protocol, asd_tabs)
+                expected_asd = [
+                    asd.protocol, asd.model, asd.load_models_button, asd.more_models_button,
+                    asd.model_choices, asd.key_source, asd.environment, asd.remember_settings,
+                    asd.replace_key_button, asd.delete_key_button, asd.calls,
+                    asd.connection_details_button, asd.endpoint, asd.timeout, asd.output_tokens,
+                    asd.model_check_button, asd.advanced_button, asd.amounts["budget_usd"],
+                    asd.save_button, asd.cancel_button,
+                ]
+                idx_asd = [asd_chain.index(w) for w in expected_asd]
+                assert idx_asd == sorted(idx_asd)
+                QTest.keyClick(asd, Qt.Key.Key_Escape)
+                application.processEvents()
+                assert not asd.isVisible()
+            finally:
+                asd.close()
+                asd.deleteLater()
+
+            tp = TextProbeReviewDialog(None, cfg, budget)
+            try:
+                tp.show()
+                application.processEvents()
+                tp_tabs = [w for _, _, w in _audit_dialog(tp)]
+                assert len(tp_tabs) == 3
+                QTest.keyClick(tp, Qt.Key.Key_Escape)
+                application.processEvents()
+                assert not tp.isVisible()
+            finally:
+                tp.close()
+                tp.deleteLater()
+
+            panel = CoachResponsePanel()
+            font_ids = []
+            try:
+                from PySide6.QtGui import QFontDatabase
+                from photocoach.theme import STYLE
+                font_ids = [
+                    fid
+                    for path in ("C:/Windows/Fonts/segoeui.ttf", "C:/Windows/Fonts/msyh.ttc")
+                    if (fid := QFontDatabase.addApplicationFont(path)) >= 0
+                ]
+                assets_dir = (Path(__file__).resolve().parents[1] / "src/photocoach/assets").as_posix()
+                panel.setStyleSheet(STYLE.replace("@assets@", assets_dir))
+                panel.set_language(lang)
+                fb = CoachFeedback(
+                    "photo-r22", "sess-r22", 2, "Lift shadows", "Dark",
+                    "Adjust shadows", "Stop if flat", ("obs",),
+                    actions=(CoachAction("a1", "shadows -> 0.2", "shadows", 0.2),),
+                    agent_report=AgentReport("review", True, current_preview=px, trial_preview=px),
+                    inspected_crops=(("center (0.50, 0.50)", px),),
+                )
+                panel.output.show_feedback(fb)
+                panel.open_reader()
+                application.processEvents()
+                reader_tabs = [w for _, _, w in _audit_dialog(panel.reader)]
+                reader_chain = _walk_tabbable(panel.reader, panel.reader_sections[0], reader_tabs)
+                assert reader_chain == [
+                    *panel.reader_sections,
+                    panel.reader_diagnostics_button,
+                    panel.reader_output,
+                    panel.reader_copy,
+                    panel.reader_apply,
+                    panel.reader_close,
+                ]
+                assert ("教练阅读器" if lang == "zh" else "Coach reader") in panel.reader.windowTitle()
+                assert "复制" in panel.reader_copy.accessibleName() or "Copy" in panel.reader_copy.accessibleName()
+
+                # Toggle Diagnostics mode inside modeless reader and audit accessibility/tab chain/no-overflow
+                panel.reader_diagnostics_button.click()
+                application.processEvents()
+                assert panel.diagnostics_visible
+                diag_tabs = [w for _, _, w in _audit_dialog(panel.reader)]
+                diag_chain = _walk_tabbable(panel.reader, panel.reader_sections[0], diag_tabs)
+                assert diag_chain == [
+                    *panel.reader_sections,
+                    panel.reader_diagnostics_button,
+                    panel.reader_diagnostics_refresh,
+                    panel.reader_diagnostics_copy,
+                    panel.reader_diagnostics_view,
+                    panel.reader_copy,
+                    panel.reader_apply,
+                    panel.reader_close,
+                ]
+                assert panel.reader_diagnostics_view.horizontalScrollBar().maximum() == 0
+                panel.reader_sections[0].click()
+                application.processEvents()
+                assert not panel.diagnostics_visible
+
+                QTest.keyClick(panel.reader, Qt.Key.Key_Escape)
+                application.processEvents()
+                assert not panel.reader.isVisible()
+
+                panel.open_trial()
+                application.processEvents()
+                trial_tabs = [w for _, _, w in _audit_dialog(panel.trial)]
+                assert panel.trial_compare in trial_tabs
+                assert panel.trial.minimumSizeHint().height() <= 326
+                assert panel.trial.minimumSizeHint().width() <= 460
+                assert "#c6e0ff" in panel.trial_apply.styleSheet().lower()
+                # TrialCompareWidget focus ring + keyboard shortcuts + bidirectional hold toggle sync
+                w = panel.trial_compare
+                w.setFocus()
+                application.processEvents()
+                assert w.hasFocus()
+                focused_img = w.grab().toImage()
+                px_border = focused_img.pixelColor(0, 0)
+                assert (px_border.red(), px_border.green(), px_border.blue()) == (121, 175, 255)
+                # Narrow pill elision & painting without error in split and side_by_side
+                w.resize(220, 120)
+                w.grab()
+                panel._set_trial_mode("side_by_side")
+                w.grab()
+                panel._set_trial_mode("split")
+                # Split nudge, zoom +/-/0, Hold \ & button bidirectional sync, and Esc cancellation order
+                r0 = w._split_ratio
+                QTest.keyClick(w, Qt.Key.Key_Right)
+                assert w._split_ratio > r0
+                QTest.keyClick(w, Qt.Key.Key_Plus)
+                assert w._zoom_factor > 1.01
+                QTest.keyClick(w, Qt.Key.Key_Down)
+                assert w._pan.y() > 0.0
+                QTest.keyClick(w, Qt.Key.Key_0)
+                assert w._zoom_factor == 1.0 and abs(w._split_ratio - 0.5) < 1e-6
+                panel._set_trial_mode("hold")
+                assert panel.trial.minimumSizeHint().width() <= 460
+                panel.trial_hold_toggle.click()
+                assert w._holding_before is True and panel.trial_hold_toggle.isChecked()
+                w.setFocus()
+                QTest.keyClick(w, Qt.Key.Key_Escape)
+                assert w._holding_before is False and not panel.trial_hold_toggle.isChecked() and panel.trial.isVisible()
+                QTest.keyPress(w, Qt.Key.Key_Backslash)
+                assert w._holding_before is True and panel.trial_hold_toggle.isChecked()
+                QTest.keyRelease(w, Qt.Key.Key_Backslash)
+                assert w._holding_before is False and not panel.trial_hold_toggle.isChecked()
+                panel.trial_hold_toggle.click()
+                assert w._holding_before is True
+                panel.trial_apply.setFocus()
+                application.processEvents()
+                assert w._holding_before is False and not panel.trial_hold_toggle.isChecked()
+                w.setFocus()
+                application.processEvents()
+                QTest.keyClick(w, Qt.Key.Key_Escape)
+                application.processEvents()
+                assert not panel.trial.isVisible()
+
+                # Override state also has focus ring and keeps #3566a5 out
+                panel.output.show_feedback(
+                    replace(fb, agent_report=AgentReport("blocked", False, current_preview=px, trial_preview=px))
+                )
+                assert "#79afff" in panel.trial_apply.styleSheet().lower()
+                assert "#3566a5" not in panel.trial_apply.styleSheet().lower()
+            finally:
+                panel.trial.close()
+                panel.reader.close()
+                panel.close()
+                panel.deleteLater()
+                for fid in font_ids:
+                    QFontDatabase.removeApplicationFont(fid)
+    finally:
+        set_global_language("en")
+        application.processEvents()
+
+
+def test_related_control_presets_and_mainwindow_locate(application, tmp_path) -> None:
+    from photocoach.i18n import set_global_language
+
+    for text in (
+        "Try Warm Film or High-Contrast B&W in Edit -> Presets.",
+        "1. Open Presets and preview Warm Film or Muted Matte.\n2. Keep Apply WB and Apply masks unchecked unless replacing photo WB/masks.",
+        "Apply Warm Film in Edit -> Presets, preserving crop, spots, distortion, CA, and goal while leaving Apply WB and Apply masks unchecked.",
+        "Apply Muted Matte starter look.",
+        "Export your look preset as a preset bundle JSON.",
+        "Try Cool Twilight or Crisp Editorial preset.",
+        "在调色预设中试试暖调胶片或柔和雾感，并保留应用白平衡/应用蒙版不勾选。",
+        "应用暖调胶片内置预设并保留照片原白平衡和局部蒙版。",
+        "在调色面板保存用户预设并导出预设包。",
+    ):
+        assert related_control(text) == "presets", text
+
+    assert related_control("Use Camera Raw detail preset for sharpening.") == "detail.sharpening"
+    assert related_control("Use the Camera Raw detail baseline preset.") is None
+    assert related_control("Try a Lighting preset for sunset.") is None
+    assert related_control("Choose a Zoom preset like 100%.") is None
+    for ambiguous in (
+        "Try Warm Film in Presets and adjust Exposure.",
+        "Try Warm Film in Presets and adjust Sharpening.",
+        "Try Warm Film in Presets and adjust Vignetting.",
+        "Try Warm Film in Presets and adjust Color Grading.",
+        "Open Edit -> Presets and adjust Color Mixer Blues.",
+        "Try Warm Film in Presets, preserving crop and spots, and adjust Sharpening.",
+    ):
+        assert related_control(ambiguous) is None, ambiguous
+
+    window = MainWindow(settings_store=SettingsStore(tmp_path / "settings.json"), credentials=NoVault())
+    try:
+        window.store.activate(Path("synthetic-presets.ARW"), "photo-presets")
+        events = list(window.store.events)
+        window.tabs.setCurrentIndex(1)
+        window.presets_section.set_expanded(False)
+        window.coach_text.show_feedback(
+            feedback(
+                photo_id="photo-presets",
+                session_id=window.store.current.session_id,
+                state_version=window.store.current.revision,
+                next_step_or_stop="Try Warm Film or High-Contrast B&W in Edit -> Presets.",
+            )
+        )
+        assert "Go to Presets" in window.coach_text.toPlainText()
+        window.coach_text.anchorClicked.emit(QUrl("photocoach:locate/presets"))
+        application.processEvents()
+        assert window.tabs.currentIndex() == 0
+        assert window.presets_section.toggle.isChecked()
+        assert window.presets_panel.header_label.property("coachTarget") is True
+        assert window.store.events == events and window.api_budget.attempts == 0
+
+        window.set_language("zh")
+        application.processEvents()
+        assert "定位到 调色预设 Presets" in window.coach_text.toPlainText()
+    finally:
+        set_global_language("en")
+        window._close_approved = True
+        window.close()
+        window.deleteLater()
+        application.processEvents()
+
+
+def test_coach_reader_run_diagnostics_bilingual_sanitized_and_live_refresh(application, tmp_path, monkeypatch) -> None:
+    import json
+    from photocoach.i18n import set_global_language
+    from photocoach.telemetry import TraceStore
+
+    trace_store = TraceStore(tmp_path / "traces")
+    sample_ollama = {
+        "schema_version": 1,
+        "run_id": "run-ol-25",
+        "protocol": "ollama",
+        "model": "qwen3.6:27b",
+        "turns_used": 4,
+        "tool_calls_used": 3,
+        "trial_renders_used": 1,
+        "total_input_tokens": 980,
+        "total_output_tokens": 210,
+        "decision": "recommend",
+        "can_apply": True,
+        "diagnostics": {
+            "per_turn": [
+                {
+                    "turn": 1,
+                    "status": "tool_calls",
+                    "force_final": False,
+                    "input_tokens": 220,
+                    "output_tokens": 42,
+                    "payload_bytes": 18432,
+                    "tool_calls": [{"name": "propose_and_preview_trial", "ok": False, "error": "invalid_proposal", "duration_ms": 8.0}],
+                    "compaction": {"compactor_enabled": True, "applied": False, "before_est_tokens": 900, "after_est_tokens": 900, "tokens_saved": 0, "before_images": 2, "after_images": 2, "images_evicted": 0},
+                    "ollama": {"num_ctx": 16384, "num_predict": -1, "think_disabled": False, "payload_images": 2, "done_reason": "tool_calls", "thinking_present": True, "thinking_chars": 64, "thinking": "SECRET_THOUGHT_LEAK", "eval_duration_ms": 115.0, "eval_tok_per_sec": 36.5},
+                },
+                {
+                    "turn": 4,
+                    "status": "final",
+                    "force_final": True,
+                    "input_tokens": 310,
+                    "output_tokens": 88,
+                    "payload_bytes": 14200,
+                    "tool_calls": [],
+                    "compaction": {"compactor_enabled": True, "applied": True, "before_est_tokens": 1800, "after_est_tokens": 1180, "tokens_saved": 620, "before_images": 4, "after_images": 3, "images_evicted": 1},
+                    "ollama": {"num_ctx": 24576, "num_predict": -1, "think_disabled": True, "payload_images": 3, "done_reason": "stop", "thinking_present": False, "thinking_chars": 0, "eval_duration_ms": 140.0, "eval_tok_per_sec": 44.2},
+                },
+            ],
+            "compaction_summary": {
+                "turns_compacted": 1,
+                "total_tokens_saved": 620,
+                "total_images_evicted": 1,
+                "max_images_before_compaction": 4,
+                "max_images_after_compaction": 3,
+                "max_est_tokens_after_compaction": 1180,
+            },
+            "ollama_summary": {
+                "max_num_ctx": 24576,
+                "turns_with_tool_calls": 2,
+                "total_tool_calls": 3,
+                "blocked_tool_calls": 1,
+                "prose_turns": 0,
+                "thinking_turns": 2,
+                "aborted_turns": 0,
+                "total_eval_ms": 420.0,
+                "total_load_ms": 15.0,
+                "total_prompt_eval_ms": 95.0,
+            },
+        },
+        "aborted_reason": r"Note C:\Users\Private\7C204108.ARW key=sk-secret9876543210",
+    }
+    trace_store.record_run("run-ol-25", sample_ollama)
+
+    copies = []
+    class _Clipboard:
+        setText = staticmethod(copies.append)
+    monkeypatch.setattr(QApplication, "clipboard", lambda: _Clipboard())
+
+    panel = CoachResponsePanel(diagnostics_provider=lambda: trace_store.load_recent_diagnostics(limit=8))
+    try:
+        # open_reader remains guarded without feedback, whereas open_diagnostics works even before any coach reply
+        panel.open_reader()
+        assert not panel.reader.isVisible()
+        panel.open_diagnostics()
+        application.processEvents()
+        assert panel.reader.isVisible() and panel.diagnostics_visible
+        assert panel.reader_diagnostics_panel.isVisible() and not panel.reader_output.isVisible()
+
+        en_diag = panel.reader_diagnostics_view.toPlainText()
+        assert "qwen3.6:27b" in en_diag and "24576" in en_diag and "620" in en_diag
+        assert "SECRET_THOUGHT_LEAK" not in en_diag and "7C204108.ARW" not in en_diag and "sk-secret" not in en_diag
+        assert panel.reader_diagnostics_refresh.toolTip() != ""
+
+        panel.reader_diagnostics_copy.click()
+        assert len(copies) == 1 and "qwen3.6:27b" in copies[0] and "SECRET_THOUGHT_LEAK" not in copies[0]
+        assert panel.reader_diagnostics_copy.text() == "Copied"
+        panel._reset_diagnostics_copy_label()
+        assert panel.reader_diagnostics_copy.text() == "Copy diagnostics"
+
+        # Narrow width (460px) retains zero horizontal overflow in EN and ZH
+        panel.reader.resize(460, 520)
+        application.processEvents()
+        assert panel.reader_diagnostics_view.horizontalScrollBar().maximum() == 0
+        panel.set_language("zh")
+        application.processEvents()
+        assert panel.reader_diagnostics_refresh.toolTip() != ""
+        zh_diag = panel.reader_diagnostics_view.toPlainText()
+        assert "上下文压缩" in zh_diag and "qwen3.6:27b" in zh_diag
+        assert panel.reader_diagnostics_view.horizontalScrollBar().maximum() == 0
+
+        # Refresh updates live when a new trace arrives; clicking section exits diagnostics mode
+        panel.set_language("en")
+        trace_store.record_run("run-gem-26", {
+            "schema_version": 1, "protocol": "gemini", "model": "gemini-3.8-flash",
+            "turns_used": 2, "tool_calls_used": 1, "trial_renders_used": 0,
+            "decision": "stop", "can_apply": False,
+        })
+        panel.reader_diagnostics_refresh.click()
+        application.processEvents()
+        assert "gemini-3.8-flash" in panel.reader_diagnostics_view.toPlainText()
+
+        panel.output.show_feedback(feedback(answer="Use subtle contrast."))
+        panel.open_reader()
+        application.processEvents()
+        assert not panel.diagnostics_visible and panel.reader_output.isVisible()
+    finally:
+        set_global_language("en")
+        panel.reader.close()
+        panel.close()
+        panel.deleteLater()
+        application.processEvents()
+
+    # MainWindow coach_details "View recent run diagnostics..." opens the modeless reader cleanly
+    window = MainWindow(settings_store=SettingsStore(tmp_path / "settings.json"), credentials=NoVault())
+    try:
+        window.trace_store.record_run("mw-run-1", sample_ollama)
+        window._show_coach_details()
+        window.open_run_diagnostics_button.click()
+        application.processEvents()
+        assert window.coach_response.reader.isVisible()
+        assert window.coach_response.diagnostics_visible
+        assert "qwen3.6:27b" in window.coach_response.reader_diagnostics_view.toPlainText()
+        window.set_language("zh")
+        assert window.open_run_diagnostics_button.text() == "查看最近运行诊断…"
+        assert "查看最近运行诊断" in window.open_run_diagnostics_button.accessibleName()
+    finally:
+        set_global_language("en")
+        window._close_approved = True
+        window.close()
+        window.deleteLater()
+        application.processEvents()
+
+
+def test_selective_coach_action_checklist_bidirectional_sync_and_accessibility(application, tmp_path) -> None:
+    import numpy as np
+    from PySide6.QtCore import QPoint
+    from PySide6.QtWidgets import QAbstractItemView, QAbstractSpinBox, QComboBox, QScrollArea, QTextBrowser, QTextEdit, QWidget
+    from photocoach.coach import CoachFeedback
+    from photocoach.coach_actions import resolve_actions
+    from photocoach.coach_agent import AgentPlan, AgentReport, Finding, VerificationCheck
+    from photocoach.coach_view import CoachResponsePanel
+    from photocoach.i18n import set_global_language
+    from photocoach.state import EditValues
+
+    def _audit_dialog(dlg):
+        assert dlg.accessibleName().strip()
+        for sa in dlg.findChildren(QScrollArea):
+            if sa.isVisibleTo(dlg):
+                assert sa.focusPolicy() == Qt.FocusPolicy.NoFocus
+                assert sa.horizontalScrollBar().maximum() == 0
+        for te in dlg.findChildren(QTextEdit):
+            if not isinstance(te, QTextBrowser):
+                assert te.tabChangesFocus() is True
+        tabbable = []
+        for w in dlg.findChildren(QWidget):
+            if not w.isVisibleTo(dlg) or not (w.focusPolicy() & Qt.FocusPolicy.TabFocus):
+                continue
+            if isinstance(w.parentWidget(), (QAbstractSpinBox, QComboBox)):
+                continue
+            if w.parentWidget() and isinstance(w.parentWidget().parentWidget(), QAbstractItemView):
+                continue
+            assert w.accessibleName().strip(), (w.metaObject().className(), w.objectName())
+            pos = w.mapTo(dlg, QPoint(0, 0))
+            tabbable.append((pos.y(), pos.x(), w))
+        return tabbable
+
+    def _walk_tabbable(dlg, start, allowed):
+        chain = []
+        cur = start
+        seen = set()
+        while id(cur) not in seen and len(seen) < 200:
+            seen.add(id(cur))
+            if (cur.focusPolicy() & Qt.FocusPolicy.TabFocus) and cur.isVisibleTo(dlg) and cur.isEnabled():
+                if cur in allowed:
+                    chain.append(cur)
+            cur = cur.nextInFocusChain()
+        return chain
+
+    before_px = np.full((48, 72, 3), 80, dtype=np.uint8)
+    full_trial_px = np.full((48, 72, 3), 150, dtype=np.uint8)
+    subset_px = np.full((48, 72, 3), 118, dtype=np.uint8)
+
+    base = EditValues()
+    actions = resolve_actions(
+        [
+            {"operation": "add", "parameter": "exposure_ev", "value": 0.4},
+            {"operation": "set_curve", "points": [[0.0, 0.0], [0.4, 0.48], [1.0, 1.0]]},
+            {"operation": "set", "parameter": "color_mixer.blue.saturation", "value": -20.0},
+            {"operation": "set", "parameter": "color_grading.shadows.saturation", "value": 0.2},
+            {
+                "operation": "create_mask",
+                "kind": "radial",
+                "name": "Subject Glow",
+                "start": [0.2, 0.2],
+                "end": [0.7, 0.8],
+                "exposure_ev": 0.35,
+                "warmth": 0.15,
+                "highlights": 0.05,
+                "shadows": 0.2,
+                "inverted": False,
+                "angle": 10.0,
+                "feather": 0.7,
+            },
+            {"operation": "set", "parameter": "detail.sharpening", "value": 35.0},
+        ],
+        base,
+    )
+    plan = AgentPlan(
+        "recommend",
+        "Lift tone, tame blue saturation, add key glow, and crisp detail.",
+        (Finding("center", "Slightly dim.", "Balanced multi-step polish.", "technical", "high"),),
+        (VerificationCheck("whole", "mean_luminance", "increase", "Raise overall brightness."),),
+        "Reduced preview only.",
+    )
+    report = AgentReport("review", True, current_preview=before_px, trial_preview=full_trial_px)
+    fb = CoachFeedback(
+        photo_id="photo-r28",
+        session_id="sess-r28",
+        state_version=1,
+        main_change="Multi-group full retouch.",
+        reason="Balances exposure, blue saturation, subject light, and detail.",
+        next_step_or_stop="Review and toggle items in Preview trial.",
+        observe_and_stop_when="Check highlight texture.",
+        evidence=("Observed: balanced.",),
+        actions=actions,
+        agent_plan=plan,
+        agent_report=report,
+    )
+
+    # 1. Coach panel height in MainWindow stays constant on multi-action show_feedback (drawer collapsed by default).
+    win = MainWindow(settings_store=SettingsStore(tmp_path / "settings-r28.json"), credentials=NoVault())
+    try:
+        st = win.store.activate(Path("synthetic-r28.ARW"), "photo-r28")
+        win._set_controls(True)
+        win.resize(1280, 800)
+        win.show()
+        win.coach_collapse.click()
+        application.processEvents()
+        panel_h_before = win.coach_panel.height()
+        fb_win = replace(fb, photo_id=st.photo_id, session_id=st.session_id, state_version=st.revision)
+        win.coach_text.show_feedback(fb_win)
+        application.processEvents()
+        assert win.coach_panel.height() == panel_h_before
+        assert win.coach_response.select_actions_button.isVisible()
+        assert not win.coach_response.action_selector_panel.isVisible()
+        assert win.coach_response.select_actions_button.text() == "Select (6/6)"
+    finally:
+        win._close_approved = True
+        win.close()
+        win.deleteLater()
+        application.processEvents()
+
+    # 2. Bidirectional checklist sync, preview emissions, cache, EN/ZH switching, Tab chain & High-DPI bounds.
+    from PySide6.QtGui import QFontDatabase
+    from photocoach.theme import STYLE
+
+    font_ids = [
+        fid
+        for path in ("C:/Windows/Fonts/segoeui.ttf", "C:/Windows/Fonts/msyh.ttc")
+        if (fid := QFontDatabase.addApplicationFont(path)) >= 0
+    ]
+    assets_dir = (Path(__file__).resolve().parents[1] / "src/photocoach/assets").as_posix()
+    set_global_language("en")
+    panel = CoachResponsePanel()
+    panel.setStyleSheet(STYLE.replace("@assets@", assets_dir))
+    preview_requests = []
+    subset_applies = []
+    panel.trialSubsetPreviewRequested.connect(preview_requests.append)
+    panel.applySubsetRequested.connect(lambda idx, ids, ov: subset_applies.append((idx, ids, ov)))
+    try:
+        panel.output.set_edit_values(base)
+        panel.output.show_feedback(fb)
+        panel.show()
+        application.processEvents()
+
+        item_ids = [it.id for it in panel._action_items]
+        assert len(item_ids) == 6
+        assert panel.selected_action_item_ids() == tuple(item_ids)
+        assert panel.select_actions_button.text() == "Select (6/6)"
+        assert panel.apply_button.text() == "Apply suggestion"
+
+        # Expand bottom selector and verify zero raw tokens across checkboxes.
+        panel.select_actions_button.click()
+        application.processEvents()
+        assert panel.action_selector_panel.isVisible()
+        raw_tokens = (
+            "exposure_ev",
+            "detail.",
+            "lens_corrections.",
+            "color_mixer.",
+            "color_grading.",
+            "local_gradients.",
+        )
+        for cb in panel._panel_checkboxes.values():
+            combined = f"{cb.full_text}\n{cb.toolTip()}\n{cb.accessibleName()}"
+            for tok in raw_tokens:
+                assert tok not in combined, (tok, combined)
+
+        # Open TrialDialog and verify grouped checklist, sizing bounds, accessibility & Tab chain.
+        panel.open_trial()
+        application.processEvents()
+        assert panel.trial_actions_panel.isVisible()
+        assert panel.trial.minimumSizeHint().width() <= 460
+        assert panel.trial.minimumSizeHint().height() <= 326
+        trial_tabs = [w for _, _, w in _audit_dialog(panel.trial)]
+        trial_chain = _walk_tabbable(panel.trial, panel.trial_mode_buttons["split"], trial_tabs)
+        candidate_trial_order = [
+            panel.trial_mode_buttons["split"],
+            panel.trial_mode_buttons["hold"],
+            panel.trial_mode_buttons["side_by_side"],
+            panel.trial_zoom_buttons[1.0],
+            panel.trial_zoom_buttons[2.0],
+            panel.trial_zoom_buttons[3.0],
+            panel.trial_compare,
+            panel.trial_select_all,
+            panel.trial_select_none,
+            *[panel._trial_checkboxes[iid] for iid in item_ids],
+            panel.trial_report,
+            panel.trial_apply,
+            panel.trial_refine_button,
+            panel.trial_close,
+        ]
+        expected_trial_order = [
+            w for w in candidate_trial_order
+            if (w.focusPolicy() & Qt.FocusPolicy.TabFocus) and w.isVisibleTo(panel.trial) and w.isEnabled()
+        ]
+        assert trial_chain == expected_trial_order
+        for must_have in (
+            panel.trial_mode_buttons["split"],
+            panel.trial_zoom_buttons[1.0],
+            panel.trial_compare,
+            panel.trial_select_none,
+            *[panel._trial_checkboxes[iid] for iid in item_ids],
+            panel.trial_report,
+            panel.trial_apply,
+            panel.trial_close,
+        ):
+            assert must_have in trial_chain
+        assert preview_requests == []
+
+        # Set zoom & split before toggling subset; verify subset preview preserves zoom & split.
+        panel.trial_compare.set_zoom(2.0)
+        panel.trial_compare.set_split_ratio(0.32)
+        sharp_id = item_ids[-1]
+        panel._trial_checkboxes[sharp_id].click()
+        application.processEvents()
+        assert not panel._panel_checkboxes[sharp_id].isChecked()
+        assert panel.select_actions_button.text() == "Select (5/6)"
+        assert panel.apply_button.text() == "Apply selected (5/6)"
+        assert "Apply selected (5/6" in panel.trial_apply.text()
+        assert preview_requests == [tuple(item_ids[:-1])]
+
+        panel.set_trial_subset_preview(fb, tuple(item_ids[:-1]), subset_px)
+        application.processEvents()
+        assert panel.trial_compare._zoom_factor == pytest.approx(2.0)
+        assert panel.trial_compare._split_ratio == pytest.approx(0.32)
+        assert panel.trial_compare._trial.pixelColor(4, 4).red() == 118
+
+        # Switch to ZH and verify labels, zero raw tokens, preserved selection & preserved cached subset preview!
+        panel.set_language("zh")
+        set_global_language("zh")
+        application.processEvents()
+        assert panel.select_actions_button.text() == "选择项 (5/6)"
+        assert panel.apply_button.text() == "应用已选 (5/6)"
+        assert panel.apply_button.accessibleName() == "应用已选 (5/6)"
+        assert "应用已选 (5/6)" in panel.reader_apply.accessibleName()
+        assert "应用已选 (5/6" in panel.trial_apply.text()
+        zh_all = panel.changes_label.text() + "\n" + panel.output.toPlainText()
+        assert "invert False" not in zh_all
+        assert "((0.0, 0.0)" not in zh_all
+        assert "曝光" in zh_all and "正向" in zh_all
+        assert panel.trial.minimumSizeHint().width() <= 460
+        assert panel.trial.minimumSizeHint().height() <= 326
+        _audit_dialog(panel.trial)
+        for cb in panel._trial_checkboxes.values():
+            combined = f"{cb.full_text}\n{cb.toolTip()}\n{cb.accessibleName()}"
+            for tok in raw_tokens:
+                assert tok not in combined, (tok, combined)
+        assert len(preview_requests) == 1  # ZH switch hit the subset cache with 0 re-renders
+        assert panel.trial_compare._trial.pixelColor(4, 4).red() == 118
+
+        # Subset preview error state updates trial_subset_status without altering canvas comparison.
+        panel.set_trial_subset_preview_error(tuple(item_ids[:-1]), "Worker aborted")
+        assert "Worker aborted" in panel.trial_subset_status.text()
+
+        # Clear all ("None") shows Before image with 0 render requests and disables all Apply CTAs.
+        panel.trial_select_none.click()
+        application.processEvents()
+        assert panel.selected_action_item_ids() == ()
+        assert not panel.apply_button.isEnabled()
+        assert not panel.reader_apply.isEnabled()
+        assert not panel.trial_apply.isEnabled()
+        assert panel.apply_button.text() == "应用已选 (0/6)"
+        assert panel.trial_compare._trial.pixelColor(4, 4).red() == 80
+        assert len(preview_requests) == 1
+
+        # Restoring All -> unchecking Sharp hits cached 5/6 (0 new render requests), then Apply emits applySubsetRequested.
+        req_count_before = len(preview_requests)
+        panel.select_all_action_items()
+        application.processEvents()
+        assert len(preview_requests) == req_count_before
+        panel._panel_checkboxes[sharp_id].click()
+        application.processEvents()
+        assert len(preview_requests) == req_count_before
+        assert panel.trial_compare._trial.pixelColor(4, 4).red() == 118
+        assert panel.trial_apply.isEnabled()
+        panel.trial_apply.click()
+        assert subset_applies == [(0, tuple(item_ids[:-1]), False)]
+    finally:
+        set_global_language("en")
+        panel.trial.close()
+        panel.reader.close()
+        panel.close()
+        panel.deleteLater()
+        for fid in font_ids:
+            QFontDatabase.removeApplicationFont(fid)
+        application.processEvents()
+
+
+def test_trial_dialog_multi_candidate_switcher_compact_layout_bilingual_tab_chain_and_isolation(application):
+    import numpy as np
+    from PySide6.QtGui import QFontDatabase
+    from photocoach.coach import CoachAction
+    from photocoach.coach_actions import resolve_actions
+    from photocoach.coach_agent import AgentPlan, AgentReport, TrialCandidate, TrialScore
+    from photocoach.i18n import set_global_language
+    from photocoach.state import EditValues
+    from photocoach.theme import STYLE
+
+    font_ids = [
+        fid
+        for path in ("C:/Windows/Fonts/segoeui.ttf", "C:/Windows/Fonts/msyh.ttc")
+        if (fid := QFontDatabase.addApplicationFont(path)) >= 0
+    ]
+    assets_dir = (Path(__file__).resolve().parents[1] / "src/photocoach/assets").as_posix()
+    panel = CoachResponsePanel()
+    panel.setStyleSheet(STYLE.replace("@assets@", assets_dir))
+    try:
+        panel.resize(440, 740)
+        panel.show()
+        vals = EditValues()
+        a1 = resolve_actions(
+            [
+                {"operation": "add", "parameter": "exposure_ev", "value": 0.45},
+                {"operation": "set", "parameter": "contrast", "value": 0.25},
+            ],
+            vals,
+            (80, 60),
+        )[0]
+        a2 = resolve_actions(
+            [
+                {"operation": "add", "parameter": "exposure_ev", "value": 0.90},
+                {"operation": "set", "parameter": "highlights", "value": -0.20},
+            ],
+            vals,
+            (80, 60),
+        )[0]
+        before_px = np.full((32, 48, 3), 60, dtype=np.uint8)
+        px1 = np.full((32, 48, 3), 120, dtype=np.uint8)
+        px2 = np.full((32, 48, 3), 175, dtype=np.uint8)
+        plan = AgentPlan("recommend", "Lift exposure safely", (), (), "")
+        rep1 = AgentReport("review", True, current_preview=before_px, trial_preview=px1)
+        rep2 = AgentReport("blocked", False, current_preview=before_px, trial_preview=px2)
+        c1 = TrialCandidate(1, (a1,), plan, rep1, {}, TrialScore(88.5, 84.0, 0.0, 0.0, 4.5, 1, 1, 0, 0), action_label=a1.label, rendered=True)
+        c2 = TrialCandidate(2, (a2,), plan, rep2, {}, TrialScore(34.0, 30.0, 4.0, 0.0, 0.0, 0, 1, 1, 1), action_label=a2.label, rendered=True)
+
+        # 1) Single-trial feedback keeps candidate switcher hidden.
+        single_fb = CoachFeedback(
+            photo_id="a" * 64,
+            session_id="s1",
+            state_version=1,
+            main_change="Lift exposure",
+            reason="Too dark",
+            next_step_or_stop="Apply or adjust",
+            observe_and_stop_when="Check sky",
+            evidence=("Center is underexposed.",),
+            actions=(a1,),
+            agent_plan=plan,
+            agent_report=rep1,
+            trial_candidates=(c1,),
+        )
+        panel.output.show_feedback(single_fb)
+        panel._sync_reader()
+        application.processEvents()
+        assert not panel.trial_candidate_bar.isVisible()
+
+        # 2) Two candidates (Trial 1 ★ vs blocked Trial 2): compact size, preserve zoom/split, checklist/cache isolation, amber CTA.
+        two_fb = replace(single_fb, trial_candidates=(c1, c2))
+        panel.output.show_feedback(two_fb)
+        panel._sync_reader()
+        panel.open_trial()
+        application.processEvents()
+        assert panel.trial_candidate_bar.isVisible()
+        assert panel.active_trial_index == 1
+        assert panel._trial_candidate_buttons[1].text() == "Trial 1 ★"
+        assert panel._trial_candidate_buttons[2].text() == "Trial 2"
+        assert panel.trial.minimumSizeHint().width() <= 460
+        assert panel.trial.minimumSizeHint().height() <= 326
+
+        panel.trial_compare.set_mode("split")
+        panel.trial_compare.set_zoom(2.0)
+        assert len(panel._action_items) == 2
+        first_id = panel._action_items[0].id
+        panel.set_action_item_selected(first_id, False)
+        c1_subset = np.full((32, 48, 3), 140, dtype=np.uint8)
+        panel.set_trial_subset_preview(two_fb, panel.selected_action_item_ids(), c1_subset, trial_index=1)
+        assert (id(two_fb), 1, panel.selected_action_item_ids()) in panel._subset_preview_cache
+
+        # Switch to blocked Trial 2 -> zoom/split stay intact, apply_button disables, trial_apply switches to amber override CTA.
+        panel.select_trial_candidate(2)
+        application.processEvents()
+        assert panel.active_trial_index == 2
+        assert panel.trial_compare._mode == "split"
+        assert panel.trial_compare._zoom_factor == pytest.approx(2.0)
+        assert not panel.apply_button.isEnabled()
+        assert panel.trial_apply.isEnabled()
+        assert "anyway" in panel.trial_apply.text().lower()
+        assert "apply_button" not in panel.trial_candidate_meta.text()
+        assert "held" in panel.trial_candidate_meta.text()
+        # Switching back restores Trial 1 ★'s partial selection & cached preview immediately without cross-talk.
+        panel.select_trial_candidate(1)
+        application.processEvents()
+        assert panel.active_trial_index == 1
+        assert len(panel.selected_action_item_ids()) == 1
+        assert panel.apply_button.isEnabled()
+
+        # 3) ZH language toggle + 8-candidate compact mode (`#1 ★`) stay inside compact bounds & keep clean Tab chain.
+        cands_8 = tuple(
+            TrialCandidate(
+                i,
+                resolve_actions([{"operation": "add", "parameter": "exposure_ev", "value": 0.1 * i}], vals, (80, 60)),
+                plan,
+                rep1 if i == 1 else AgentReport("review", True, current_preview=before_px, trial_preview=px1),
+                {},
+                TrialScore(95.0 - i, 85.0, 0.0, 0.0, 5.0, 1, 1, 0, 0),
+                action_label=f"Pass {i}",
+                rendered=True,
+            )
+            for i in range(1, 9)
+        )
+        eight_fb = replace(single_fb, actions=cands_8[0].actions, trial_candidates=cands_8)
+        panel.output.show_feedback(eight_fb)
+        set_global_language("zh")
+        panel.set_language("zh")
+        panel._sync_reader()
+        application.processEvents()
+        assert panel._trial_candidate_buttons[1].text() == "#1 ★"
+        assert panel._trial_candidate_buttons[8].text() == "#8"
+        assert "第 1 次试调" in panel._trial_candidate_buttons[1].accessibleName()
+        assert panel.trial.minimumSizeHint().width() <= 460
+        assert panel.trial.minimumSizeHint().height() <= 326
+        assert panel._trial_candidate_buttons[1].nextInFocusChain() is panel._trial_candidate_buttons[2]
+
+        # 4) Backtrack span formatting EN & ZH.
+        from photocoach.agent_runtime import TraceSpan
+        backtrack_span = TraceSpan(
+            0,
+            "reflect",
+            "backtrack_to_best",
+            0.0,
+            10.0,
+            "ok",
+            detail={"from_trial_index": 2, "to_trial_index": 1},
+        )
+        assert "Trial #2" in format_agent_step_line(backtrack_span, zh=False)
+        assert "回溯" in format_agent_step_line(backtrack_span, zh=True)
+
+        # 5) inspect_region_diagnostics formatting EN & ZH (with and without source/grid detail).
+        roi_span = TraceSpan(
+            3,
+            "tool_call",
+            "inspect_region_diagnostics",
+            120.0,
+            18.0,
+            "ok",
+            detail={"nearest_grid_region": "center", "halo_risk": "high"},
+        )
+        en_line = format_agent_step_line(roi_span, zh=False)
+        zh_line = format_agent_step_line(roi_span, zh=True)
+        assert "diagnosed local region" in en_line.lower()
+        assert "诊断局部选区" in zh_line
+
+        en_live, en_hint = format_live_agent_step(1, 3, "inspect_region_diagnostics", "center", "waiting", zh=False)
+        zh_live, zh_hint = format_live_agent_step(1, 3, "inspect_region_diagnostics", "center", "waiting", zh=True)
+        assert "region diagnostics" in en_live.lower() and en_hint
+        assert "局部区域诊断" in zh_live and zh_hint
+    finally:
+        set_global_language("en")
+        panel.trial.close()
+        panel.reader.close()
+        panel.close()
+        panel.deleteLater()
+        for fid in font_ids:
+            QFontDatabase.removeApplicationFont(fid)
+        application.processEvents()
+
+
+def test_round31_trace_step_and_diagnostics_formatting():
+    from photocoach.agent_runtime import TraceSpan
+    from photocoach.telemetry import format_run_diagnostics_text, summarize_trace_diagnostics
+
+    inv_span = TraceSpan(
+        1,
+        "tool_call",
+        "inspect_presets_and_snapshots",
+        10.0,
+        5.0,
+        "ok",
+        detail={"scope": "all"},
+    )
+    osc_span = TraceSpan(
+        2,
+        "reflect",
+        "oscillation_detected",
+        18.0,
+        1.0,
+        "blocked",
+        detail={"reason": "sign_reversal", "parameter": "exposure_ev"},
+    )
+    assert "inspected read-only presets & snapshots inventory" in format_agent_step_line(inv_span, zh=False).lower()
+    assert "查询只读目录（全部预设与快照）" in format_agent_step_line(inv_span, zh=True)
+    assert "parameter oscillation detected" in format_agent_step_line(osc_span, zh=False).lower()
+    assert "检测到参数来回振荡" in format_agent_step_line(osc_span, zh=True)
+
+    en_live, en_hint = format_live_agent_step(1, 3, "inspect_presets_and_snapshots", "presets", "waiting", zh=False)
+    zh_live, zh_hint = format_live_agent_step(1, 3, "inspect_presets_and_snapshots", "presets", "waiting", zh=True)
+    assert "presets & snapshots" in en_live.lower() and en_hint
+    assert "预设与快照目录" in zh_live and zh_hint
+
+    summary = summarize_trace_diagnostics({
+        "run_id": "r31-diag",
+        "protocol": "ollama",
+        "model": "qwen3.6:27b",
+        "turns_used": 3,
+        "diagnostics": {
+            "fault_recovery": {
+                "schema_drifts_recovered": 2,
+                "schema_drift_kinds": ["prefixed_tool_name", "wrapped_tool_arguments"],
+                "repeated_tool_calls_blocked": 1,
+                "mask_bounds_rejected": 1,
+                "mask_coercions": 3,
+                "oscillations_detected": 1,
+                "forced_final_reason": "parameter_oscillation",
+            },
+        },
+    })
+    en_diag = format_run_diagnostics_text([summary], zh=False)
+    zh_diag = format_run_diagnostics_text([summary], zh=True)
+    assert "Fault recovery:" in en_diag
+    assert "schema drift=2" in en_diag and "repeats blocked=1" in en_diag and "forced final=parameter oscillation" in en_diag
+    assert "容错自愈：" in zh_diag
+    assert "协议容错=2" in zh_diag and "重复拦截=1" in zh_diag and "强制收敛=参数振荡" in zh_diag
+
+
+
+
+def test_round35_trial_dialog_refine_candidate_ui_and_drift_notice(application):
+    import numpy as np
+    from PySide6.QtGui import QFontDatabase
+    from photocoach.agent_runtime import TraceSpan
+    from photocoach.coach_actions import CANDIDATE_STEER_ORDER, resolve_actions
+    from photocoach.coach_agent import AgentPlan, AgentReport, TrialCandidate, TrialScore
+    from photocoach.i18n import set_global_language
+    from photocoach.state import EditValues
+    from photocoach.theme import STYLE
+
+    font_ids = [
+        fid
+        for path in ("C:/Windows/Fonts/segoeui.ttf", "C:/Windows/Fonts/msyh.ttc")
+        if (fid := QFontDatabase.addApplicationFont(path)) >= 0
+    ]
+    assets_dir = (Path(__file__).resolve().parents[1] / "src/photocoach/assets").as_posix()
+    panel = CoachResponsePanel()
+    panel.setStyleSheet(STYLE.replace("@assets@", assets_dir))
+    try:
+        panel.resize(440, 740)
+        panel.show()
+        vals = EditValues(base_rendering="natural_v1")
+        panel.output.set_edit_values(vals)
+
+        a1 = resolve_actions([
+            {"operation": "set", "parameter": "exposure_ev", "value": 0.30},
+            {"operation": "set", "parameter": "highlights", "value": -0.20},
+            {"operation": "set", "parameter": "vibrance", "value": 0.22},
+        ], vals, (80, 60))[0]
+        a2 = resolve_actions([
+            {"operation": "set", "parameter": "contrast", "value": 0.14},
+            {
+                "operation": "create_mask", "kind": "radial", "name": "Subject Key",
+                "start": [0.25, 0.25], "end": [0.75, 0.75],
+                "exposure_ev": 0.35, "highlights": 0.0, "shadows": 0.0, "warmth": 0.0,
+                "inverted": False, "angle": 0.0, "feather": 0.75,
+                "luma_min": 0.0, "luma_max": 0.70, "luma_feather": 0.10, "edge_aware": True,
+            },
+        ], vals, (80, 60))[0]
+
+        before_px = np.full((40, 60, 3), 90, dtype=np.uint8)
+        trial_px1 = np.full((40, 60, 3), 120, dtype=np.uint8)
+        trial_px2 = np.full((40, 60, 3), 130, dtype=np.uint8)
+        plan = AgentPlan("recommend", "Balance highlights and subject.", (), (), "")
+        score1 = TrialScore(88.5, 82.0, 0.0, 0.0, 6.5, 1, 1, 0, 0, False, "clean")
+        score2 = TrialScore(91.0, 84.0, 0.0, 0.0, 7.0, 1, 1, 0, 0, False, "best")
+        rep1 = AgentReport("review", True, current_preview=before_px, trial_preview=trial_px1, score=score1)
+        rep2 = AgentReport("review", True, current_preview=before_px, trial_preview=trial_px2, score=score2)
+        c1 = TrialCandidate(1, (a1,), plan, rep1, {}, score1, a1.label, True)
+        c2 = TrialCandidate(2, (a2,), plan, rep2, {}, score2, a2.label, True)
+
+        fb = CoachFeedback(
+            "p1", "s1", 1, "Proposed multi-candidate look.", "Reason.", "Next.", "Watch.",
+            ("Observed.",), answer="Two candidates ready.", question="Balance light.",
+            actions=(a2,), agent_plan=plan, agent_report=rep2, trial_candidates=(c1, c2),
+        )
+        panel.output.show_feedback(fb)
+        panel.open_trial()
+        application.processEvents()
+
+        # Compact minimumSizeHint <= 460x326 in EN & ZH
+        hint_en = panel.trial.minimumSizeHint()
+        assert hint_en.width() <= 460 and hint_en.height() <= 326, f"EN hint too large: {hint_en}"
+        assert panel.trial_refine_button.isVisible() and panel.trial_refine_button.isEnabled()
+        assert panel.trial_refine_button.text() == "Refine…"
+        assert list(panel.trial_refine_actions) == list(CANDIDATE_STEER_ORDER)
+        # Tab order places trial_refine_button between trial_apply and trial_close
+        assert panel.trial_apply.nextInFocusChain() is panel.trial_refine_button
+        assert panel.trial_refine_button.nextInFocusChain() is panel.trial_close
+
+        # Trial #2 has a local mask -> tighter_mask enabled; switching to Trial #1 (no mask) disables tighter_mask
+        assert panel.trial_refine_actions["tighter_mask"].isEnabled() is True
+        panel.select_trial_candidate(1)
+        application.processEvents()
+        assert panel.trial_refine_actions["tighter_mask"].isEnabled() is False
+
+        # Switch back to Trial #2 and uncheck its mask item -> tighter_mask disables for partial light-only subset
+        panel.select_trial_candidate(2)
+        mask_item_id = next(it.id for it in panel._action_items if it.group == "local_masks")
+        panel.set_action_item_selected(mask_item_id, False)
+        application.processEvents()
+        assert panel.trial_refine_actions["tighter_mask"].isEnabled() is False
+
+        # Unchecking ALL items (0 selected) disables Refine… and blocks request_candidate_refine
+        panel.clear_action_items()
+        application.processEvents()
+        assert not panel.trial_refine_button.isEnabled()
+        assert panel.request_candidate_refine("protect_highlights") == ""
+        # Re-select light-only item for partial refine test below
+        light_item_id = next(it.id for it in panel._action_items if it.group == "light")
+        panel.set_action_item_selected(light_item_id, True)
+        application.processEvents()
+        assert panel.trial_refine_button.isEnabled()
+
+        # Check ZH localization & compact minimumSizeHint <= 460x326
+        set_global_language("zh")
+        panel.set_language("zh")
+        application.processEvents()
+        hint_zh = panel.trial.minimumSizeHint()
+        assert hint_zh.width() <= 460 and hint_zh.height() <= 326, f"ZH hint too large: {hint_zh}"
+        assert panel.trial_refine_button.text() == "继续微调…"
+        assert panel.trial_refine_actions["protect_highlights"].text() == "高光层次更细腻"
+        assert panel.trial_refine_actions["tighter_mask"].text() == "收紧蒙版羽化"
+
+        # Trigger refine on partial subset (Contrast only) -> emits question + ref_ctx with selected_subset_only=True
+        emitted: list[tuple[str, object]] = []
+        panel.refineRequested.connect(lambda q, ctx: emitted.append((q, ctx)))
+        q_text = panel.request_candidate_refine("protect_highlights")
+        application.processEvents()
+        assert q_text and not panel.trial.isVisible()
+        assert len(emitted) == 1
+        assert emitted[0][0] == q_text
+        ref_ctx = emitted[0][1]
+        assert isinstance(ref_ctx, dict)
+        assert ref_ctx["steer_id"] == "protect_highlights"
+        assert ref_ctx["trial_index"] == 2
+        assert ref_ctx["selected_subset_only"] is True
+        assert panel.pending_refine_steer == "protect_highlights"
+
+        # Matching refined reply with 2 candidates (Trial 1 drifted, Trial 2 clean) updates drift note per selected candidate
+        drift_msgs: list[str] = []
+        panel.refineDriftEvaluated.connect(drift_msgs.append)
+        drifted_act = resolve_actions([
+            {"operation": "set", "parameter": "contrast", "value": 0.14},
+            {"operation": "set", "parameter": "highlights", "value": -0.35},
+            {"operation": "set", "parameter": "saturation", "value": 1.35},
+        ], vals, (80, 60))[0]
+        refined_act = resolve_actions([
+            {"operation": "set", "parameter": "contrast", "value": 0.14},
+            {"operation": "set", "parameter": "highlights", "value": -0.35},
+        ], vals, (80, 60))[0]
+        rep_drift = AgentReport("review", True, current_preview=before_px, trial_preview=trial_px1, score=score1)
+        rep_ref = AgentReport("review", True, current_preview=before_px, trial_preview=trial_px2, score=score2)
+        rc1 = TrialCandidate(1, (drifted_act,), plan, rep_drift, {}, score1, drifted_act.label, True)
+        rc2 = TrialCandidate(2, (refined_act,), plan, rep_ref, {}, score2, refined_act.label, True)
+        fb_ref = CoachFeedback(
+            "p1", "s1", 1, "Refined highlights.", "Reason.", "Next.", "Watch.",
+            ("Observed.",), answer="Refined highlights cleanly.", question=q_text,
+            actions=(refined_act,), agent_plan=plan, agent_report=rep_ref, trial_candidates=(rc1, rc2),
+        )
+        panel.output.show_feedback(fb_ref)
+        panel.open_trial()
+        application.processEvents()
+        assert panel.last_refine_drift is not None and panel.last_refine_drift["within_scope"] is True
+        assert len(drift_msgs) == 1 and "在范围内保持风格一致" in drift_msgs[0]
+        assert "在范围内保持风格一致" in panel.trial_report.toPlainText()
+        # Switching to drifted Trial #1 dynamically displays drift detected on Trial #1's report
+        panel.select_trial_candidate(1)
+        application.processEvents()
+        assert "检测到风格偏移" in panel.trial_report.toPlainText()
+        panel.select_trial_candidate(2)
+        # Switching back to EN re-renders drift note in English
+        set_global_language("en")
+        panel.set_language("en")
+        application.processEvents()
+        assert "Refinement check (More nuanced highlights): stayed within scope" in panel.trial_report.toPlainText()
+
+        # Applied state hides trial_refine_button; stale state disables it
+        panel.output.set_edit_values(EditValues(base_rendering="natural_v1", contrast=0.14, highlights=-0.35))
+        application.processEvents()
+        assert panel.trial_refine_button.isHidden()
+
+        # Trace formatting for observe span with candidate refinement
+        obs_span = TraceSpan(0, "observe", "context_ready", 0.0, 2.0, "ok", detail={"tools": 9, "has_candidate_refinement": True})
+        assert "candidate refine" in format_agent_step_line(obs_span, zh=False).lower()
+        assert "候选微调" in format_agent_step_line(obs_span, zh=True)
+    finally:
+        set_global_language("en")
+        panel.trial.close()
+        panel.reader.close()
+        panel.close()
+        panel.deleteLater()
+        for fid in font_ids:
+            QFontDatabase.removeApplicationFont(fid)
+        application.processEvents()

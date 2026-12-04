@@ -297,8 +297,8 @@ def test_schema13_roundtrip_and_strict_legacy_migration(tmp_path: Path):
     snap = store.save_snapshot("Spots Cleaned")
 
     doc = snapshot_project(store)
-    assert doc["schema_version"] == SCHEMA_VERSION == 14
-    assert doc["pipeline_version"] == EDIT_PIPELINE_VERSION == "phase1-sdr-srgb-v14"
+    assert doc["schema_version"] == SCHEMA_VERSION == 15
+    assert doc["pipeline_version"] == EDIT_PIPELINE_VERSION == "phase1-sdr-srgb-v15"
 
     project_path = tmp_path / "spots_v13.photocoach"
     write_project(project_path, doc)
@@ -321,6 +321,9 @@ def test_schema13_roundtrip_and_strict_legacy_migration(tmp_path: Path):
     def _strip_spots(node):
         if isinstance(node, dict):
             node.pop("spots", None)
+            if isinstance(node.get("lens_corrections"), dict):
+                node["lens_corrections"].pop("ca_red", None)
+                node["lens_corrections"].pop("ca_blue", None)
             for child in node.values():
                 _strip_spots(child)
         elif isinstance(node, list):
@@ -334,8 +337,8 @@ def test_schema13_roundtrip_and_strict_legacy_migration(tmp_path: Path):
 
     upgraded = upgrade_project(v12_doc)
     assert v12_doc == v12_orig
-    assert upgraded["schema_version"] == 14
-    assert upgraded["pipeline_version"] == "phase1-sdr-srgb-v14"
+    assert upgraded["schema_version"] == 15
+    assert upgraded["pipeline_version"] == "phase1-sdr-srgb-v15"
     validate_project(upgraded)
 
     v12_file = tmp_path / "legacy_v12.photocoach"
@@ -345,7 +348,7 @@ def test_schema13_roundtrip_and_strict_legacy_migration(tmp_path: Path):
     assert sha256_file(v12_file) == v12_hash
     assert loaded_v12.current.values == v12_store.current.values
     assert loaded_v12.snapshots == v12_store.snapshots
-    assert "format v14" in loaded_v12.load_warnings[0]
+    assert "format v15" in loaded_v12.load_warnings[0]
 
     # Reject spots smuggled into Schema 12 state or snapshots, and into Schema 11 / 10 / 6.
     bad_v12_state = copy.deepcopy(v12_doc)

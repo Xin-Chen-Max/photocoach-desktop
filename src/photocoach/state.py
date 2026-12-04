@@ -19,8 +19,13 @@ from .gradients import LinearGradient, validate_gradients, gradient_from_dict
 from .spots import SpotRemoval, validate_spots
 from .snapshots import EditSnapshot, MAX_SNAPSHOTS, validate_snapshot_name, validate_snapshots
 
-EDIT_PIPELINE_VERSION = "phase1-sdr-srgb-v14"
+EDIT_PIPELINE_VERSION = "phase1-sdr-srgb-v15"
 IDENTITY_CURVE = ((0.0, 0.0), (1.0, 1.0))
+_DRAGGABLE_PARAMETERS = (
+    "exposure_ev", "contrast", "saturation", "rgb_curve", "highlights", "shadows",
+    "color_mixer", "color_grading", "whites", "blacks", "vibrance",
+    "local_gradients", "spots", "lens_corrections", "detail", "raw_options",
+)
 
 
 def finite_number(value: Any, low: float, high: float, name: str) -> float:
@@ -272,7 +277,7 @@ class StateStore:
     def begin_drag(self, parameter: str = "exposure_ev") -> None:
         if self.current is not None:
             self.end_drag()
-            if parameter not in ("exposure_ev", "contrast", "saturation", "rgb_curve", "highlights", "shadows", "color_mixer", "color_grading", "whites", "blacks", "vibrance", "local_gradients", "spots", "lens_corrections", "detail", "raw_options"):
+            if parameter not in _DRAGGABLE_PARAMETERS:
                 raise ValueError("This parameter cannot be dragged.")
             self._transaction = str(uuid4())
             self._transaction_before = self.current.values
@@ -289,14 +294,15 @@ class StateStore:
         self.redo_stack.clear()
         return entry
 
-    def end_drag(self, *, cancel: bool = False) -> None:
+    def end_drag(self, *, cancel: bool = False, label: str | None = None) -> None:
         if self.current is None or self._transaction is None:
             return
         before = self._transaction_before
         assert before is not None
         if cancel and self.current.values != before:
             self._apply_values(before, "cancel", self._transaction_parameter)
-        entry = None if cancel else self._commit(before, self._transaction_parameter)
+        entry_label = self._transaction_parameter if label is None else label
+        entry = None if cancel else self._commit(before, entry_label)
         self._record("gesture", self._transaction_parameter,
                      self._parameter_value(before, self._transaction_parameter),
                      self._parameter_value(self.current.values, self._transaction_parameter),
@@ -341,6 +347,51 @@ class StateStore:
             self.end_drag()
         self._apply_values(values, "parameter", parameter)
 
+    def apply_preset(self, preset_name: str, values: EditValues, *, starter: bool = False) -> bool:
+        """Apply a complete look preset as a single Schema-15-compatible Undo entry."""
+        from .presets import validate_preset_name
+
+        if self.current is None:
+            raise RuntimeError("Open a photo first.")
+        if not isinstance(values, EditValues):
+            raise ValueError("Preset values must be an EditValues instance.")
+        if type(starter) is not bool:
+            raise ValueError("starter must be a boolean.")
+        cleaned_name = validate_preset_name(preset_name)
+        self.end_drag()
+        if self.current.compare_baseline:
+            self.set_compare(False)
+        if self.current.compare_snapshot is not None:
+            self.set_compare_snapshot(None)
+        changes = [
+            (field_name, getattr(values, field_name))
+            for field_name in EditValues.__dataclass_fields__
+            if getattr(self.current.values, field_name) != getattr(values, field_name)
+        ]
+        if not changes:
+            return False
+        entry_label = f"{'Apply starter preset' if starter else 'Apply preset'}: {cleaned_name}"
+        if len(changes) == 1:
+            param, val = changes[0]
+            self._apply_values(
+                replace(self.current.values, **{param: val}),
+                "parameter",
+                param,
+                label=entry_label,
+            )
+            return True
+        tx_param = next((p for p, _ in changes if p in _DRAGGABLE_PARAMETERS), "exposure_ev")
+        self.begin_drag(tx_param)
+        try:
+            for param, val in changes:
+                next_values = replace(self.current.values, **{param: val})
+                self._apply_values(next_values, "parameter", param)
+        except Exception:
+            self.end_drag(cancel=True)
+            raise
+        self.end_drag(label=entry_label)
+        return True
+
     def apply_changes(self, changes, primary_parameter: str | None = None) -> bool:
         """Apply one or more (parameter, value) updates atomically as a single Undo HistoryEntry."""
         if self.current is None:
@@ -359,14 +410,20 @@ class StateStore:
         if len(effective) == 1:
             self.set_parameter(effective[0][0], effective[0][1])
             return True
-        tx_param = primary_parameter if primary_parameter in EditValues.__dataclass_fields__ else effective[-1][0]
+        tx_param = (
+            primary_parameter
+            if primary_parameter in _DRAGGABLE_PARAMETERS
+            else next((p for p, _ in reversed(effective) if p in _DRAGGABLE_PARAMETERS), "exposure_ev")
+        )
         self.begin_drag(tx_param)
         try:
             for param, val in effective:
                 values = replace(self.current.values, **{param: val})
                 self._apply_values(values, "parameter", param)
-        finally:
-            self.end_drag()
+        except Exception:
+            self.end_drag(cancel=True)
+            raise
+        self.end_drag()
         return True
 
     def set_exposure(self, value):

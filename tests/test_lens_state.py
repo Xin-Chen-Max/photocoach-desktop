@@ -13,7 +13,7 @@ from photocoach.safe_io import sha256_file
 from photocoach.state import EditValues, StateStore
 
 
-@pytest.mark.parametrize('name,limit', [('distortion', 100), ('vignetting_ev', 2)])
+@pytest.mark.parametrize('name,limit', [('distortion', 100), ('vignetting_ev', 2), ('ca_red', 100), ('ca_blue', 100)])
 @pytest.mark.parametrize('value', [True, None, '0', float('nan'), float('inf'), 1.001])
 def test_lens_invalid_values(name, limit, value):
     if value == 1.001:
@@ -24,11 +24,11 @@ def test_lens_invalid_values(name, limit, value):
 
 def test_lens_immutable_strict_roundtrip_and_limits():
     for sign in (-1, 1):
-        lens = LensCorrections(sign * 100, sign * 2)
+        lens = LensCorrections(sign * 100, sign * 2, sign * 100, -sign * 100)
         assert LensCorrections.from_dict(lens.to_dict()) == lens
     with pytest.raises(FrozenInstanceError):
         lens.distortion = 0
-    for bad in ({}, {'distortion': 0}, dict(lens.to_dict(), profile='automatic')):
+    for bad in ({}, {'distortion': 0}, {'distortion': 0, 'vignetting_ev': 0}, dict(lens.to_dict(), profile='automatic')):
         with pytest.raises(ValueError): LensCorrections.from_dict(bad)
     with pytest.raises(ValueError): EditValues(lens_corrections={})
 
@@ -107,8 +107,8 @@ def test_all_legacy_snapshots_migrate_neutrally_without_writing(tmp_path, versio
     data['source']['byte_length'] = store.current.source_path.stat().st_size
     original = copy.deepcopy(data)
     up = upgrade_project(data)
-    assert data == original and up['schema_version'] == 14
-    assert up['pipeline_version'] == 'phase1-sdr-srgb-v14'
+    assert data == original and up['schema_version'] == 15
+    assert up['pipeline_version'] == 'phase1-sdr-srgb-v15'
     undo, redo = validate_project(up)
     assert undo == store.undo_stack and redo == store.redo_stack
     assert EditValues.from_dict(up['state']['parameters']) == store.current.values
@@ -119,7 +119,7 @@ def test_all_legacy_snapshots_migrate_neutrally_without_writing(tmp_path, versio
     assert sha256_file(path) == before_hash
     assert loaded.current.values == store.current.values
     assert loaded.undo_stack == undo and loaded.redo_stack == redo
-    assert 'format v14' in loaded.load_warnings[0]
+    assert 'format v15' in loaded.load_warnings[0]
     bad = copy.deepcopy(data)
     bad['state']['parameters']['lens_corrections'] = LensCorrections().to_dict()
     with pytest.raises(ValueError): upgrade_project(bad)
