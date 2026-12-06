@@ -76,7 +76,7 @@ class SessionBudget:
             if settings.keys() - self._FIELDS:
                 raise ValueError("Unknown budget setting")
             values = {key: settings.get(key, getattr(self, key, None)) for key in self._FIELDS}
-            values["call_limit"] = _count(values["call_limit"], "call_limit")
+            values["call_limit"] = None if values["call_limit"] is None else _count(values["call_limit"], "call_limit")
             for key in self._FIELDS - {"call_limit"}:
                 values[key] = _money(values[key], key, positive=key == "reserve_usd")
             if values["budget_usd"] is not None and values["reserve_usd"] is None:
@@ -94,6 +94,8 @@ class SessionBudget:
     @property
     def remaining_calls(self):
         with self._lock:
+            if self.call_limit is None:
+                return None
             return max(0, self.call_limit - len(self._attempts))
 
     @property
@@ -123,7 +125,7 @@ class SessionBudget:
     @property
     def blocked_reason(self):
         with self._lock:
-            if self.remaining_calls == 0:
+            if self.call_limit is not None and self.remaining_calls == 0:
                 return "Session request limit reached (failed and in-flight calls count)."
             if self.budget_usd is not None:
                 allocation = self.allocated_usd
@@ -141,7 +143,7 @@ class SessionBudget:
             reason = self.blocked_reason
             if reason is not None:
                 return reason
-            if self.remaining_calls < max_turns:
+            if self.call_limit is not None and self.remaining_calls < max_turns:
                 return (f"Session request limit allows {self.remaining_calls} more calls, "
                         f"fewer than the selected {max_turns} agent turns.")
             if self.budget_usd is not None:

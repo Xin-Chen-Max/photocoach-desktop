@@ -977,13 +977,19 @@ def budget_text(budget: SessionBudget) -> str:
     allocation = tr("Unknown", "未知") if budget.allocated_usd is None else f"${budget.allocated_usd:.6f}"
     cap = tr("off", "未开启") if budget.budget_usd is None else f"${budget.budget_usd:.4f}"
     reserve = tr("not configured", "未配置") if budget.reserve_usd is None else f"${budget.reserve_usd:.4f}"
+    attempts_en = (
+        f"{budget.attempts} (local unlimited)" if budget.call_limit is None else f"{budget.attempts}/{budget.call_limit}"
+    )
+    attempts_zh = (
+        f"{budget.attempts} 次（本机不限次数）" if budget.call_limit is None else f"{budget.attempts}/{budget.call_limit}"
+    )
     return tr(
-        f"API attempts: {budget.attempts}/{budget.call_limit} · In flight: {budget.in_flight} (this app session)\n"
+        f"API attempts: {attempts_en} · In flight: {budget.in_flight} (this app session)\n"
         f"Cost: {known} · Reserved / allocated: {allocation}\n"
         f"USD allocation cap: {cap} · Next attempt reserve: {reserve}\n"
         f"Requests with unknown cost: {budget.unresolved} (including successful requests without pricing).\n"
         "Failed requests may still be charged.",
-        f"API 请求次数：{budget.attempts}/{budget.call_limit} · 进行中：{budget.in_flight}（当前应用会话）\n"
+        f"API 请求次数：{attempts_zh} · 进行中：{budget.in_flight}（当前应用会话）\n"
         f"费用：{known} · 预留 / 已分配：{allocation}\n"
         f"美元预算上限：{cap} · 下次请求预留：{reserve}\n"
         f"未知费用请求数：{budget.unresolved}（含未配置单价的成功请求）。\n"
@@ -1050,9 +1056,11 @@ class TextProbeReviewDialog(QDialog):
 
 
 class SendReviewDialog(QDialog):
-    def __init__(self, parent, request, config, budget):
+    def __init__(self, parent, request, config, budget, *, agent_preferences: dict | None = None):
         super().__init__(parent)
         self.setObjectName("sendReviewDialog")
+        self._config = config
+        self._budget = budget
         self.setWindowTitle(tr("Ask coach", "咨询 AI 教练"))
         self.setAccessibleName(self.windowTitle())
         screen = self.screen()
@@ -1202,6 +1210,21 @@ class SendReviewDialog(QDialog):
             else:
                 tools_supported = model_supports_tools(config.model, port=port)
         self._tools_supported = tools_supported
+        from .agent_runtime import MAX_HARD_TURN_LIMIT, auto_turn_limit_for_protocol
+
+        prefs = dict(agent_preferences or {})
+        self._auto_max_turns = auto_turn_limit_for_protocol(config.protocol) if tools_supported else 1
+        saved_policy = str(prefs.get("turn_policy") or "auto")
+        if saved_policy not in ("auto", "custom") or not tools_supported:
+            saved_policy = "auto"
+        saved_turns = prefs.get("custom_max_turns")
+        if not isinstance(saved_turns, int) or isinstance(saved_turns, bool) or not 1 <= saved_turns <= MAX_HARD_TURN_LIMIT:
+            saved_turns = self._auto_max_turns
+        saved_trials = prefs.get("custom_max_trials")
+        if not isinstance(saved_trials, int) or isinstance(saved_trials, bool) or not 0 <= saved_trials <= 10:
+            saved_trials = min(10, max(3, saved_turns - 1)) if saved_turns > 1 else 0
+        saved_retouch = str(prefs.get("retouch_mode") or "full_retouch")
+
         mode_row = QHBoxLayout()
         mode_row.addWidget(QLabel(tr("Mode", "模式")))
         self.retouch_mode = QComboBox()
@@ -1210,9 +1233,38 @@ class SendReviewDialog(QDialog):
         self.retouch_mode.setAccessibleName(tr("Coach workflow mode", "教练工作模式"))
         self.retouch_mode.addItem(tr("Full retouch (multi-pass look)", "完整出片（多轮看图精修）"), "full_retouch")
         self.retouch_mode.addItem(tr("Teaching coach (single step)", "教学微调（单步指导）"), "coach")
+        rm_idx = self.retouch_mode.findData(saved_retouch)
+        if rm_idx >= 0:
+            self.retouch_mode.setCurrentIndex(rm_idx)
         self.retouch_mode.setEnabled(tools_supported)
         mode_row.addWidget(self.retouch_mode, 1)
         layout.addLayout(mode_row)
+
+        policy_row = QHBoxLayout()
+        policy_row.addWidget(QLabel(tr("Turns", "轮次控制")))
+        self.turn_policy_combo = QComboBox()
+        self.turn_policy_combo.setAccessibleName(tr("Turn management mode", "轮次管理模式"))
+        self.turn_policy_combo.addItem(
+            tr(f"Auto (adaptive, up to {self._auto_max_turns})", f"自动适应 Auto（上限 {self._auto_max_turns} 轮）"),
+            "auto",
+        )
+        self.turn_policy_combo.addItem(tr("Custom override", "高级自定义上限"), "custom")
+        self.turn_policy_combo.setCurrentIndex(1 if saved_policy == "custom" else 0)
+        self.turn_policy_combo.setEnabled(tools_supported)
+        policy_row.addWidget(self.turn_policy_combo, 1)
+        self.advanced_turn_button = QPushButton(tr("Advanced…", "高级设置…"))
+        self.advanced_turn_button.setAccessibleName(tr("Toggle advanced turn settings", "展开或收起高级轮次设置"))
+        self.advanced_turn_button.setCheckable(True)
+        self.advanced_turn_button.setAutoDefault(False)
+        self.advanced_turn_button.setChecked(saved_policy == "custom")
+        self.advanced_turn_button.setEnabled(tools_supported)
+        policy_row.addWidget(self.advanced_turn_button)
+        layout.addLayout(policy_row)
+
+        self.advanced_turn_panel = QWidget()
+        adv_layout = QVBoxLayout(self.advanced_turn_panel)
+        adv_layout.setContentsMargins(8, 4, 4, 4)
+        adv_layout.setSpacing(6)
         self.agent_loop_enabled = QCheckBox(tr("Multi-step agent loop", "多轮看图工具循环"))
         self.agent_loop_enabled.setAccessibleName(self.agent_loop_enabled.text())
         self.agent_loop_enabled.setToolTip(
@@ -1232,38 +1284,70 @@ class SendReviewDialog(QDialog):
         agent_row.addWidget(QLabel(tr("Max turns", "最大轮次")))
         self.agent_max_turns = QSpinBox()
         self.agent_max_turns.setAccessibleName(tr("Maximum agent turns", "最大轮次"))
-        self.agent_max_turns.setRange(1, 12 if tools_supported else 1)
-        default_turns = 1
-        if tools_supported:
-            turn_candidates = (6, 5, 4, 3, 2, 1) if config.protocol == "ollama" else (3, 2, 1)
-            for candidate_turns in turn_candidates:
-                if budget.can_authorize_turns(candidate_turns) is None:
-                    default_turns = candidate_turns
-                    break
-        self.agent_max_turns.setValue(default_turns)
-        self.agent_max_turns.setEnabled(tools_supported)
-        self.agent_max_turns.setFixedWidth(84)
+        self.agent_max_turns.setRange(1, MAX_HARD_TURN_LIMIT if tools_supported else 1)
+        self.agent_max_turns.setValue(saved_turns if tools_supported else 1)
+        self.agent_max_turns.setEnabled(tools_supported and saved_policy == "custom")
+        self.agent_max_turns.setFixedWidth(72)
         agent_row.addWidget(self.agent_max_turns)
-        layout.addLayout(agent_row)
+        adv_layout.addLayout(agent_row)
+
+        trials_row = QHBoxLayout()
+        trials_row.addWidget(QLabel(tr("Max trial renders", "最大试调渲染次数")))
+        self.agent_max_trials = QSpinBox()
+        self.agent_max_trials.setAccessibleName(tr("Maximum trial renders", "最大试调渲染次数"))
+        self.agent_max_trials.setRange(0, 10 if tools_supported else 0)
+        self.agent_max_trials.setValue(saved_trials if tools_supported else 0)
+        self.agent_max_trials.setEnabled(tools_supported and saved_policy == "custom")
+        self.agent_max_trials.setFixedWidth(72)
+        trials_row.addWidget(self.agent_max_trials)
+        trials_row.addStretch(1)
+        self.restore_auto_button = QPushButton(tr("Restore Auto", "恢复自动"))
+        self.restore_auto_button.setAccessibleName(tr("Restore adaptive Auto turn management", "恢复自适应 Auto 轮次管理"))
+        self.restore_auto_button.setAutoDefault(False)
+        trials_row.addWidget(self.restore_auto_button)
+        adv_layout.addLayout(trials_row)
+        self.advanced_turn_panel.setVisible(tools_supported and saved_policy == "custom")
+        layout.addWidget(self.advanced_turn_panel)
+
         self._summary_label = QLabel()
         self._summary_label.setTextFormat(Qt.TextFormat.PlainText)
         self._summary_label.setWordWrap(True)
         self._summary_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
-        self._summary_label.setMinimumHeight(self._summary_label.fontMetrics().lineSpacing() * 3 + 6)
+        self._summary_label.setFixedHeight(self._summary_label.fontMetrics().lineSpacing() * 4 + 6)
         outer.addWidget(self._summary_label)
 
+        def _restore_auto():
+            self.turn_policy_combo.setCurrentIndex(0)
+            self.agent_loop_enabled.setChecked(self._tools_supported)
+            self.agent_max_turns.setValue(self._auto_max_turns)
+            self.agent_max_trials.setValue(min(10, max(3, self._auto_max_turns - 1)) if self._auto_max_turns > 1 else 0)
+            _refresh_summary()
+
+        def _on_policy_changed():
+            is_custom = self.selected_turn_policy() == "custom"
+            if is_custom and not self.advanced_turn_button.isChecked():
+                self.advanced_turn_button.setChecked(True)
+            _refresh_summary()
+
         def _refresh_summary():
+            policy = self.selected_turn_policy()
             turns = self.selected_max_turns()
+            is_custom = policy == "custom"
             loop_active = self._tools_supported and self.agent_loop_enabled.isChecked()
-            if self.agent_max_turns.isEnabled() != loop_active:
-                self.agent_max_turns.setEnabled(loop_active)
+            self.agent_max_turns.setEnabled(loop_active and is_custom)
+            self.agent_max_trials.setEnabled(loop_active and is_custom)
+            self.restore_auto_button.setEnabled(self._tools_supported and (is_custom or not self.agent_loop_enabled.isChecked()))
             if self.retouch_mode.isEnabled() != loop_active:
                 self.retouch_mode.setEnabled(loop_active)
-            turn_note = (
-                tr(f"Up to {turns} turns", f"最多 {turns} 轮")
-                if turns > 1
-                else tr("Single-shot", "单轮分析")
-            )
+            if turns <= 1:
+                turn_note = tr("Single-shot", "单轮分析")
+            elif policy == "auto":
+                turn_note = tr(f"Auto (cap {turns} turns)", f"自动 Auto（上限 {turns} 轮）")
+            else:
+                turn_note = tr(
+                    f"Custom (up to {turns} turns · {self.agent_max_trials.value()} trials)",
+                    f"自定义（最多 {turns} 轮 · {self.agent_max_trials.value()} 次试调）",
+                )
             if config.protocol == "ollama":
                 out_note = (
                     tr("Unlimited output", "不限输出")
@@ -1271,21 +1355,27 @@ class SendReviewDialog(QDialog):
                     else tr(f"Max {config.max_output_tokens} tok", f"上限 {config.max_output_tokens} tok")
                 )
                 line2 = tr(
-                    f"Local · No API charges · Attempts: {budget.attempts}",
-                    f"本机运行 · 无 API 费用 · 已请求 {budget.attempts} 次",
+                    f"Local · No API charges · Attempts: {budget.attempts} (unlimited)",
+                    f"本机运行 · 无 API 费用 · 已请求 {budget.attempts} 次（不限次）",
                 )
                 line3 = f"{turn_note} · {out_note}"
             else:
+                cap_str = "∞" if budget.call_limit is None else str(budget.call_limit)
                 line2 = tr(
-                    f"May incur charges · Attempts: {budget.attempts}/{budget.call_limit}",
-                    f"可能产生费用 · 已请求 {budget.attempts}/{budget.call_limit} 次",
+                    f"May incur charges · Attempts: {budget.attempts}/{cap_str}",
+                    f"可能产生费用 · 已请求 {budget.attempts}/{cap_str} 次",
                 )
-                line3 = turn_note
+                budget_warn = budget.can_authorize_turns(turns)
+                line3 = turn_note + (f" · {budget_warn}" if budget_warn else "")
             self._summary_label.setText(f"{config.model} · {urlsplit(config.endpoint).hostname}\n{line2}\n{line3}")
 
         self._refresh_summary = _refresh_summary
+        self.turn_policy_combo.currentIndexChanged.connect(lambda *_: _on_policy_changed())
+        self.advanced_turn_button.toggled.connect(self.advanced_turn_panel.setVisible)
+        self.restore_auto_button.clicked.connect(_restore_auto)
         self.agent_loop_enabled.toggled.connect(lambda *_: _refresh_summary())
         self.agent_max_turns.valueChanged.connect(lambda *_: _refresh_summary())
+        self.agent_max_trials.valueChanged.connect(lambda *_: _refresh_summary())
         _refresh_summary()
         disclosure = QLabel(
             tr(
@@ -1399,8 +1489,12 @@ class SendReviewDialog(QDialog):
                 self.goal_view,
                 self.include_before,
                 self.retouch_mode,
+                self.turn_policy_combo,
+                self.advanced_turn_button,
                 self.agent_loop_enabled,
                 self.agent_max_turns,
+                self.agent_max_trials,
+                self.restore_auto_button,
                 self.skip_session,
                 self.details_button,
                 self.context,
@@ -1421,15 +1515,39 @@ class SendReviewDialog(QDialog):
         else:
             self.body_scroll.verticalScrollBar().setValue(0)
 
+    def selected_turn_policy(self) -> str:
+        if not getattr(self, "_tools_supported", True):
+            return "auto"
+        return str(self.turn_policy_combo.currentData() or "auto")
+
     def selected_max_turns(self) -> int:
         if not getattr(self, "_tools_supported", True):
             return 1
-        return int(self.agent_max_turns.value()) if self.agent_loop_enabled.isChecked() else 1
+        if not self.agent_loop_enabled.isChecked():
+            return 1
+        if self.selected_turn_policy() == "custom":
+            return int(self.agent_max_turns.value())
+        return int(self._auto_max_turns)
+
+    def selected_max_trials(self) -> int | None:
+        if not getattr(self, "_tools_supported", True) or not self.agent_loop_enabled.isChecked():
+            return 0
+        if self.selected_turn_policy() == "custom":
+            return int(self.agent_max_trials.value())
+        return None
 
     def selected_retouch_mode(self) -> str:
         if self.selected_max_turns() <= 1:
             return "coach"
         return str(self.retouch_mode.currentData() or "full_retouch")
+
+    def agent_preferences_snapshot(self) -> dict[str, object]:
+        return {
+            "turn_policy": self.selected_turn_policy(),
+            "custom_max_turns": int(self.agent_max_turns.value()),
+            "custom_max_trials": int(self.agent_max_trials.value()),
+            "retouch_mode": str(self.retouch_mode.currentData() or "full_retouch"),
+        }
 
     def update_context(self):
         include = self.include_before.isChecked()

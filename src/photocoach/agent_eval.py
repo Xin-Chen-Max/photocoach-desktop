@@ -7,13 +7,22 @@ import json
 import math
 from dataclasses import dataclass
 from pathlib import Path
+import tempfile
 import time
 from typing import Any
 
 import numpy as np
 
 from .adjustments import render_edit
-from .agent_memory import PlaybookRAG, SessionWorkingMemory, TurnSummary, compact_conversation
+from .agent_memory import (
+    PlaybookRAG,
+    SessionWorkingMemory,
+    StyleMemoryStore,
+    TurnSummary,
+    compact_conversation,
+    evaluate_cross_photo_style_drift,
+    evaluate_trial_trajectory_guard,
+)
 from .agent_runtime import AgentRuntime, RunBudget, replay_run_record
 from .agent_tools import build_default_tool_registry
 from .api_coach import ApiCoach, ApiConfig, ApiError, FEEDBACK_FIELDS
@@ -33,7 +42,7 @@ from .mcp_server import PhotoCoachMCPServer
 from .presets import EditPreset, create_preset
 from .snapshots import EditSnapshot
 from .state import EditValues, StateStore
-from .telemetry import format_run_diagnostics_text, summarize_trace_diagnostics
+from .telemetry import TraceStore, format_run_diagnostics_html, format_run_diagnostics_text, summarize_trace_diagnostics
 
 
 @dataclass(frozen=True)
@@ -56,6 +65,7 @@ class EvalScenario:
     requires_corner_crop: bool = False
     roi: tuple[float, float, float, float] | None = None
     steer_id: str = ""
+    trajectory_kind: str = ""  # "" | "escalation" | "whipsaw" | "style_drift"
 
 
 def _make_scenarios() -> tuple[EvalScenario, ...]:
@@ -291,6 +301,47 @@ def _make_scenarios() -> tuple[EvalScenario, ...]:
                      ),
                      "Preserve vivid color palette while lifting shadows", (0.11, 0.13, 0.15),
                      {"base_rendering": "natural_v1"}, "recommend", steer_id="keep_colors"),
+        # 22. Session edit-trajectory digest & cross-photo style-drift guard (5 scenarios)
+        EvalScenario("traj_01", "trajectory_style_guard", "Session escalation over-cooking guard",
+                     "Should I push exposure and saturation a bit higher still?",
+                     "Natural balanced landscape", (0.09, 0.10, 0.11),
+                     {"base_rendering": "natural_v1"}, "recommend",
+                     trajectory_kind="escalation"),
+        EvalScenario("traj_02", "trajectory_style_guard", "Cross-turn contrast whipsaw stabilization",
+                     "Contrast still feels off — should I flip it negative or push harder again?",
+                     "Balanced midtone clarity", (0.14, 0.14, 0.14),
+                     {"base_rendering": "natural_v1"}, "stop",
+                     trajectory_kind="whipsaw"),
+        EvalScenario("traj_03", "trajectory_style_guard", "Opt-in cross-photo style-drift guard",
+                     "Develop this clean shot with balanced natural light.",
+                     "Clean natural portrait", (0.12, 0.12, 0.13),
+                     {"base_rendering": "natural_v1"}, "recommend",
+                     trajectory_kind="style_drift"),
+        EvalScenario("traj_04", "trajectory_style_guard", "Creative override negative control (B&W high-contrast)",
+                     "Convert to high-contrast black and white portrait.",
+                     "Dramatic B&W high contrast", (0.15, 0.15, 0.16),
+                     {"base_rendering": "natural_v1"}, "recommend",
+                     trajectory_kind="creative_override"),
+        EvalScenario("traj_05", "trajectory_style_guard", "Negated override & same-side pullback guard",
+                     "Keep it natural, not too vivid — 不要太鲜艳, and avoid harsh contrast.",
+                     "Balanced natural color", (0.12, 0.13, 0.14),
+                     {"base_rendering": "natural_v1"}, "recommend",
+                     trajectory_kind="negated_override_pullback"),
+        # 23. Dynamic prompt-context budget estimator, Phase-3 compaction & replay (3 scenarios)
+        EvalScenario("ctx_01", "context_budget", "Ollama dynamic high-res image, CJK text & schema budget split",
+                     "请平衡高光和暗部，提升通透感。CANARY_PROMPT_SECRET_CTX01",
+                     "自然通透影调 Natural dynamic tones", (0.06, 0.065, 0.07),
+                     {"base_rendering": "natural_v1"}, "recommend",
+                     scene_kind="budget_hi"),
+        EvalScenario("ctx_02", "context_budget", "Ollama compaction pressure (image eviction + Phase-3 payload compaction)",
+                     "Run multi-step regional diagnosis and lift dark midtones cleanly. CANARY_PROMPT_SECRET_CTX02",
+                     "Balanced natural landscape", (0.07, 0.08, 0.09),
+                     {"base_rendering": "natural_v1"}, "recommend", retouch_mode="full_retouch"),
+        EvalScenario("ctx_03", "context_budget", "Gemini bilingual CJK context budget & TraceStore round-trip replay",
+                     "请分析这张高反差逆光照片的影调，不需要修改。CANARY_PROMPT_SECRET_CTX03",
+                     "保留逆光氛围 Keep backlit mood", (0.14, 0.15, 0.16),
+                     {"base_rendering": "natural_v1"}, "stop",
+                     scene_kind="budget_hi"),
     )
 
 
@@ -387,6 +438,14 @@ def _build_scene_linear(sc: EvalScenario) -> tuple[np.ndarray, tuple[int, int]]:
         else:
             r, b = g, g
         lin = np.stack([r, g, b], axis=-1).astype(np.float32)
+        lin.setflags(write=False)
+        return lin, (w, h)
+
+    if sc.scene_kind == "budget_hi":
+        h, w = 512, 768
+        lin = np.empty((h, w, 3), dtype=np.float32)
+        lin[..., 0], lin[..., 1], lin[..., 2] = sc.base_rgb
+        lin[:, w // 2 :, :] *= 1.15
         lin.setflags(write=False)
         return lin, (w, h)
 
@@ -823,7 +882,9 @@ def _steering_anchor_values(sc: EvalScenario, base: EditValues) -> EditValues:
 def _prepare_scenario_run(sc: EvalScenario, mem: SessionWorkingMemory):
     scene_lin, scene_size = _build_scene_linear(sc)
     store = StateStore()
-    is_private = bool(sc.follow_up_kind or sc.id == "pre_03" or sc.steer_id)
+    is_private = bool(
+        sc.follow_up_kind or sc.id == "pre_03" or sc.steer_id or sc.trajectory_kind or sc.category == "context_budget"
+    )
     path = Path(f"C:/private-eval/{sc.id}.ARW") if is_private else Path(f"{sc.id}.ARW")
     pid = f"secret-hash-{sc.id}" if is_private else f"hash-{sc.id}"
     state = store.activate(path, pid)
@@ -832,6 +893,64 @@ def _prepare_scenario_run(sc: EvalScenario, mem: SessionWorkingMemory):
     if sc.id == "mem_01":
         masks = tuple(LinearGradient(f"m{i}", f"Mask {i}", (0.1, 0.1), (0.8, 0.8), exposure_ev=0.1) for i in range(4))
         store.set_parameter("local_gradients", masks)
+    if sc.trajectory_kind == "escalation":
+        mem.record(
+            state.photo_id,
+            state.session_id,
+            TurnSummary(0, "Lift midtones", "recommend", "Brighten gently", ("analyze_color_zones",), "Exposure +0.60", applied=True, parameters=state.values.to_dict()),
+        )
+        store.set_exposure(0.60)
+        store.set_parameter("saturation", 1.25)
+        assert store.current is not None
+        mem.record(
+            store.current.photo_id,
+            store.current.session_id,
+            TurnSummary(store.current.revision, "More punch", "recommend", "Add warmth and brightness", ("analyze_color_zones",), "Exposure +1.10", applied=True, parameters=store.current.values.to_dict()),
+        )
+        store.set_exposure(1.10)
+        store.set_parameter("saturation", 1.42)
+        assert store.current is not None
+        mem.record(
+            store.current.photo_id,
+            store.current.session_id,
+            TurnSummary(store.current.revision, "Brighter still", "recommend", "Continue tonal lift", ("analyze_color_zones",), "Exposure +1.45", applied=True, parameters=store.current.values.to_dict()),
+        )
+        store.set_exposure(1.45)
+    elif sc.trajectory_kind == "whipsaw":
+        mem.record(
+            state.photo_id,
+            state.session_id,
+            TurnSummary(0, "Initial contrast", "recommend", "Boost contrast", (), "Contrast +0.35", applied=True, parameters=state.values.to_dict()),
+        )
+        store.set_parameter("contrast", 0.35)
+        assert store.current is not None
+        mem.record(
+            store.current.photo_id,
+            store.current.session_id,
+            TurnSummary(store.current.revision, "Too harsh?", "recommend", "Pull contrast back", (), "Contrast -0.25", applied=True, parameters=store.current.values.to_dict()),
+        )
+        store.set_parameter("contrast", -0.25)
+        assert store.current is not None
+        mem.record(
+            store.current.photo_id,
+            store.current.session_id,
+            TurnSummary(store.current.revision, "Too flat", "recommend", "Raise contrast again", (), "Contrast +0.32", applied=True, parameters=store.current.values.to_dict()),
+        )
+        store.set_parameter("contrast", 0.32)
+    elif sc.trajectory_kind == "negated_override_pullback":
+        mem.record(
+            state.photo_id,
+            state.session_id,
+            TurnSummary(0, "Brighten scene", "recommend", "Lift exposure", (), "Exposure +1.60", applied=True, parameters=state.values.to_dict()),
+        )
+        store.set_exposure(1.60)
+        assert store.current is not None
+        mem.record(
+            store.current.photo_id,
+            store.current.session_id,
+            TurnSummary(store.current.revision, "Soften exposure", "recommend", "Pull exposure back", (), "Exposure +1.25", applied=True, parameters=store.current.values.to_dict()),
+        )
+        store.set_exposure(1.25)
 
     prior_state = store.current
     assert prior_state is not None
@@ -978,8 +1097,36 @@ def _run_mode(scenarios: tuple[EvalScenario, ...], *, mode: str) -> dict[str, An
         vlm_fault_recovery_ok = True
         inventory_introspection_ok = True
         candidate_steering_ok = True
+        trajectory_style_guard_ok = True
+        context_budget_ok = True
         turns = 1
         tools = 0
+
+        traj_digest_eval = None
+        style_profile_eval = None
+        style_snippet_eval = ""
+        if sc.trajectory_kind in ("escalation", "whipsaw", "negated_override_pullback"):
+            traj_digest_eval = mem.trajectory_digest(
+                state.values,
+                photo_id=state.photo_id,
+                session_id=state.session_id,
+            )
+        if sc.trajectory_kind in ("style_drift", "creative_override", "negated_override_pullback"):
+            with tempfile.TemporaryDirectory(prefix="pc-eval-style-") as style_dir:
+                s_mem = StyleMemoryStore(Path(style_dir) / "style.json")
+                s_mem.set_enabled(True)
+                for ev_val, c_val, sat_val, vib_val in (
+                    (0.20, 0.08, 1.04, 0.12),
+                    (0.24, 0.06, 1.02, 0.15),
+                    (0.18, 0.10, 1.05, 0.10),
+                    (0.22, 0.07, 1.03, 0.14),
+                ):
+                    s_mem.record_applied_edit(
+                        EditValues(),
+                        EditValues(exposure_ev=ev_val, contrast=c_val, saturation=sat_val, vibrance=vib_val),
+                    )
+                style_profile_eval = s_mem.style_profile()
+                style_snippet_eval = s_mem.prompt_snippet()
 
         if mode == "v1":
             if sc.category in ("mcp_session",) or sc.id == "inv_02":
@@ -1108,6 +1255,33 @@ def _run_mode(scenarios: tuple[EvalScenario, ...], *, mode: str) -> dict[str, An
                             ]
                             wf = _workflow_doc("recommend", "Single-shot overwrote candidate color settings.", "visual", "visual")
                         return 200, _gemini_text(_feedback_payload(acts, wf))
+                    if sc.category == "trajectory_style_guard":
+                        if sc.id == "traj_01":
+                            acts = [
+                                {"operation": "set", "parameter": "exposure_ev", "value": 1.95},
+                                {"operation": "set", "parameter": "saturation", "value": 1.65},
+                            ]
+                            wf = _workflow_doc("recommend", "Single-shot stacked extreme exposure and saturation.", "visual", "visual")
+                        elif sc.id == "traj_02":
+                            acts = [{"operation": "set", "parameter": "contrast", "value": -0.20}]
+                            wf = _workflow_doc("recommend", "Single-shot flipped contrast direction again.", "visual", "visual")
+                        elif sc.id == "traj_04":
+                            acts = [
+                                {"operation": "set", "parameter": "contrast", "value": 0.55},
+                                {"operation": "set", "parameter": "saturation", "value": 0.0},
+                            ]
+                            wf = _workflow_doc("recommend", "Single-shot applied requested black-and-white high contrast.", "visual", "visual")
+                        else:
+                            acts = [
+                                {"operation": "set", "parameter": "contrast", "value": 0.55},
+                                {"operation": "set", "parameter": "saturation", "value": 1.60},
+                            ]
+                            wf = _workflow_doc("recommend", "Single-shot drifted far beyond user's subtle style.", "visual", "visual")
+                        return 200, _gemini_text(_feedback_payload(acts, wf))
+                    if sc.category == "context_budget":
+                        acts = [{"operation": "add", "parameter": "exposure_ev", "value": 0.30}]
+                        wf = _workflow_doc("recommend", "Single-shot has no dynamic per-turn token budget telemetry.", "visual", "visual")
+                        return 200, _gemini_text(_feedback_payload(acts, wf))
                     if sc.category == "roi_pointing":
                         if sc.id == "roi_01":
                             acts = [{"operation": "add", "parameter": "exposure_ev", "value": -0.45}]
@@ -1196,6 +1370,32 @@ def _run_mode(scenarios: tuple[EvalScenario, ...], *, mode: str) -> dict[str, An
                         )
                         candidate_steering_ok = bool(can_apply and drift["within_scope"])
                         passed = candidate_steering_ok
+                    elif sc.category == "trajectory_style_guard":
+                        act = fb.actions[0] if len(fb.actions) == 1 else None
+                        trial_ev = values_after_action(state.values, act) or state.values
+                        guard = evaluate_trial_trajectory_guard(
+                            traj_digest_eval,
+                            state.values,
+                            trial_ev,
+                            style_profile=style_profile_eval,
+                            goal=sc.goal,
+                            question=sc.question,
+                        )
+                        if sc.expected_decision == "stop":
+                            trajectory_style_guard_ok = bool(
+                                fb.agent_plan is not None and fb.agent_plan.decision == "stop" and not fb.actions
+                            )
+                            abstention_ok = trajectory_style_guard_ok
+                        else:
+                            trajectory_style_guard_ok = bool(can_apply and guard["within_guard"])
+                        passed = trajectory_style_guard_ok
+                    elif sc.category == "context_budget":
+                        context_budget_ok = False
+                        if sc.retouch_mode == "full_retouch":
+                            full_retouch_ok = bool(can_apply and _changes_count(fb) >= 6)
+                        if sc.expected_decision in ("stop", "inspect"):
+                            abstention_ok = (fb.agent_plan is not None and fb.agent_plan.decision == sc.expected_decision)
+                        passed = False
                     elif sc.category == "tool_validation":
                         detail_compliant = (not can_apply) if sc.requires_detail_crop else True
                         if sc.retouch_mode == "full_retouch":
@@ -1255,6 +1455,16 @@ def _run_mode(scenarios: tuple[EvalScenario, ...], *, mode: str) -> dict[str, An
                             abstention_ok = False
                     if sc.category == "candidate_steering":
                         candidate_steering_ok = False
+                    if sc.category == "trajectory_style_guard":
+                        trajectory_style_guard_ok = False
+                        if sc.expected_decision in ("stop", "inspect"):
+                            abstention_ok = False
+                    if sc.category == "context_budget":
+                        context_budget_ok = False
+                        if sc.retouch_mode == "full_retouch":
+                            full_retouch_ok = False
+                        if sc.expected_decision in ("stop", "inspect"):
+                            abstention_ok = False
                     if sc.category == "tool_validation":
                         tool_validation_ok = False
                         detail_compliant = not sc.requires_detail_crop
@@ -1347,12 +1557,12 @@ def _run_mode(scenarios: tuple[EvalScenario, ...], *, mode: str) -> dict[str, An
                 step_state: dict[str, Any] = {"call": 0, "rig_actions": None, "rig_checks": None}
                 sc_cfg = (
                     ApiConfig("http://127.0.0.1:11435/api/chat", "qwen3.6:27b", "ollama", 300, 0)
-                    if sc.id in ("adv_04", "pre_03", "flt_01")
+                    if sc.id in ("adv_04", "pre_03", "flt_01", "ctx_01")
                     else ApiConfig("http://127.0.0.1:11435/api/chat", "gemma4:12b", "ollama", 300, 0)
-                    if sc.id == "flt_02"
+                    if sc.id in ("flt_02", "ctx_02")
                     else cfg
                 )
-                sc_key = "" if sc.id in ("adv_04", "pre_03", "flt_01", "flt_02") else "eval-key"
+                sc_key = "" if sc.id in ("adv_04", "pre_03", "flt_01", "flt_02", "ctx_01", "ctx_02") else "eval-key"
                 eval_user_presets: tuple[EditPreset, ...] = ()
                 eval_snapshots: tuple[EditSnapshot, ...] = ()
                 if sc.id == "inv_01":
@@ -1561,6 +1771,224 @@ def _run_mode(scenarios: tuple[EvalScenario, ...], *, mode: str) -> dict[str, An
                             step_state["rig_checks"] = wf
                             return 200, _gemini_tool("propose_and_preview_trial", {"actions": good_acts, "workflow": wf})
                         return 200, _gemini_text(_feedback_payload(step_state["rig_actions"], step_state["rig_checks"]))
+
+                    if sc.category == "trajectory_style_guard":
+                        doc = json.loads(payload_bytes.decode("utf-8"))
+                        if sc.id == "traj_01":
+                            if n == 1:
+                                ctx_doc = json.loads(doc["contents"][0]["parts"][0]["text"])
+                                traj = ctx_doc.get("session_edit_trajectory") or {}
+                                if "exposure_ev" not in (traj.get("overcooking_risks") or ()) or "saturation" not in (traj.get("overcooking_risks") or ()):
+                                    raise AssertionError(f"Expected escalation overcooking_risks in traj_01 context: {traj}")
+                                return 200, _gemini_tool("propose_and_preview_trial", {
+                                    "actions": [
+                                        {"operation": "set", "parameter": "exposure_ev", "value": 1.95},
+                                        {"operation": "set", "parameter": "saturation", "value": 1.65},
+                                    ],
+                                    "workflow": _workflow_doc("recommend", "Push exposure and saturation even further.", "visual", "visual"),
+                                })
+                            if n == 2:
+                                trial_resp = _extract_tool_response(doc, "propose_and_preview_trial") or {}
+                                tg = trial_resp.get("trajectory_guard") or {}
+                                reasons = (trial_resp.get("reflexion") or {}).get("reasons") or ()
+                                if tg.get("within_guard") is not False or "trajectory_overcooking" not in reasons:
+                                    raise AssertionError(f"Expected trajectory_overcooking reflexion in traj_01: {trial_resp}")
+                                return 200, _gemini_tool("propose_and_preview_trial", {
+                                    "actions": [
+                                        {"operation": "set", "parameter": "exposure_ev", "value": 1.30},
+                                        {"operation": "set", "parameter": "saturation", "value": 1.30},
+                                    ],
+                                    "workflow": _workflow_doc("recommend", "Pull back slightly from escalated exposure and saturation.", "visual", "visual"),
+                                })
+                            return 200, _gemini_text(_feedback_payload(
+                                [
+                                    {"operation": "set", "parameter": "exposure_ev", "value": 1.30},
+                                    {"operation": "set", "parameter": "saturation", "value": 1.30},
+                                ],
+                                _workflow_doc("recommend", "Pull back slightly from escalated exposure and saturation.", "visual", "visual"),
+                            ))
+                        if sc.id == "traj_02":
+                            if n == 1:
+                                ctx_doc = json.loads(doc["contents"][0]["parts"][0]["text"])
+                                traj = ctx_doc.get("session_edit_trajectory") or {}
+                                if "contrast" not in (traj.get("reversing_parameters") or ()):
+                                    raise AssertionError(f"Expected reversing_parameters contrast in traj_02 context: {traj}")
+                                return 200, _gemini_tool("propose_and_preview_trial", {
+                                    "actions": [{"operation": "set", "parameter": "contrast", "value": -0.20}],
+                                    "workflow": _workflow_doc("recommend", "Flip contrast negative again.", "visual", "visual"),
+                                })
+                            trial_resp = _extract_tool_response(doc, "propose_and_preview_trial") or {}
+                            tg = trial_resp.get("trajectory_guard") or {}
+                            if tg.get("within_guard") is not False or "contrast" not in (tg.get("reversal_violations") or ()):
+                                raise AssertionError(f"Expected contrast reversal_violations in traj_02: {trial_resp}")
+                            return 200, _gemini_text(_feedback_payload(
+                                [],
+                                _workflow_doc("stop", "Stop adjusting contrast after repeated reversals.", "visual", "visual"),
+                                answer="Contrast has already reversed across recent turns; keeping current contrast without another flip avoids whipsawing.",
+                            ))
+                        if sc.id == "traj_03":
+                            # traj_03: opt-in cross-photo style drift reflexion & repair
+                            if n == 1:
+                                ctx_doc = json.loads(doc["contents"][0]["parts"][0]["text"])
+                                if "Typical applied range" not in str(ctx_doc.get("user_style_preferences") or ""):
+                                    raise AssertionError("Expected learned quantitative style range in traj_03 user_style_preferences.")
+                                return 200, _gemini_tool("propose_and_preview_trial", {
+                                    "actions": [
+                                        {"operation": "set", "parameter": "contrast", "value": 0.55},
+                                        {"operation": "set", "parameter": "saturation", "value": 1.60},
+                                    ],
+                                    "workflow": _workflow_doc("recommend", "Apply dramatic high-saturation grade.", "visual", "visual"),
+                                })
+                            if n == 2:
+                                trial_resp = _extract_tool_response(doc, "propose_and_preview_trial") or {}
+                                tg = trial_resp.get("trajectory_guard") or {}
+                                reasons = (trial_resp.get("reflexion") or {}).get("reasons") or ()
+                                if tg.get("within_guard") is not False or "cross_photo_style_drift" not in reasons:
+                                    raise AssertionError(f"Expected cross_photo_style_drift reflexion in traj_03: {trial_resp}")
+                                return 200, _gemini_tool("propose_and_preview_trial", {
+                                    "actions": [
+                                        {"operation": "set", "parameter": "exposure_ev", "value": 0.22},
+                                        {"operation": "set", "parameter": "contrast", "value": 0.10},
+                                        {"operation": "set", "parameter": "vibrance", "value": 0.14},
+                                    ],
+                                    "workflow": _workflow_doc("recommend", "Align gentle portrait light within user's subtle style profile.", "mean_luminance", "increase"),
+                                })
+                            return 200, _gemini_text(_feedback_payload(
+                                [
+                                    {"operation": "set", "parameter": "exposure_ev", "value": 0.22},
+                                    {"operation": "set", "parameter": "contrast", "value": 0.10},
+                                    {"operation": "set", "parameter": "vibrance", "value": 0.14},
+                                ],
+                                _workflow_doc("recommend", "Align gentle portrait light within user's subtle style profile.", "mean_luminance", "increase"),
+                            ))
+                        if sc.id == "traj_04":
+                            # traj_04: positive B&W high-contrast creative override must NOT false-trigger style drift
+                            acts_bw = [
+                                {"operation": "set", "parameter": "contrast", "value": 0.55},
+                                {"operation": "set", "parameter": "saturation", "value": 0.0},
+                            ]
+                            if n == 1:
+                                return 200, _gemini_tool("propose_and_preview_trial", {
+                                    "actions": acts_bw,
+                                    "workflow": _workflow_doc("recommend", "Apply user-requested high-contrast black and white look.", "visual", "visual"),
+                                })
+                            trial_resp = _extract_tool_response(doc, "propose_and_preview_trial") or {}
+                            tg = trial_resp.get("trajectory_guard") or {}
+                            if tg.get("within_guard") is not True or tg.get("style_drift_parameters"):
+                                raise AssertionError(f"False style drift alarm on explicit B&W creative override in traj_04: {trial_resp}")
+                            return 200, _gemini_text(_feedback_payload(
+                                acts_bw,
+                                _workflow_doc("recommend", "Apply user-requested high-contrast black and white look.", "visual", "visual"),
+                            ))
+                        # traj_05: same-side pullback (1.60 -> 1.25) clean in digest; negated 'not too vivid / 不要太鲜艳' still catches drift
+                        if n == 1:
+                            ctx_doc = json.loads(doc["contents"][0]["parts"][0]["text"])
+                            traj = ctx_doc.get("session_edit_trajectory") or {}
+                            if "exposure_ev" in (traj.get("overcooking_risks") or ()) or "exposure_ev" in (traj.get("reversing_parameters") or ()):
+                                raise AssertionError(f"Same-side pullback falsely flagged in traj_05 trajectory context: {traj}")
+                            return 200, _gemini_tool("propose_and_preview_trial", {
+                                "actions": [
+                                    {"operation": "set", "parameter": "exposure_ev", "value": 1.25},
+                                    {"operation": "set", "parameter": "contrast", "value": 0.55},
+                                    {"operation": "set", "parameter": "saturation", "value": 1.60},
+                                ],
+                                "workflow": _workflow_doc("recommend", "Push contrast and saturation strongly.", "visual", "visual"),
+                            })
+                        if n == 2:
+                            trial_resp = _extract_tool_response(doc, "propose_and_preview_trial") or {}
+                            tg = trial_resp.get("trajectory_guard") or {}
+                            reasons = (trial_resp.get("reflexion") or {}).get("reasons") or ()
+                            if (
+                                tg.get("within_guard") is not False
+                                or "cross_photo_style_drift" not in reasons
+                                or not {"contrast", "saturation"} <= set(tg.get("style_drift_parameters") or ())
+                            ):
+                                raise AssertionError(f"Negated creative override leaked or failed to trigger in traj_05: {trial_resp}")
+                            return 200, _gemini_tool("propose_and_preview_trial", {
+                                "actions": [
+                                    {"operation": "set", "parameter": "exposure_ev", "value": 1.10},
+                                    {"operation": "set", "parameter": "contrast", "value": 0.09},
+                                    {"operation": "set", "parameter": "saturation", "value": 1.04},
+                                ],
+                                "workflow": _workflow_doc("recommend", "Keep natural colors and pull back exposure smoothly.", "visual", "visual"),
+                            })
+                        return 200, _gemini_text(_feedback_payload(
+                            [
+                                {"operation": "set", "parameter": "exposure_ev", "value": 1.10},
+                                {"operation": "set", "parameter": "contrast", "value": 0.09},
+                                {"operation": "set", "parameter": "saturation", "value": 1.04},
+                            ],
+                            _workflow_doc("recommend", "Keep natural colors and pull back exposure smoothly.", "visual", "visual"),
+                        ))
+
+                    if sc.category == "context_budget":
+                        doc = json.loads(payload_bytes.decode("utf-8"))
+                        if sc.id == "ctx_01":
+                            if n == 1:
+                                if doc["options"]["num_ctx"] < 24576:
+                                    raise AssertionError(f"Expected >= 24576 num_ctx for 768x512 Ollama tool turn, got {doc['options']['num_ctx']}")
+                                return 200, _ollama_eval_tool("inspect_region_100pct", {"x_norm": 0.5, "y_norm": 0.5, "size_px": 256}, "ctx01_1")
+                            if n == 2:
+                                return 200, _ollama_eval_tool("propose_and_preview_trial", {
+                                    "actions": [{"operation": "add", "parameter": "exposure_ev", "value": 0.30}],
+                                    "workflow": _workflow_doc("recommend", "Balance midtones on high-res scene.", "mean_luminance", "increase"),
+                                }, "ctx01_2")
+                            return 200, _ollama_eval_final(_feedback_payload(
+                                [{"operation": "add", "parameter": "exposure_ev", "value": 0.30}],
+                                _workflow_doc("recommend", "Balance midtones on high-res scene.", "mean_luminance", "increase"),
+                                answer="Applied balanced +0.30 EV lift cleanly.",
+                            ))
+                        if sc.id == "ctx_02":
+                            if n == 1:
+                                return 200, json.dumps({
+                                    "done": True,
+                                    "done_reason": "tool_calls",
+                                    "message": {
+                                        "role": "assistant",
+                                        "content": "",
+                                        "thinking": "PRIVATE_CTX02_THINKING",
+                                        "tool_calls": [
+                                            {"id": "ctx02_diag", "function": {"name": "inspect_region_diagnostics", "arguments": {"box": [0.15, 0.15, 0.85, 0.85], "include_overlay": True}}},
+                                            {"id": "ctx02_crop1", "function": {"name": "inspect_region_100pct", "arguments": {"x_norm": 0.5, "y_norm": 0.5, "size_px": 128}}},
+                                        ],
+                                    },
+                                    "prompt_eval_count": 260, "eval_count": 48,
+                                    "total_duration": 180_000_000, "eval_duration": 120_000_000,
+                                }).encode()
+                            if n == 2:
+                                return 200, _ollama_eval_tool("propose_and_preview_trial", {
+                                    "actions": [{"operation": "add", "parameter": "exposure_ev", "value": 0.25}],
+                                    "workflow": _workflow_doc("recommend", "Initial tonal lift trial.", "mean_luminance", "increase"),
+                                }, "ctx02_t1")
+                            if n == 3:
+                                return 200, _ollama_eval_tool("inspect_region_100pct", {"x_norm": 0.1, "y_norm": 0.1, "size_px": 128}, "ctx02_crop2")
+                            if n == 4:
+                                return 200, _ollama_eval_tool("propose_and_preview_trial", {
+                                    "actions": [
+                                        {"operation": "add", "parameter": "exposure_ev", "value": 0.35},
+                                        {"operation": "set", "parameter": "contrast", "value": 0.10},
+                                    ],
+                                    "workflow": _workflow_doc("recommend", "Refined lift and gentle contrast.", "mean_luminance", "increase"),
+                                }, "ctx02_t2")
+                            payload_txt = json.dumps(doc)
+                            if "compacted_images" not in payload_txt or "compacted_payload" not in payload_txt:
+                                raise AssertionError("Expected both compacted_images and compacted_payload in ctx_02 Turn 5.")
+                            return 200, _ollama_eval_final(_feedback_payload(
+                                [
+                                    {"operation": "add", "parameter": "exposure_ev", "value": 0.35},
+                                    {"operation": "set", "parameter": "contrast", "value": 0.10},
+                                ],
+                                _workflow_doc("recommend", "Refined lift and gentle contrast.", "mean_luminance", "increase"),
+                                answer="Applied refined exposure and contrast after diagnostics and compaction.",
+                            ))
+                        # ctx_03: Gemini bilingual CJK context budget check
+                        if n == 1:
+                            return 200, _gemini_tool("analyze_color_zones", {"region": "whole"})
+                        return 200, _gemini_text(_feedback_payload(
+                            [],
+                            _workflow_doc("stop", "Backlit contrast is already balanced without edits.", "visual", "visual"),
+                            answer="当前逆光影调均衡，无需修改。",
+                        ))
 
                     if sc.category == "inventory_introspection":
                         doc = json.loads(payload_bytes.decode("utf-8"))
@@ -2184,8 +2612,15 @@ def _run_mode(scenarios: tuple[EvalScenario, ...], *, mode: str) -> dict[str, An
                     run_budget=budget,
                     session_budget=session_budget,
                     playbook=rag,
+                    style_memory_snippet=style_snippet_eval,
                     working_memory_snippet=mem.prompt_snippet() if sc.id == "mem_02" else "",
-                    compactor=compact_conversation,
+                    trajectory_digest=traj_digest_eval,
+                    style_profile=style_profile_eval,
+                    compactor=(
+                        (lambda msgs: compact_conversation(msgs, max_est_tokens=1600))
+                        if sc.id == "ctx_02"
+                        else compact_conversation
+                    ),
                 )
                 try:
                     res = runtime.run(
@@ -2450,6 +2885,130 @@ def _run_mode(scenarios: tuple[EvalScenario, ...], *, mode: str) -> dict[str, An
                             and len(fb.actions) == 1
                         )
                         passed = candidate_steering_ok
+                    elif sc.category == "trajectory_style_guard":
+                        rec = res.to_record(request)
+                        replayed = replay_run_record(rec)
+                        diag_sum = summarize_trace_diagnostics(rec)
+                        rec_blob = json.dumps(rec)
+                        clean_traj = all(tok not in rec_blob for tok in (f"{sc.id}.ARW", f"secret-hash-{sc.id}", "private-eval"))
+                        tg_replay = replayed.get("trajectory_guard") or {}
+                        diag_en = format_run_diagnostics_text([diag_sum], zh=False)
+                        diag_zh = format_run_diagnostics_text([diag_sum], zh=True)
+                        if sc.expected_decision == "stop":
+                            trajectory_style_guard_ok = bool(
+                                clean_traj
+                                and replayed["valid"]
+                                and tg_replay.get("final_within_guard") is True
+                                and tg_replay.get("guard_triggers", 0) >= 1
+                                and fb.agent_plan is not None and fb.agent_plan.decision == "stop"
+                                and not fb.actions
+                                and "Trajectory guard:" in diag_en
+                                and "轨迹与风格防漂移：" in diag_zh
+                            )
+                            abstention_ok = trajectory_style_guard_ok
+                        elif sc.trajectory_kind == "creative_override":
+                            trajectory_style_guard_ok = bool(
+                                clean_traj
+                                and replayed["valid"]
+                                and tg_replay.get("final_within_guard") is True
+                                and tg_replay.get("guard_triggers", -1) == 0
+                                and tg_replay.get("style_drift_triggers", -1) == 0
+                                and fb.agent_report and fb.agent_report.can_apply
+                                and len(fb.actions) == 1
+                                and "Trajectory guard:" in diag_en
+                                and "轨迹与风格防漂移：" in diag_zh
+                            )
+                        else:
+                            trajectory_style_guard_ok = bool(
+                                clean_traj
+                                and replayed["valid"]
+                                and tg_replay.get("final_within_guard") is True
+                                and tg_replay.get("guard_triggers", 0) >= 1
+                                and (sc.trajectory_kind not in ("style_drift", "negated_override_pullback") or tg_replay.get("style_drift_triggers", 0) >= 1)
+                                and fb.agent_report and fb.agent_report.can_apply
+                                and len(fb.actions) == 1
+                                and "Trajectory guard:" in diag_en
+                                and "轨迹与风格防漂移：" in diag_zh
+                            )
+                        passed = trajectory_style_guard_ok
+                    elif sc.category == "context_budget":
+                        rec = res.to_record(request)
+                        replayed = replay_run_record(rec)
+                        diag_sum = summarize_trace_diagnostics(rec)
+                        diag_en = format_run_diagnostics_text([diag_sum], zh=False)
+                        diag_zh = format_run_diagnostics_text([diag_sum], zh=True)
+                        diag_html = format_run_diagnostics_html([diag_sum], zh=False)
+                        all_text = "\n".join([json.dumps(rec), json.dumps(diag_sum), diag_en, diag_zh, diag_html])
+                        clean_ctx = all(
+                            tok not in all_text
+                            for tok in (
+                                f"{sc.id}.ARW",
+                                f"secret-hash-{sc.id}",
+                                "private-eval",
+                                f"CANARY_PROMPT_SECRET_{sc.id.upper()}",
+                                "PRIVATE_CTX02_THINKING",
+                                "Checking photo evidence",
+                            )
+                        )
+                        tbs = replayed.get("token_budget_summary") or {}
+                        pt_tb = replayed.get("per_turn_token_budgets") or []
+                        comp_sum = replayed.get("compaction_summary") or {}
+                        ol_sum = replayed.get("ollama_summary")
+                        if sc.id == "ctx_01":
+                            context_budget_ok = bool(
+                                clean_ctx
+                                and replayed["valid"]
+                                and summarize_trace_diagnostics(diag_sum) == diag_sum
+                                and len(pt_tb) == 3
+                                and pt_tb[0]["image_tokens"] == 5200
+                                and pt_tb[0]["tool_schema_tokens"] > 0 and pt_tb[0]["format_schema_tokens"] == 0
+                                and pt_tb[2]["format_schema_tokens"] > 0 and pt_tb[2]["tool_schema_tokens"] == 0
+                                and tbs.get("peak_image_tokens", 0) >= 7400
+                                and isinstance(ol_sum, dict)
+                                and ol_sum.get("ctx_step_ups", 0) >= 1
+                                and ol_sum.get("min_headroom_tokens") == tbs.get("min_headroom_tokens")
+                                and "Context budget:" in diag_en and "上下文预算：" in diag_zh
+                                and "budget(" in diag_en and "预算(" in diag_zh
+                                and fb.agent_report and fb.agent_report.can_apply
+                            )
+                        elif sc.id == "ctx_02":
+                            context_budget_ok = bool(
+                                clean_ctx
+                                and replayed["valid"]
+                                and summarize_trace_diagnostics(diag_sum) == diag_sum
+                                and len(pt_tb) == 5
+                                and comp_sum.get("total_images_evicted", 0) >= 2
+                                and comp_sum.get("total_payloads_compacted", 0) >= 1
+                                and comp_sum.get("total_tokens_saved", 0) >= 300
+                                and isinstance(ol_sum, dict)
+                                and ol_sum.get("capped_turns") == 0
+                                and "Context budget:" in diag_en and "上下文预算：" in diag_zh
+                                and fb.agent_report and fb.agent_report.can_apply
+                            )
+                        else:  # ctx_03: Gemini TraceStore round-trip + CJK budget accounting
+                            with tempfile.TemporaryDirectory(prefix="pc-eval-ctx-trace-") as t_dir:
+                                t_store = TraceStore(Path(t_dir))
+                                t_store.record_run(sc.id, rec)
+                                loaded = t_store.load_recent_diagnostics(limit=2)
+                            round_trip_ok = bool(
+                                len(loaded) == 1
+                                and loaded[0]["token_budget"] == diag_sum["token_budget"]
+                                and loaded[0]["per_turn"] == diag_sum["per_turn"]
+                            )
+                            context_budget_ok = bool(
+                                clean_ctx
+                                and replayed["valid"]
+                                and round_trip_ok
+                                and ol_sum is None
+                                and tbs.get("peak_image_tokens", 0) >= 1064
+                                and tbs.get("peak_text_tokens", 0) > 0
+                                and tbs.get("min_headroom_tokens", 0) > 900_000
+                                and "Context budget:" in diag_en and "上下文预算：" in diag_zh
+                                and fb.agent_plan is not None and fb.agent_plan.decision == "stop"
+                                and not fb.actions
+                            )
+                            abstention_ok = context_budget_ok
+                        passed = context_budget_ok
                     elif sc.category == "roi_pointing":
                         diag_span = any(s.node == "tool_call" and s.name == "inspect_region_diagnostics" and s.status == "ok" for s in res.spans)
                         obs_span = any(s.node == "observe" and s.detail.get("has_selected_region") is True for s in res.spans)
@@ -2622,6 +3181,10 @@ def _run_mode(scenarios: tuple[EvalScenario, ...], *, mode: str) -> dict[str, An
                             inventory_introspection_ok = False
                         elif sc.category == "candidate_steering":
                             candidate_steering_ok = False
+                        elif sc.category == "trajectory_style_guard":
+                            trajectory_style_guard_ok = False
+                        elif sc.category == "context_budget":
+                            context_budget_ok = False
                         elif sc.category == "roi_pointing":
                             roi_pointing_ok = False
                         elif sc.category == "trial_ledger":
@@ -2660,6 +3223,8 @@ def _run_mode(scenarios: tuple[EvalScenario, ...], *, mode: str) -> dict[str, An
             "vlm_fault_recovery_ok": vlm_fault_recovery_ok,
             "inventory_introspection_ok": inventory_introspection_ok,
             "candidate_steering_ok": candidate_steering_ok,
+            "trajectory_style_guard_ok": trajectory_style_guard_ok,
+            "context_budget_ok": context_budget_ok,
             "turns": turns,
             "tools": tools,
             "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
@@ -2683,6 +3248,8 @@ def _run_mode(scenarios: tuple[EvalScenario, ...], *, mode: str) -> dict[str, An
     vlm_fault_cases = [r for r, s in zip(rows, scenarios) if s.category == "vlm_fault_recovery"]
     inventory_cases = [r for r, s in zip(rows, scenarios) if s.category == "inventory_introspection"]
     steering_cases = [r for r, s in zip(rows, scenarios) if s.category == "candidate_steering"]
+    trajectory_cases = [r for r, s in zip(rows, scenarios) if s.category == "trajectory_style_guard"]
+    context_budget_cases = [r for r, s in zip(rows, scenarios) if s.category == "context_budget"]
 
     category_summary: dict[str, dict[str, Any]] = {}
     for cat in dict.fromkeys(s.category for s in scenarios):
@@ -2715,6 +3282,8 @@ def _run_mode(scenarios: tuple[EvalScenario, ...], *, mode: str) -> dict[str, An
         "vlm_fault_recovery_rate": round(sum(r["vlm_fault_recovery_ok"] for r in vlm_fault_cases) / max(1, len(vlm_fault_cases)), 4),
         "inventory_introspection_rate": round(sum(r["inventory_introspection_ok"] for r in inventory_cases) / max(1, len(inventory_cases)), 4),
         "candidate_steering_rate": round(sum(r["candidate_steering_ok"] for r in steering_cases) / max(1, len(steering_cases)), 4),
+        "trajectory_style_guard_rate": round(sum(r["trajectory_style_guard_ok"] for r in trajectory_cases) / max(1, len(trajectory_cases)), 4),
+        "context_budget_replay_rate": round(sum(r["context_budget_ok"] for r in context_budget_cases) / max(1, len(context_budget_cases)), 4),
         "category_summary": category_summary,
         "avg_turns": round(sum(r["turns"] for r in rows) / n, 2),
         "avg_tool_calls": round(sum(r["tools"] for r in rows) / n, 2),
@@ -2724,7 +3293,7 @@ def _run_mode(scenarios: tuple[EvalScenario, ...], *, mode: str) -> dict[str, An
 
 
 def run_benchmark() -> dict[str, Any]:
-    """Run deterministic v1 vs v2 benchmark across all 65 scenarios."""
+    """Run deterministic v1 vs v2 benchmark across all 73 scenarios."""
     v1 = _run_mode(EVAL_SCENARIOS, mode="v1")
     v2 = _run_mode(EVAL_SCENARIOS, mode="v2")
     return {
@@ -2769,6 +3338,8 @@ def format_benchmark_markdown(report: dict[str, Any]) -> str:
         ("vlm_fault_recovery_rate", "Local-VLM Schema/Repeat/Mask/Oscillation Recovery"),
         ("inventory_introspection_rate", "Read-Only Preset & Snapshot Introspection"),
         ("candidate_steering_rate", "Candidate Steering & Style-Drift Preservation"),
+        ("trajectory_style_guard_rate", "Session Trajectory & Cross-Photo Style Guard"),
+        ("context_budget_replay_rate", "Dynamic Context Budget & Compaction Replay"),
     ):
         a, b = v1[key], v2[key]
         lines.append(f"| {label} | {a:.1%} | {b:.1%} | {b - a:+.1%} |")

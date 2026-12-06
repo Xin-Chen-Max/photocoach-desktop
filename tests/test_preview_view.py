@@ -725,8 +725,11 @@ def test_photo_toolbar_single_row_at_1280x800_en_zh(tmp_path, application):
     from PySide6.QtGui import QFontDatabase, QPalette, QIcon
     from photocoach.settings import SettingsStore
     from photocoach.i18n import set_global_language
-    QFontDatabase.addApplicationFont("C:/Windows/Fonts/segoeui.ttf")
-    QFontDatabase.addApplicationFont("C:/Windows/Fonts/msyh.ttc")
+    font_ids = [
+        fid
+        for path in ("C:/Windows/Fonts/segoeui.ttf", "C:/Windows/Fonts/msyh.ttc")
+        if (fid := QFontDatabase.addApplicationFont(path)) >= 0
+    ]
     previous = (
         application.styleSheet(),
         application.style().objectName(),
@@ -763,8 +766,9 @@ def test_photo_toolbar_single_row_at_1280x800_en_zh(tmp_path, application):
         application.setStyle(previous[1])
         application.setPalette(previous[2])
         application.setWindowIcon(previous[3])
+        for font_id in font_ids:
+            QFontDatabase.removeApplicationFont(font_id)
         application.processEvents()
-
 
 
 def test_photo_toolbar_keeps_controls_visible_with_wider_edit_panel(tmp_path, application):
@@ -821,7 +825,6 @@ def test_photo_toolbar_keeps_controls_visible_with_wider_edit_panel(tmp_path, ap
             if font_id >= 0:
                 QFontDatabase.removeApplicationFont(font_id)
         application.processEvents()
-
 
 
 def _canvas_rgb_array(widget) -> np.ndarray:
@@ -1480,15 +1483,15 @@ def test_hover_loupe_readout_exact_pixels_split_hold_overlay_and_zero_workers(tm
         _send_hover(left_pt)
         assert win.preview.hover_sample.side == "before"
         assert (win.preview.hover_sample.r, win.preview.hover_sample.g, win.preview.hover_sample.b) == (210, 80, 50)
-        assert win.loupe_label.text().startswith("Baseline · RGB 210 80 50 · L ")
+        assert win.loupe_label.text().startswith("Camera as-shot · RGB 210 80 50 · L ")
 
         # Live EN -> ZH switch updates loupe readout immediately.
         win.set_language("zh")
         application.processEvents()
-        assert "原片基准 · RGB 210 80 50 · 亮度 " in win.loupe_label.text()
+        assert "拍照原片 · RGB 210 80 50 · 亮度 " in win.loupe_label.text()
         win.set_language("en")
         application.processEvents()
-        assert win.loupe_label.text().startswith("Baseline · RGB 210 80 50 · L ")
+        assert win.loupe_label.text().startswith("Camera as-shot · RGB 210 80 50 · L ")
 
         _send_hover(right_pt)
         assert win.preview.hover_sample.side == "primary"

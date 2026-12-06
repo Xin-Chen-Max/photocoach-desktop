@@ -44,6 +44,15 @@ DEFAULT_PANEL_STATES: dict[str, bool] = {
 }
 PANEL_STATE_KEYS = frozenset(DEFAULT_PANEL_STATES)
 _UI_PREFERENCES_FIELDS = frozenset(("schema_version", "panels"))
+AGENT_PREFERENCES_SCHEMA_VERSION = 1
+MAX_AGENT_PREFERENCES_BYTES = 8 * 1024
+DEFAULT_AGENT_PREFERENCES: dict[str, object] = {
+    "turn_policy": "auto",
+    "custom_max_turns": 6,
+    "custom_max_trials": 5,
+    "retouch_mode": "full_retouch",
+}
+_AGENT_PREFERENCES_FIELDS = frozenset(("schema_version", "agent"))
 
 
 @dataclass(frozen=True)
@@ -311,6 +320,93 @@ class SettingsStore:
             self.ui_preferences_path.unlink(missing_ok=True)
         except (OSError, ValueError):
             raise SettingsError("clear") from None
+
+    @property
+    def agent_preferences_path(self) -> Path:
+        """Sibling JSON file storing non-secret adaptive turn/agent preferences."""
+        return self.path.with_name("agent_preferences.json")
+
+    def load_agent_preferences(self) -> dict[str, object]:
+        """Load persisted agent turn preferences or Auto defaults if missing."""
+        try:
+            with self.agent_preferences_path.open("rb") as stream:
+                raw = stream.read(MAX_AGENT_PREFERENCES_BYTES + 1)
+        except FileNotFoundError:
+            return dict(DEFAULT_AGENT_PREFERENCES)
+        except (OSError, ValueError):
+            return dict(DEFAULT_AGENT_PREFERENCES)
+        try:
+            return parse_agent_preferences(raw)
+        except SettingsError:
+            return dict(DEFAULT_AGENT_PREFERENCES)
+
+    def save_agent_preferences(self, prefs: dict[str, object]) -> None:
+        """Validate and atomically persist agent turn preferences into agent_preferences.json."""
+        normalized = validate_agent_preferences(prefs)
+        document = {"schema_version": AGENT_PREFERENCES_SCHEMA_VERSION, "agent": normalized}
+        try:
+            raw = (json.dumps(document, ensure_ascii=False, allow_nan=False,
+                              sort_keys=True, indent=2) + "\n").encode("utf-8")
+        except (TypeError, ValueError, UnicodeError):
+            raise SettingsError() from None
+        _require(len(raw) <= MAX_AGENT_PREFERENCES_BYTES)
+        target = self.agent_preferences_path
+        temporary = None
+        descriptor = None
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            descriptor, name = tempfile.mkstemp(prefix=".photocoach-agent-prefs-", suffix=".tmp", dir=target.parent)
+            temporary = Path(name)
+            with os.fdopen(descriptor, "wb") as stream:
+                descriptor = None
+                stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, target)
+            temporary = None
+        except (OSError, ValueError):
+            raise SettingsError("save") from None
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
+            if temporary is not None:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+
+def validate_agent_preferences(prefs: dict[str, object]) -> dict[str, object]:
+    _require(isinstance(prefs, dict))
+    merged = dict(DEFAULT_AGENT_PREFERENCES)
+    for key, value in prefs.items():
+        _require(key in DEFAULT_AGENT_PREFERENCES)
+        merged[key] = value
+    policy = merged["turn_policy"]
+    _require(isinstance(policy, str) and policy in ("auto", "custom"))
+    max_turns = merged["custom_max_turns"]
+    _require(type(max_turns) is int and 1 <= max_turns <= 16)
+    max_trials = merged["custom_max_trials"]
+    _require(type(max_trials) is int and 0 <= max_trials <= 10)
+    retouch_mode = merged["retouch_mode"]
+    _require(isinstance(retouch_mode, str) and retouch_mode in ("coach", "full_retouch"))
+    return {
+        "turn_policy": policy,
+        "custom_max_turns": max_turns,
+        "custom_max_trials": max_trials,
+        "retouch_mode": retouch_mode,
+    }
+
+
+def parse_agent_preferences(raw: bytes) -> dict[str, object]:
+    _require(isinstance(raw, (bytes, bytearray)) and len(raw) <= MAX_AGENT_PREFERENCES_BYTES)
+    try:
+        document = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        raise SettingsError() from None
+    _require(isinstance(document, dict) and set(document) == _AGENT_PREFERENCES_FIELDS)
+    _require(document["schema_version"] == AGENT_PREFERENCES_SCHEMA_VERSION)
+    return validate_agent_preferences(document["agent"])
 
 
 def credential_target(config: ApiConfig | GeminiModelsConfig) -> str:

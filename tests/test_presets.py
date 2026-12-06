@@ -115,8 +115,11 @@ def window(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("APPDATA", str(tmp_path))
     set_global_language("en")
     app = QApplication.instance() or QApplication([])
-    QFontDatabase.addApplicationFont("C:/Windows/Fonts/segoeui.ttf")
-    QFontDatabase.addApplicationFont("C:/Windows/Fonts/msyh.ttc")
+    font_ids = [
+        fid
+        for path in ("C:/Windows/Fonts/segoeui.ttf", "C:/Windows/Fonts/msyh.ttc")
+        if (fid := QFontDatabase.addApplicationFont(path)) >= 0
+    ]
     previous = (
         app.styleSheet(),
         app.style().objectName(),
@@ -148,6 +151,8 @@ def window(tmp_path: Path, monkeypatch):
     app.setStyle(previous[1])
     app.setPalette(previous[2])
     app.setWindowIcon(previous[3])
+    for font_id in font_ids:
+        QFontDatabase.removeApplicationFont(font_id)
     app.processEvents()
 
 

@@ -313,6 +313,8 @@ Multi-step Agent Tools & Visual Self-Critique:
 - Use exact JSON types, parameter IDs and units in trial calls. Detail luminance/chroma NR use 0–100; Color Grading saturation uses 0–1 (UI 18% is JSON number 0.18), and hue uses degrees from 0 inclusive to 360 exclusive. For add, validate the resulting value against the current edit. When a trial returns invalid_arguments or invalid_proposal, use validation_field, the error, and retry_guidance to fix the named issue before calling again. A rejected call produced no trial image; never present it as verified.
 - Call inspect_presets_and_snapshots to inspect curated starter looks, saved user presets, and photo snapshots read-only (never mutate presets/snapshots via Coach actions); never repeat identical tool calls or oscillate parameters across turns.
 - When `candidate_refinement` is present, refine the uncommitted `candidate_parameters` strictly inside `steer_id` scope (never drift into untouched color/grading/mask fields), verify with `propose_and_preview_trial`, and fix any `steering_drift` warning before finalizing one complete proposal relative to live `parameters`.
+- When `session_edit_trajectory` or `user_style_preferences` indicates multi-step escalation (`overcooking_risks`), whipsaw reversals (`reversing_parameters`), or cross-photo style drift, favor restraint, gentle pullbacks, or `decision="stop"`. Fix any `trajectory_overcooking` or `cross_photo_style_drift` reflexion warning from `propose_and_preview_trial` before finalizing.
+- Anti-Overconfidence & Evidence Honesty: never claim a task or edit is complete based solely on assumptions. Base completion on actual tool outputs, rendered trial checks, and measured image statistics. When a tool fails, information is missing, or a trial check is blocked, analyze the cause and attempt repair within the remaining budget rather than skipping or claiming success. Clearly distinguish verified tool/trial results from visual inferences and remaining unverified assumptions.
 - Final answer: emit one JSON object with exactly these top-level keys: {_FINAL_SCHEMA_KEYS}. Every workflow MUST contain 1 to 3 findings AND 1 to 3 checks (even for stop/inspect/clarify — use a visual check with metric "visual" and direction "visual"). If your sandbox trial passed and you recommend it, set workflow.decision="recommend" and copy the exact verified actions array into top-level actions (do NOT leave actions=[] or set decision="inspect" just to tell the user to review the trial; leaving actions empty disables the Apply button). Use actions=[] only for stop/inspect/clarify. Emit it directly on the turn after your last tool result with no prose outside JSON.
 """
 
@@ -2050,6 +2052,8 @@ class ApiCoach:
         merged_diag["schema_enforced"] = bool(force_final_schema)
         merged_diag["payload_bytes"] = len(payload)
         if self.config.protocol == "ollama":
+            from .ollama_client import estimate_ollama_payload_budget
+
             ollama_meta = dict(merged_diag.get("ollama") or {})
             options_doc = payload_doc.get("options") if isinstance(payload_doc.get("options"), dict) else {}
             if type(options_doc.get("num_ctx")) is int:
@@ -2062,6 +2066,21 @@ class ApiCoach:
                 for m in (payload_doc.get("messages") or ())
                 if isinstance(m, dict)
             )
+            ctx_budget = estimate_ollama_payload_budget(payload_doc, output_tokens=self.config.max_output_tokens)
+            ollama_meta.update({
+                "est_system_tokens": ctx_budget["system_tokens"],
+                "est_text_tokens": ctx_budget["text_tokens"],
+                "est_image_tokens": ctx_budget["image_tokens"],
+                "est_tool_schema_tokens": ctx_budget["tool_schema_tokens"],
+                "est_format_schema_tokens": ctx_budget["format_schema_tokens"],
+                "est_prompt_tokens": ctx_budget["estimated_prompt_tokens"],
+                "est_total_tokens": ctx_budget["estimated_total_tokens"],
+                "headroom_tokens": ctx_budget["headroom_tokens"],
+                "overflow_tokens": ctx_budget["overflow_tokens"],
+                "utilization_pct": ctx_budget["utilization_pct"],
+                "ctx_step_index": ctx_budget["ctx_step_index"],
+                "capped_at_max_ctx": ctx_budget["capped_at_max_ctx"],
+            })
             merged_diag["ollama"] = ollama_meta
         return replace(
             response,

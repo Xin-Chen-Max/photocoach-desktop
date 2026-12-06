@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter
+import copy
 from dataclasses import dataclass, replace
 import json
 import math
@@ -12,7 +13,99 @@ import tempfile
 from typing import Any
 
 from .agent_tools import ToolResult
+from .imaging import BASE_RENDERINGS
+from .ollama_client import (
+    DEFAULT_NUM_CTX as _OLLAMA_DEFAULT_NUM_CTX,
+    MAX_NUM_CTX as _OLLAMA_MAX_NUM_CTX,
+    OLLAMA_BASE_IMAGE_TOKENS,
+    OLLAMA_MAX_IMAGE_TOKENS,
+    _NUM_CTX_STEPS as _OLLAMA_NUM_CTX_STEPS,
+    _OLLAMA_OVERHEAD_TOKENS,
+    _decode_png_b64_size,
+    _ollama_text_tokens,
+)
 from .state import EditState, EditValues
+
+
+MAX_TRAJECTORY_DIGEST_BYTES = 4096
+DEFAULT_PROTOCOL_CONTEXT_LIMITS: dict[str, int] = {
+    "ollama": _OLLAMA_DEFAULT_NUM_CTX,
+    "gemini": 1_048_576,
+    "responses": 128_000,
+    "chat_completions": 128_000,
+    "generic": 32_768,
+}
+_CJK_TOKEN_RE = re.compile(r"[\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef]")
+_TRAJECTORY_RISK_LEVELS = ("low", "moderate", "high")
+# (axis_name, neutral, step_eps, escalation_abs, extreme_abs)
+_TRAJECTORY_AXES: tuple[tuple[str, float, float, float, float], ...] = (
+    ("exposure_ev", 0.0, 0.10, 1.20, 2.00),
+    ("contrast", 0.0, 0.05, 0.40, 0.65),
+    ("saturation", 1.0, 0.05, 0.35, 0.55),
+    ("vibrance", 0.0, 0.06, 0.45, 0.70),
+    ("highlights", 0.0, 0.06, 0.55, 0.80),
+    ("shadows", 0.0, 0.06, 0.55, 0.80),
+    ("whites", 0.0, 0.05, 0.40, 0.65),
+    ("blacks", 0.0, 0.05, 0.40, 0.65),
+    ("detail.sharpening", 0.0, 5.0, 55.0, 75.0),
+    ("detail.luminance_nr", 0.0, 5.0, 45.0, 70.0),
+    ("color_grading.max_saturation", 0.0, 0.05, 0.45, 0.70),
+)
+_TRAJECTORY_AXIS_MAP: dict[str, tuple[float, float, float, float]] = {
+    row[0]: row[1:] for row in _TRAJECTORY_AXES
+}
+TRAJECTORY_AXIS_NAMES: frozenset[str] = frozenset(_TRAJECTORY_AXIS_MAP)
+# (axis_name, neutral, drift_tol, low_bound, high_bound)
+_STYLE_PROFILE_AXES: tuple[tuple[str, float, float, float, float], ...] = (
+    ("exposure_ev", 0.0, 0.85, -5.0, 5.0),
+    ("contrast", 0.0, 0.30, -1.0, 1.0),
+    ("saturation", 1.0, 0.25, 0.0, 2.0),
+    ("vibrance", 0.0, 0.30, -1.0, 1.0),
+    ("highlights", 0.0, 0.35, -1.0, 1.0),
+    ("shadows", 0.0, 0.35, -1.0, 1.0),
+    ("whites", 0.0, 0.30, -1.0, 1.0),
+    ("blacks", 0.0, 0.30, -1.0, 1.0),
+    ("color_grading.max_saturation", 0.0, 0.25, 0.0, 1.0),
+    ("detail.sharpening", 0.0, 30.0, 0.0, 100.0),
+)
+_STYLE_PROFILE_AXIS_MAP: dict[str, tuple[float, float, float, float]] = {
+    row[0]: row[1:] for row in _STYLE_PROFILE_AXES
+}
+STYLE_PROFILE_AXIS_NAMES: frozenset[str] = frozenset(_STYLE_PROFILE_AXIS_MAP)
+_FORBIDDEN_DIGEST_KEYS = frozenset({"photo_id", "session_id", "source_path", "api_key", "path", "goal", "question"})
+_UNSAFE_DIGEST_TEXT_TOKENS = (
+    ":\\", ":/", "/users/", "/home/", "/var/", "/tmp/", "\\\\",
+    ".arw", ".nef", ".dng", ".cr2", ".cr3", ".raf", ".orf", ".rw2", ".photocoach",
+    "sk-proj", "sk-ant", "aiza", "bearer ", "authorization",
+)
+_TRAJECTORY_DIGEST_TOP_KEYS = frozenset({
+    "version",
+    "kind",
+    "snapshots_analyzed",
+    "turns_recorded",
+    "risk_level",
+    "escalated_parameters",
+    "reversing_parameters",
+    "overcooking_risks",
+    "compound_overcooking",
+    "undo_count",
+    "redo_count",
+    "reset_count",
+    "mask_count",
+    "warnings",
+    "axes",
+})
+_TRAJECTORY_AXIS_ENTRY_KEYS = frozenset({
+    "start",
+    "current",
+    "net_delta",
+    "from_neutral",
+    "cumulative_travel",
+    "reversal_count",
+    "same_dir_steps",
+    "last_step_sign",
+    "status",
+})
 
 
 def _clean_summary_text(text: Any, limit: int) -> str:
@@ -369,20 +462,930 @@ class SessionWorkingMemory:
         joined = "\n".join(lines)
         return joined[:max_chars]
 
+    def trajectory_digest(
+        self,
+        current_parameters: EditValues | dict[str, Any] | None = None,
+        *,
+        events: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
+        photo_id: str | None = None,
+        session_id: str | None = None,
+        max_warnings: int = 6,
+    ) -> dict[str, Any]:
+        """Compute a bounded, path-free edit-trajectory digest scoped strictly to (photo_id, session_id)."""
+        scope_matched = (
+            (photo_id is None and session_id is None)
+            or self._binding == (photo_id, session_id)
+        )
+        target_photo = photo_id if photo_id is not None else (self._binding[0] if self._binding else None)
+        target_session = session_id if session_id is not None else (self._binding[1] if self._binding else None)
 
-def _estimate_message_tokens(msg: dict[str, Any]) -> int:
+        matched_events: list[dict[str, Any]] = []
+        for event in (events or ()):
+            if not isinstance(event, dict):
+                continue
+            if target_photo is not None and event.get("photo_id") != target_photo:
+                continue
+            if target_session is not None and event.get("session_id") != target_session:
+                continue
+            etype = event.get("type")
+            phase = event.get("phase")
+            if etype in ("parameter", "undo", "redo", "reset", "snapshot_restore"):
+                if phase != "update":
+                    matched_events.append(event)
+            elif etype == "gesture" and phase == "end" and event.get("history_entry") is not None:
+                matched_events.append(event)
+
+        timeline: list[tuple[int, int, dict[str, Any]]] = []
+        order = 0
+        if matched_events:
+            first_ev = matched_events[0]
+            first_before = first_ev.get("edit_before")
+            if isinstance(first_before, dict):
+                sv_before = first_ev.get("state_version_before")
+                sv_num = sv_before if type(sv_before) is int and sv_before >= 0 else 0
+                timeline.append((sv_num, order, first_before))
+                order += 1
+            for ev in matched_events:
+                after_dict = ev.get("edit_after")
+                sv = ev.get("state_version")
+                if isinstance(after_dict, dict):
+                    timeline.append((sv if type(sv) is int and sv >= 0 else 0, order, after_dict))
+                    order += 1
+        if scope_matched:
+            for entry in self._entries:
+                if entry.parameters is not None:
+                    timeline.append((int(entry.state_version), order, entry.parameters))
+                    order += 1
+
+        if matched_events and scope_matched:
+            timeline.sort(key=lambda item: (item[0], item[1]))
+        snapshots = [item[2] for item in timeline[-24:]]
+        digest = summarize_edit_trajectory(
+            snapshots,
+            current_parameters=current_parameters,
+            events=matched_events,
+            max_warnings=max_warnings,
+        )
+        digest["turns_recorded"] = len(self._entries) if scope_matched else 0
+        return validate_trajectory_digest(digest) or digest
+
+    def trajectory_prompt_snippet(
+        self,
+        current_parameters: EditValues | dict[str, Any] | None = None,
+        *,
+        events: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
+        photo_id: str | None = None,
+        session_id: str | None = None,
+        max_chars: int = 450,
+    ) -> str:
+        digest = self.trajectory_digest(
+            current_parameters,
+            events=events,
+            photo_id=photo_id,
+            session_id=session_id,
+        )
+        if digest["risk_level"] == "low" and not digest["warnings"] and not digest["escalated_parameters"]:
+            return ""
+        parts = [f"Trajectory risk={digest['risk_level']} (snapshots={digest['snapshots_analyzed']}"]
+        if digest["undo_count"]:
+            parts[0] += f", undos={digest['undo_count']}"
+        parts[0] += ")."
+        if digest["overcooking_risks"]:
+            parts.append("Overcooking risk: " + ", ".join(digest["overcooking_risks"]) + ".")
+        if digest["reversing_parameters"]:
+            parts.append("Whipsaw reversals: " + ", ".join(digest["reversing_parameters"]) + ".")
+        if digest["escalated_parameters"]:
+            parts.append("Escalated: " + ", ".join(digest["escalated_parameters"]) + ".")
+        if digest["warnings"]:
+            parts.append(" ".join(digest["warnings"][:2]))
+        return " ".join(parts)[:max_chars]
+
+
+def _coerce_edit_values(raw: EditValues | dict[str, Any] | None) -> EditValues | None:
+    if raw is None:
+        return None
+    if isinstance(raw, EditValues):
+        return raw
+    if isinstance(raw, dict):
+        try:
+            return EditValues.from_dict(raw)
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def _extract_trajectory_scalars(ev: EditValues) -> dict[str, float]:
+    cg = ev.color_grading
+    cg_max = max(float(cg.shadows.saturation), float(cg.midtones.saturation), float(cg.highlights.saturation))
+    return {
+        "exposure_ev": float(ev.exposure_ev),
+        "contrast": float(ev.contrast),
+        "saturation": float(ev.saturation),
+        "vibrance": float(ev.vibrance),
+        "highlights": float(ev.highlights),
+        "shadows": float(ev.shadows),
+        "whites": float(ev.whites),
+        "blacks": float(ev.blacks),
+        "detail.sharpening": float(ev.detail.sharpening),
+        "detail.luminance_nr": float(ev.detail.luminance_nr),
+        "color_grading.max_saturation": cg_max,
+    }
+
+
+_CLAUSE_SPLIT_RE = re.compile(
+    r"[,.;:!?\n—–，。；：！？、]|\b(?:but|however|yet|instead|rather|though|although|while)\b|但是|不过|但|而是|反而|却"
+)
+_LOCAL_NEGATION_RE = re.compile(
+    r"(?:\bnon-|\b(?:not|no|never|without|avoid(?:ing)?|don't|dont|doesn't|doesnt|didn't|didnt|"
+    r"isn't|isnt|aren't|arent|wasn't|wasnt|weren't|werent|wouldn't|wouldnt|couldn't|couldnt|"
+    r"shouldn't|shouldnt|won't|wont|cannot|can't|cant|less|prevent(?:ing)?)\b|"
+    r"不要太|别太|不要|别做|别|不能|不可|不想|不用|无需|不必|不是|莫|勿|避免|防止|切忌|切勿|拒绝|并非|没必要|不想要|不喜欢|不需要|不太|不希望)"
+)
+_TRAILING_NEGATION_RE = re.compile(
+    r"^\s*(?:(?:look|style|effect|tone|render(?:ing)?|result|option)\s+)?(?:"
+    r"is\s+(?:not|what\s+(?:i|we)\s+(?:want|need)\s+to\s+avoid|unwanted|undesired)|"
+    r"are\s+(?:not|unwanted|undesired)|isn't|aren't|"
+    r"(?:not|never)\s+(?:desired|wanted|needed|requested)|"
+    r"should\s+be\s+avoided|"
+    r"就不用(?:了)?|不用(?:了)?|不需要(?:了)?|不想要|不喜欢|没必要|不可取|不需要用|算了"
+    r")"
+)
+
+
+def _has_positive_intent(text: str, pattern: str) -> bool:
+    for clause in _CLAUSE_SPLIT_RE.split(text):
+        for match in re.finditer(pattern, clause):
+            prefix = clause[:match.start()][-160:]
+            suffix = clause[match.end():][:96]
+            if _LOCAL_NEGATION_RE.search(prefix) is None and _TRAILING_NEGATION_RE.match(suffix) is None:
+                return True
+    return False
+
+
+def _creative_override_axes(goal: str, question: str, *, include_exposure_recovery: bool = False) -> set[str]:
+    text = f"{goal or ''}\n{question or ''}".replace("\u2019", "'").replace("\u2018", "'").lower()
+    overrides: set[str] = set()
+    if _has_positive_intent(
+        text,
+        r"\b(?:b&w|bw|black\s*(?:and|&)\s*white|monochrome|grayscale|desaturat\w*|vivid|vibrant|bold color|saturated)\b|"
+        r"黑白|去色|灰度|单色|浓郁|鲜艳|高饱和",
+    ):
+        overrides.update({"saturation", "vibrance"})
+    if _has_positive_intent(
+        text,
+        r"\b(?:cinematic|split\s*ton\w*|color\s*grad\w*|teal|neon|vintage|film\s*look)\b|"
+        r"电影感|分离色调|色彩分级|青橙|复古|胶片",
+    ):
+        overrides.update({"color_grading.max_saturation", "saturation", "vibrance"})
+    if _has_positive_intent(
+        text,
+        r"\b(?:high[\s-]*contrast|dramatic|punchy|stark)\b|高反差|强对比|戏剧",
+    ):
+        overrides.add("contrast")
+    if _has_positive_intent(
+        text,
+        r"\b(?:matte|faded|low[\s-]*key|high[\s-]*key|silhouette|moody)\b|暗调|高调|剪影|雾感|发灰",
+    ):
+        overrides.update({"blacks", "exposure_ev", "shadows", "contrast"})
+    if _has_positive_intent(
+        text,
+        r"\b(?:ultra[\s-]*sharp|crisp detail|heavy\s*(?:denoise|nr)|smooth skin)\b|极锐|强降噪",
+    ):
+        overrides.update({"detail.sharpening", "detail.luminance_nr"})
+    if include_exposure_recovery and _has_positive_intent(
+        text,
+        r"\b(?:underexpos\w*|overexpos\w*|too dark|too bright|brighten|darken|recover)\b|欠曝|过曝|太暗|太亮|提亮|压暗",
+    ):
+        overrides.update({"exposure_ev", "shadows", "highlights"})
+    return overrides
+
+
+def _validate_safe_digest_text(value: Any, limit: int, field_name: str) -> str:
+    if not isinstance(value, str) or len(value) > limit or any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ValueError(f"Invalid trajectory digest text for {field_name}.")
+    low = value.lower()
+    if any(tok in low for tok in _UNSAFE_DIGEST_TEXT_TOKENS) or re.search(r"(?<![a-z0-9])sk-[a-z0-9_-]{8,}", low):
+        raise ValueError(f"Unsafe literal in trajectory digest {field_name}.")
+    if re.search(r"\b[0-9a-f]{32,}\b", low):
+        raise ValueError(f"Hex hash literal in trajectory digest {field_name}.")
+    return value
+
+
+def _validate_digest_nonneg_int(value: Any, field_name: str, *, upper: int = 100_000) -> int:
+    if type(value) is not int or not 0 <= value <= upper:
+        raise ValueError(f"Invalid integer for trajectory digest {field_name}.")
+    return value
+
+
+def _validate_digest_float(value: Any, field_name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"Invalid number for trajectory digest {field_name}.")
+    num = float(value)
+    if not math.isfinite(num):
+        raise ValueError(f"Non-finite number for trajectory digest {field_name}.")
+    return round(num, 4)
+
+
+def validate_trajectory_digest(digest: Any) -> dict[str, Any] | None:
+    """Strictly validate and deep-copy a bounded, path-free session edit-trajectory digest."""
+    if digest is None:
+        return None
+    if not isinstance(digest, dict) or set(digest) != _TRAJECTORY_DIGEST_TOP_KEYS:
+        raise ValueError("Invalid trajectory digest structure.")
+    if any(str(k).lower() in _FORBIDDEN_DIGEST_KEYS for k in digest):
+        raise ValueError("Forbidden key in trajectory digest.")
+    if type(digest["version"]) is not int or digest["version"] != 1:
+        raise ValueError("Unsupported trajectory digest version.")
+    if digest["kind"] != "edit_trajectory_digest":
+        raise ValueError("Unsupported trajectory digest kind.")
+    if digest["risk_level"] not in _TRAJECTORY_RISK_LEVELS:
+        raise ValueError("Invalid trajectory digest risk_level.")
+    if type(digest["compound_overcooking"]) is not bool:
+        raise ValueError("Invalid compound_overcooking flag in trajectory digest.")
+
+    snapshots_analyzed = _validate_digest_nonneg_int(digest["snapshots_analyzed"], "snapshots_analyzed")
+    turns_recorded = _validate_digest_nonneg_int(digest["turns_recorded"], "turns_recorded")
+    undo_count = _validate_digest_nonneg_int(digest["undo_count"], "undo_count")
+    redo_count = _validate_digest_nonneg_int(digest["redo_count"], "redo_count")
+    reset_count = _validate_digest_nonneg_int(digest["reset_count"], "reset_count")
+    mask_count = _validate_digest_nonneg_int(digest["mask_count"], "mask_count", upper=16)
+
+    def _validate_param_list(key: str) -> list[str]:
+        raw = digest[key]
+        if not isinstance(raw, list) or len(raw) > 16:
+            raise ValueError(f"Invalid {key} in trajectory digest.")
+        out: list[str] = []
+        for item in raw:
+            name = _validate_safe_digest_text(item, 64, key)
+            if name not in _TRAJECTORY_AXIS_MAP:
+                raise ValueError(f"Unknown axis '{name}' in trajectory digest {key}.")
+            out.append(name)
+        return out
+
+    escalated = _validate_param_list("escalated_parameters")
+    reversing = _validate_param_list("reversing_parameters")
+    overcooking = _validate_param_list("overcooking_risks")
+
+    raw_warnings = digest["warnings"]
+    if not isinstance(raw_warnings, list) or len(raw_warnings) > 12:
+        raise ValueError("Invalid warnings in trajectory digest.")
+    warnings = [_validate_safe_digest_text(w, 240, "warnings") for w in raw_warnings]
+
+    raw_axes = digest["axes"]
+    if not isinstance(raw_axes, dict) or len(raw_axes) > 12:
+        raise ValueError("Invalid axes in trajectory digest.")
+    axes: dict[str, dict[str, Any]] = {}
+    for raw_k, raw_entry in raw_axes.items():
+        k = _validate_safe_digest_text(raw_k, 64, "axes.key")
+        if k not in _TRAJECTORY_AXIS_MAP:
+            raise ValueError(f"Unknown axis '{k}' in trajectory digest axes.")
+        if not isinstance(raw_entry, dict) or set(raw_entry) != _TRAJECTORY_AXIS_ENTRY_KEYS:
+            raise ValueError(f"Invalid axis entry '{k}' in trajectory digest.")
+        status = raw_entry["status"]
+        if status not in ("normal", "escalating", "overcooking", "reversing"):
+            raise ValueError(f"Invalid axis status '{status}' in trajectory digest.")
+        sign = raw_entry["last_step_sign"]
+        if type(sign) is not int or sign not in (-1, 0, 1):
+            raise ValueError("Invalid last_step_sign in trajectory digest.")
+        axes[k] = {
+            "start": _validate_digest_float(raw_entry["start"], f"axes.{k}.start"),
+            "current": _validate_digest_float(raw_entry["current"], f"axes.{k}.current"),
+            "net_delta": _validate_digest_float(raw_entry["net_delta"], f"axes.{k}.net_delta"),
+            "from_neutral": _validate_digest_float(raw_entry["from_neutral"], f"axes.{k}.from_neutral"),
+            "cumulative_travel": _validate_digest_float(raw_entry["cumulative_travel"], f"axes.{k}.cumulative_travel"),
+            "reversal_count": _validate_digest_nonneg_int(raw_entry["reversal_count"], f"axes.{k}.reversal_count"),
+            "same_dir_steps": _validate_digest_nonneg_int(raw_entry["same_dir_steps"], f"axes.{k}.same_dir_steps"),
+            "last_step_sign": sign,
+            "status": status,
+        }
+
+    cleaned = {
+        "version": 1,
+        "kind": "edit_trajectory_digest",
+        "snapshots_analyzed": snapshots_analyzed,
+        "turns_recorded": turns_recorded,
+        "risk_level": digest["risk_level"],
+        "escalated_parameters": escalated,
+        "reversing_parameters": reversing,
+        "overcooking_risks": overcooking,
+        "compound_overcooking": digest["compound_overcooking"],
+        "undo_count": undo_count,
+        "redo_count": redo_count,
+        "reset_count": reset_count,
+        "mask_count": mask_count,
+        "warnings": warnings,
+        "axes": axes,
+    }
+    encoded = json.dumps(cleaned, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    if len(encoded) > MAX_TRAJECTORY_DIGEST_BYTES:
+        raise ValueError("Trajectory digest exceeds maximum allowed bytes.")
+    return copy.deepcopy(cleaned)
+
+
+def summarize_edit_trajectory(
+    snapshots: list[EditValues | dict[str, Any]] | tuple[EditValues | dict[str, Any], ...],
+    *,
+    current_parameters: EditValues | dict[str, Any] | None = None,
+    events: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
+    max_warnings: int = 6,
+) -> dict[str, Any]:
+    """Summarize multi-step edit progression, cumulative escalation, and whipsaw reversals."""
+    parsed: list[EditValues] = []
+    for raw in (snapshots or ()):
+        ev = _coerce_edit_values(raw)
+        if ev is not None and (not parsed or parsed[-1] != ev):
+            parsed.append(ev)
+    cur_ev = _coerce_edit_values(current_parameters)
+    if cur_ev is not None and (not parsed or parsed[-1] != cur_ev):
+        parsed.append(cur_ev)
+
+    undo_count = sum(1 for e in (events or ()) if isinstance(e, dict) and e.get("type") == "undo" and e.get("phase") != "update")
+    redo_count = sum(1 for e in (events or ()) if isinstance(e, dict) and e.get("type") == "redo" and e.get("phase") != "update")
+    reset_count = sum(1 for e in (events or ()) if isinstance(e, dict) and e.get("type") == "reset" and e.get("phase") != "update")
+
+    mask_counts = [len(ev.local_gradients) for ev in parsed]
+    mask_count = mask_counts[-1] if mask_counts else 0
+    scalar_series = [_extract_trajectory_scalars(ev) for ev in parsed]
+
+    escalated: list[str] = []
+    reversing: list[str] = []
+    overcooking: list[str] = []
+    compound_axes: list[str] = []
+    axis_entries: list[tuple[float, str, dict[str, Any]]] = []
+    warnings: list[str] = []
+
+    if scalar_series:
+        for axis, neutral, step_eps, escalation_abs, extreme_abs in _TRAJECTORY_AXES:
+            vals = [s[axis] for s in scalar_series]
+            start_v = vals[0]
+            curr_v = vals[-1]
+            from_neutral = curr_v - neutral
+            net_delta = curr_v - start_v
+            step_pairs: list[tuple[float, float, float]] = []
+            for a, b in zip(vals, vals[1:]):
+                diff = b - a
+                if abs(diff) >= step_eps:
+                    step_pairs.append((a, b, diff))
+            steps = [item[2] for item in step_pairs]
+            cumulative_travel = sum(abs(s) for s in steps)
+            reversal_count = sum(1 for d1, d2 in zip(steps, steps[1:]) if d1 * d2 < 0.0)
+            last_step_sign = (1 if steps[-1] > 0 else -1) if steps else 0
+            away_same_dir_steps = 0
+            for a_step, b_step, step in reversed(step_pairs):
+                if ((step > 0 and last_step_sign > 0) or (step < 0 and last_step_sign < 0)) and (
+                    abs(b_step - neutral) > abs(a_step - neutral) + 1e-9
+                ):
+                    away_same_dir_steps += 1
+                else:
+                    break
+            same_side_pullback_last = bool(
+                step_pairs
+                and ((step_pairs[-1][0] - neutral) * (step_pairs[-1][1] - neutral) >= -1e-9)
+                and (abs(step_pairs[-1][1] - neutral) < abs(step_pairs[-1][0] - neutral) - 1e-9)
+            )
+
+            abs_neutral = abs(from_neutral)
+            is_reversing = bool(
+                reversal_count >= 2
+                or (
+                    reversal_count == 1
+                    and not same_side_pullback_last
+                    and (
+                        (len(steps) >= 2 and abs(steps[-1]) > abs(steps[-2]) + step_eps * 0.5)
+                        or undo_count >= 2
+                    )
+                )
+            )
+            is_overcooking = bool(
+                abs_neutral >= extreme_abs
+                or (
+                    (not same_side_pullback_last)
+                    and abs_neutral >= escalation_abs
+                    and (away_same_dir_steps >= 2 or cumulative_travel >= escalation_abs * 1.25)
+                )
+            )
+            is_escalating = bool(
+                (not is_overcooking)
+                and away_same_dir_steps >= 2
+                and abs_neutral >= 0.75 * escalation_abs
+            )
+            if axis in ("exposure_ev", "contrast", "saturation", "vibrance", "highlights", "shadows", "whites", "blacks", "color_grading.max_saturation"):
+                if abs_neutral >= 0.75 * escalation_abs and (len(steps) >= 1 or len(vals) == 1):
+                    if (not same_side_pullback_last) or abs_neutral >= extreme_abs:
+                        compound_axes.append(axis)
+
+            if is_overcooking:
+                status = "overcooking"
+                overcooking.append(axis)
+                if away_same_dir_steps >= 2:
+                    escalated.append(axis)
+                if is_reversing:
+                    reversing.append(axis)
+            elif is_reversing:
+                status = "reversing"
+                reversing.append(axis)
+            elif is_escalating:
+                status = "escalating"
+                escalated.append(axis)
+            else:
+                status = "normal"
+
+            if status != "normal" or abs(net_delta) >= step_eps or abs_neutral >= 0.5 * escalation_abs:
+                priority = (3.0 if status == "overcooking" else (2.5 if status == "reversing" else (2.0 if status == "escalating" else 1.0))) + abs_neutral / max(step_eps, 1e-6) * 0.01
+                axis_entries.append((
+                    priority,
+                    axis,
+                    {
+                        "start": round(start_v, 4),
+                        "current": round(curr_v, 4),
+                        "net_delta": round(net_delta, 4),
+                        "from_neutral": round(from_neutral, 4),
+                        "cumulative_travel": round(cumulative_travel, 4),
+                        "reversal_count": int(reversal_count),
+                        "same_dir_steps": int(away_same_dir_steps),
+                        "last_step_sign": int(last_step_sign),
+                        "status": status,
+                    },
+                ))
+
+    compound_overcooking = len(compound_axes) >= 3
+    axis_entries.sort(key=lambda item: (-item[0], item[1]))
+    bounded_axes = {name: entry for _, name, entry in axis_entries[:8]}
+
+    for axis in overcooking:
+        ent = bounded_axes.get(axis)
+        cur_txt = f"{ent['current']:+.2f}" if ent else ""
+        warnings.append(
+            f"{axis} has pushed cumulatively to {cur_txt}; avoid stacking further away from neutral."
+        )
+    for axis in reversing:
+        ent = bounded_axes.get(axis)
+        rev_n = ent["reversal_count"] if ent else 1
+        warnings.append(
+            f"{axis} reversed direction {rev_n} time(s) (whipsaw); stabilize or stop instead of flipping again."
+        )
+    for axis in escalated:
+        if axis in overcooking:
+            continue
+        ent = bounded_axes.get(axis)
+        cur_txt = f"{ent['current']:+.2f}" if ent else ""
+        warnings.append(
+            f"{axis} stepped repeatedly in one direction (now {cur_txt}); verify before pushing further."
+        )
+    if compound_overcooking:
+        warnings.append(
+            f"Compound tonal or color push across {len(compound_axes)} controls ({', '.join(compound_axes[:4])}); check for over-cooking."
+        )
+    if mask_counts and mask_count >= 3 and mask_count > mask_counts[0]:
+        warnings.append(
+            f"Local masks accumulated to {mask_count} of 4 slots; inspect naturalness before adding another mask."
+        )
+    if undo_count >= 2 and not reversing:
+        warnings.append(
+            f"Session recorded {undo_count} undo steps; favor restraint or stopping over further trial stacking."
+        )
+
+    cap_warn = max(1, min(8, int(max_warnings)))
+    if len(overcooking) >= 1 or (compound_overcooking and len(escalated) >= 1) or len(reversing) >= 2:
+        risk_level = "high"
+    elif escalated or reversing or compound_overcooking or undo_count >= 2 or (mask_count >= 3 and len(mask_counts) >= 2 and mask_count > mask_counts[0]):
+        risk_level = "moderate"
+    else:
+        risk_level = "low"
+
+    raw_digest = {
+        "version": 1,
+        "kind": "edit_trajectory_digest",
+        "snapshots_analyzed": len(parsed),
+        "turns_recorded": 0,
+        "risk_level": risk_level,
+        "escalated_parameters": escalated[:8],
+        "reversing_parameters": reversing[:8],
+        "overcooking_risks": overcooking[:8],
+        "compound_overcooking": compound_overcooking,
+        "undo_count": int(undo_count),
+        "redo_count": int(redo_count),
+        "reset_count": int(reset_count),
+        "mask_count": int(mask_count),
+        "warnings": [_clean_summary_text(w, 220) for w in warnings[:cap_warn]],
+        "axes": bounded_axes,
+    }
+    validated = validate_trajectory_digest(raw_digest)
+    assert validated is not None
+    return validated
+
+
+def _empty_style_profile() -> dict[str, Any]:
+    return {
+        "sample_count": 0,
+        "preferred_base_rendering": {},
+        "axes": {},
+    }
+
+
+def validate_style_profile(profile: Any) -> dict[str, Any] | None:
+    """Strictly validate and normalize an opt-in quantitative cross-photo style profile."""
+    if profile is None:
+        return None
+    if not isinstance(profile, dict) or set(profile) != {"sample_count", "preferred_base_rendering", "axes"}:
+        raise ValueError("Invalid style_profile structure.")
+    sample_count = _validate_digest_nonneg_int(profile["sample_count"], "sample_count", upper=100_000)
+    raw_base = profile["preferred_base_rendering"]
+    if not isinstance(raw_base, dict) or len(raw_base) > len(BASE_RENDERINGS):
+        raise ValueError("Invalid preferred_base_rendering in style_profile.")
+    pref_base: dict[str, int] = {}
+    for k, v in raw_base.items():
+        if k not in BASE_RENDERINGS:
+            raise ValueError(f"Unknown base rendering in style_profile: {k}")
+        pref_base[k] = _validate_digest_nonneg_int(v, f"preferred_base_rendering.{k}")
+
+    raw_axes = profile["axes"]
+    if not isinstance(raw_axes, dict) or len(raw_axes) > len(_STYLE_PROFILE_AXIS_MAP):
+        raise ValueError("Invalid axes in style_profile.")
+    axes: dict[str, dict[str, float]] = {}
+    for axis, raw_stats in raw_axes.items():
+        if axis not in _STYLE_PROFILE_AXIS_MAP:
+            raise ValueError(f"Unknown axis in style_profile: {axis}")
+        neutral, _, low_b, high_b = _STYLE_PROFILE_AXIS_MAP[axis]
+        if not isinstance(raw_stats, dict) or set(raw_stats) != {"ema", "min", "max", "typical_abs"}:
+            raise ValueError(f"Invalid axis stats for '{axis}' in style_profile.")
+        ema_v = _validate_digest_float(raw_stats["ema"], f"axes.{axis}.ema")
+        min_v = _validate_digest_float(raw_stats["min"], f"axes.{axis}.min")
+        max_v = _validate_digest_float(raw_stats["max"], f"axes.{axis}.max")
+        typ_v = _validate_digest_float(raw_stats["typical_abs"], f"axes.{axis}.typical_abs")
+        if not (low_b <= min_v <= max_v <= high_b) or not (low_b <= ema_v <= high_b):
+            raise ValueError(f"Out-of-bounds stats for '{axis}' in style_profile.")
+        max_abs_span = max(abs(low_b - neutral), abs(high_b - neutral))
+        if not 0.0 <= typ_v <= max_abs_span + 1e-4:
+            raise ValueError(f"Out-of-bounds typical_abs for '{axis}' in style_profile.")
+        axes[axis] = {"ema": ema_v, "min": min_v, "max": max_v, "typical_abs": typ_v}
+
+    return {
+        "sample_count": sample_count,
+        "preferred_base_rendering": pref_base,
+        "axes": axes,
+    }
+
+
+def evaluate_cross_photo_style_drift(
+    profile: dict[str, Any] | None,
+    candidate: EditValues | dict[str, Any],
+    *,
+    goal: str = "",
+    question: str = "",
+) -> dict[str, Any]:
+    """Compare a candidate edit against the user's opt-in learned cross-photo style envelope."""
+    valid_profile = validate_style_profile(profile)
+    cand_ev = _coerce_edit_values(candidate)
+    if cand_ev is None:
+        raise ValueError("Invalid candidate edit values for style drift check.")
+    if valid_profile is None or valid_profile["sample_count"] < 2 or not valid_profile["axes"]:
+        return {
+            "active": False,
+            "sample_count": valid_profile["sample_count"] if valid_profile else 0,
+            "within_style": True,
+            "override_detected": False,
+            "drifted_parameters": [],
+            "notices": [],
+        }
+
+    scalars = _extract_trajectory_scalars(cand_ev)
+    overrides = _creative_override_axes(goal, question, include_exposure_recovery=True)
+    drifted: list[str] = []
+    notices: list[str] = []
+    override_hit = False
+
+    for axis, (neutral, drift_tol, _, _) in _STYLE_PROFILE_AXIS_MAP.items():
+        stats = valid_profile["axes"].get(axis)
+        if stats is None:
+            continue
+        val = scalars[axis]
+        ema_v = float(stats["ema"])
+        min_v = float(stats["min"])
+        max_v = float(stats["max"])
+        span = max(0.0, max_v - min_v)
+        abs_from_neutral = abs(val - neutral)
+        if abs_from_neutral < 0.75 * drift_tol:
+            continue
+        exceeds_ema = abs(val - ema_v) > max(drift_tol, 1.5 * span)
+        exceeds_envelope = val > (max_v + 0.5 * drift_tol) or val < (min_v - 0.5 * drift_tol)
+        if exceeds_ema and exceeds_envelope:
+            if axis in overrides:
+                override_hit = True
+                continue
+            drifted.append(axis)
+            notices.append(
+                f"{axis} ({val:.2f}) exceeds typical learned range [{min_v:.2f}, {max_v:.2f}] (ema {ema_v:.2f})."
+            )
+
+    return {
+        "active": True,
+        "sample_count": int(valid_profile["sample_count"]),
+        "within_style": len(drifted) == 0,
+        "override_detected": override_hit,
+        "drifted_parameters": drifted[:8],
+        "notices": [_clean_summary_text(n, 220) for n in notices[:4]],
+    }
+
+
+def evaluate_trial_trajectory_guard(
+    trajectory_digest: dict[str, Any] | None,
+    baseline_values: EditValues | dict[str, Any],
+    trial_values: EditValues | dict[str, Any],
+    *,
+    style_profile: dict[str, Any] | None = None,
+    goal: str = "",
+    question: str = "",
+) -> dict[str, Any]:
+    """Check whether a proposed trial over-cooks an active trajectory, deepens whipsaws, or drifts off style."""
+    digest = validate_trajectory_digest(trajectory_digest)
+    base_ev = _coerce_edit_values(baseline_values)
+    trial_ev = _coerce_edit_values(trial_values)
+    if base_ev is None or trial_ev is None:
+        raise ValueError("Invalid EditValues for trial trajectory guard.")
+
+    base_s = _extract_trajectory_scalars(base_ev)
+    trial_s = _extract_trajectory_scalars(trial_ev)
+    overrides = _creative_override_axes(goal, question, include_exposure_recovery=False)
+
+    overcooking_violations: list[str] = []
+    reversal_violations: list[str] = []
+    style_drift_params: list[str] = []
+    notices: list[str] = []
+
+    if digest is not None:
+        risk_set = set(digest["overcooking_risks"]) | set(digest["escalated_parameters"])
+        reversing_set = set(digest["reversing_parameters"])
+        multi_step = int(digest["snapshots_analyzed"]) >= 2
+
+        for axis, (neutral, step_eps, escalation_abs, extreme_abs) in _TRAJECTORY_AXIS_MAP.items():
+            b = base_s[axis]
+            t = trial_s[axis]
+            if abs(t - b) < step_eps:
+                continue
+            b_dist = abs(b - neutral)
+            t_dist = abs(t - neutral)
+            same_side_pullback = ((b - neutral) * (t - neutral) >= -1e-9) and (t_dist <= b_dist + 1e-9)
+
+            if axis in reversing_set and not same_side_pullback:
+                crossed_neutral = ((b - neutral) * (t - neutral) < -1e-9) and t_dist >= step_eps
+                pushed_farther = t_dist > b_dist + step_eps * 0.5
+                if crossed_neutral or pushed_farther:
+                    reversal_violations.append(axis)
+                    notices.append(
+                        f"{axis} continues whipsawing across earlier reversals; stabilize or pull back toward neutral."
+                    )
+                    continue
+
+            if same_side_pullback or axis in overrides:
+                continue
+
+            if axis in risk_set and t_dist > b_dist + step_eps * 0.5:
+                overcooking_violations.append(axis)
+                notices.append(
+                    f"{axis} pushes an already escalated session parameter farther ({b:+.2f} -> {t:+.2f})."
+                )
+            elif multi_step and b_dist >= escalation_abs and t_dist > b_dist + step_eps:
+                overcooking_violations.append(axis)
+                notices.append(
+                    f"{axis} pushes a high multi-step baseline farther ({b:+.2f} -> {t:+.2f})."
+                )
+            elif (digest["compound_overcooking"] or (multi_step and b_dist >= 0.5 * escalation_abs)) and t_dist >= extreme_abs:
+                overcooking_violations.append(axis)
+                notices.append(
+                    f"{axis} jumps to extreme magnitude ({t:+.2f}) on top of prior session edits."
+                )
+
+    style_res = evaluate_cross_photo_style_drift(
+        style_profile,
+        trial_ev,
+        goal=goal,
+        question=question,
+    )
+    if style_res["active"] and style_res["drifted_parameters"]:
+        valid_prof = validate_style_profile(style_profile)
+        assert valid_prof is not None
+        for axis in style_res["drifted_parameters"]:
+            stats = valid_prof["axes"].get(axis)
+            if stats is None:
+                continue
+            step_eps = _TRAJECTORY_AXIS_MAP.get(axis, (0.0, 0.05, 0.0, 0.0))[1]
+            ema_v = float(stats["ema"])
+            b = base_s[axis]
+            t = trial_s[axis]
+            if abs(t - b) >= step_eps and abs(t - ema_v) > abs(b - ema_v) + step_eps * 0.5:
+                style_drift_params.append(axis)
+                notices.append(
+                    f"{axis} ({t:.2f}) drifts beyond learned cross-photo style envelope [{stats['min']:.2f}, {stats['max']:.2f}]."
+                )
+
+    within_guard = not (overcooking_violations or reversal_violations or style_drift_params)
+    risk_level = digest["risk_level"] if digest is not None else ("moderate" if style_drift_params else "low")
+    return {
+        "within_guard": within_guard,
+        "risk_level": risk_level,
+        "overcooking_violations": sorted(set(overcooking_violations)),
+        "reversal_violations": sorted(set(reversal_violations)),
+        "style_drift_parameters": sorted(set(style_drift_params)),
+        "notices": [_clean_summary_text(n, 220) for n in notices[:6]],
+    }
+
+
+def estimate_text_tokens(text: Any, *, ascii_chars_per_token: int = 4) -> int:
+    """Estimate token count for multilingual text with CJK weighting (prompt-safe scalar return)."""
+    if not isinstance(text, str) or not text:
+        return 0
+    divisor = max(1, int(ascii_chars_per_token))
+    if divisor == 3:
+        return _ollama_text_tokens(text)
+    cjk = len(_CJK_TOKEN_RE.findall(text))
+    non_cjk = len(text) - cjk
+    return (non_cjk // divisor) + cjk + ((cjk + 3) // 4)
+
+
+def _image_dimensions(image: Any) -> tuple[int, int] | None:
+    if isinstance(image, tuple) and len(image) == 2 and not hasattr(image, "shape"):
+        image = image[1]
+    pixels = getattr(image, "pixels", image)
+    shape = getattr(pixels, "shape", None)
+    if isinstance(shape, tuple) and len(shape) >= 2:
+        h, w = int(shape[0]), int(shape[1])
+        if h > 0 and w > 0:
+            return w, h
+    if isinstance(pixels, str):
+        return _decode_png_b64_size(pixels)
+    return None
+
+
+def estimate_image_tokens(image: Any, *, protocol: str = "generic") -> int:
+    """Estimate vision tokens dynamically from image dimensions and transport protocol."""
+    proto = str(protocol or "generic").strip().lower()
+    dims = _image_dimensions(image)
+    if proto == "ollama":
+        if dims is None:
+            return OLLAMA_BASE_IMAGE_TOKENS
+        area = dims[0] * dims[1]
+        if area <= 262_144:
+            return OLLAMA_BASE_IMAGE_TOKENS
+        extra = int(math.ceil((area - 262_144) / 327.68))
+        return min(OLLAMA_MAX_IMAGE_TOKENS, OLLAMA_BASE_IMAGE_TOKENS + max(0, extra))
+    if dims is None:
+        return 256
+    patches = int(math.ceil(dims[0] / 28.0) * math.ceil(dims[1] / 28.0))
+    return max(256, min(1536, patches))
+
+
+def _serialize_tool_spec_tokens(tools: Any, *, ascii_chars_per_token: int) -> int:
+    if not tools:
+        return 0
+    normalized: list[dict[str, Any]] = []
+    for item in tools:
+        if isinstance(item, dict):
+            normalized.append(item)
+        elif hasattr(item, "name") and hasattr(item, "parameters"):
+            normalized.append({
+                "name": getattr(item, "name", ""),
+                "description": getattr(item, "description", ""),
+                "parameters": getattr(item, "parameters", {}),
+            })
+        else:
+            normalized.append({"repr": str(item)})
+    try:
+        blob = json.dumps(normalized, ensure_ascii=False, default=str)
+    except TypeError:
+        blob = str(normalized)
+    return estimate_text_tokens(blob, ascii_chars_per_token=ascii_chars_per_token)
+
+
+def _estimate_message_tokens(msg: dict[str, Any], *, protocol: str = "generic") -> int:
+    divisor = 3 if str(protocol or "generic").strip().lower() == "ollama" else 4
     role = msg.get("role")
     if role == "user":
-        text_len = len(msg.get("text") or "")
-        img_count = len(msg.get("images") or ())
-        return text_len // 4 + img_count * 256
+        text_toks = estimate_text_tokens(msg.get("text") or "", ascii_chars_per_token=divisor)
+        img_toks = sum(estimate_image_tokens(img, protocol=protocol) for img in (msg.get("images") or ()))
+        return text_toks + img_toks
     if role == "tool_results":
         total = 0
         for r in (msg.get("results") or ()):
-            total += len(json.dumps(r.payload, ensure_ascii=False, default=str)) // 4
-            total += len(r.images) * 256
+            total += estimate_text_tokens(
+                json.dumps(r.payload, ensure_ascii=False, default=str),
+                ascii_chars_per_token=divisor,
+            )
+            total += sum(estimate_image_tokens(img, protocol=protocol) for img in (r.images or ()))
         return total
-    return len(json.dumps(msg, ensure_ascii=False, default=str)) // 4
+    return estimate_text_tokens(json.dumps(msg, ensure_ascii=False, default=str), ascii_chars_per_token=divisor)
+
+
+def estimate_prompt_context_budget(
+    messages: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None,
+    *,
+    system_prompt: str = "",
+    tools: list[Any] | tuple[Any, ...] = (),
+    protocol: str = "generic",
+    output_tokens: int = 0,
+    context_limit: int | None = None,
+    has_final_schema: bool = False,
+    final_schema_chars: int = 0,
+) -> dict[str, Any]:
+    """Compute dynamic image/text/tool-schema/format-schema budget splits and context headroom."""
+    proto = str(protocol or "generic").strip().lower() or "generic"
+    divisor = 3 if proto == "ollama" else 4
+    system_tokens = estimate_text_tokens(system_prompt or "", ascii_chars_per_token=divisor)
+    text_tokens = 0
+    image_tokens = 0
+    image_count = 0
+    tool_image_count = 0
+
+    for msg in messages or ():
+        if not isinstance(msg, dict):
+            continue
+        role = msg.get("role")
+        if role == "user":
+            text_tokens += estimate_text_tokens(msg.get("text") or "", ascii_chars_per_token=divisor)
+            imgs = msg.get("images") or ()
+            image_count += len(imgs)
+            image_tokens += sum(estimate_image_tokens(img, protocol=proto) for img in imgs)
+        elif role == "tool_results":
+            for r in (msg.get("results") or ()):
+                text_tokens += estimate_text_tokens(
+                    json.dumps(r.payload, ensure_ascii=False, default=str),
+                    ascii_chars_per_token=divisor,
+                )
+                r_imgs = getattr(r, "images", ()) or ()
+                n_imgs = len(r_imgs)
+                image_count += n_imgs
+                tool_image_count += n_imgs
+                image_tokens += sum(estimate_image_tokens(img, protocol=proto) for img in r_imgs)
+        else:
+            raw_msg = msg.get("raw_message") if role == "assistant" and isinstance(msg.get("raw_message"), dict) else None
+            if raw_msg is not None and "thinking" in raw_msg:
+                msg_for_toks = {**msg, "raw_message": {k: v for k, v in raw_msg.items() if k != "thinking"}}
+            else:
+                msg_for_toks = msg
+            text_tokens += estimate_text_tokens(
+                json.dumps(msg_for_toks, ensure_ascii=False, default=str),
+                ascii_chars_per_token=divisor,
+            )
+
+    tool_schema_tokens = _serialize_tool_spec_tokens(tools, ascii_chars_per_token=divisor) if tools else 0
+    if has_final_schema:
+        eff_schema_chars = int(final_schema_chars) if int(final_schema_chars or 0) > 0 else 4700
+        format_schema_tokens = eff_schema_chars // divisor
+    else:
+        format_schema_tokens = 0
+
+    out_val = int(output_tokens or 0)
+    if proto == "ollama":
+        reserved_output_tokens = min(8192, max(512, out_val if out_val > 0 else 4096))
+        overhead_tokens = _OLLAMA_OVERHEAD_TOKENS
+    else:
+        reserved_output_tokens = min(16384, max(512, out_val if out_val > 0 else 1500))
+        overhead_tokens = 256
+
+    estimated_prompt_tokens = (
+        system_tokens
+        + text_tokens
+        + image_tokens
+        + tool_schema_tokens
+        + format_schema_tokens
+        + overhead_tokens
+    )
+    estimated_total_tokens = estimated_prompt_tokens + reserved_output_tokens
+
+    if context_limit is not None and int(context_limit) > 0:
+        resolved_limit = int(context_limit)
+    elif proto == "ollama":
+        floor_ctx = max(_OLLAMA_DEFAULT_NUM_CTX, estimated_total_tokens)
+        resolved_limit = _OLLAMA_MAX_NUM_CTX
+        for step in _OLLAMA_NUM_CTX_STEPS:
+            if floor_ctx <= step:
+                resolved_limit = step
+                break
+    else:
+        resolved_limit = DEFAULT_PROTOCOL_CONTEXT_LIMITS.get(proto, DEFAULT_PROTOCOL_CONTEXT_LIMITS["generic"])
+
+    headroom_tokens = max(0, resolved_limit - estimated_total_tokens)
+    overflow_tokens = max(0, estimated_total_tokens - resolved_limit)
+    capped_at_max_ctx = bool(proto == "ollama" and estimated_total_tokens > _OLLAMA_MAX_NUM_CTX)
+    utilization_pct = round(min(999.9, (100.0 * estimated_total_tokens) / max(1, resolved_limit)), 1)
+    return {
+        "system_tokens": int(system_tokens),
+        "text_tokens": int(text_tokens),
+        "image_tokens": int(image_tokens),
+        "tool_schema_tokens": int(tool_schema_tokens),
+        "format_schema_tokens": int(format_schema_tokens),
+        "reserved_output_tokens": int(reserved_output_tokens),
+        "overhead_tokens": int(overhead_tokens),
+        "estimated_prompt_tokens": int(estimated_prompt_tokens),
+        "estimated_total_tokens": int(estimated_total_tokens),
+        "image_count": int(image_count),
+        "tool_image_count": int(tool_image_count),
+        "context_limit": int(resolved_limit),
+        "headroom_tokens": int(headroom_tokens),
+        "overflow_tokens": int(overflow_tokens),
+        "utilization_pct": float(utilization_pct),
+        "capped_at_max_ctx": capped_at_max_ctx,
+    }
 
 
 def measure_conversation_budget(messages: list[dict[str, Any]]) -> dict[str, int]:
@@ -412,24 +1415,71 @@ def measure_conversation_budget(messages: list[dict[str, Any]]) -> dict[str, int
     }
 
 
+def _count_compacted_payloads(messages: list[dict[str, Any]] | tuple[dict[str, Any], ...]) -> int:
+    count = 0
+    for msg in messages or ():
+        if not isinstance(msg, dict) or msg.get("role") != "tool_results":
+            continue
+        for r in (msg.get("results") or ()):
+            payload = getattr(r, "payload", None)
+            if isinstance(payload, dict) and payload.get("compacted_payload") is True:
+                count += 1
+    return count
+
+
+def _compact_older_tool_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    summary: dict[str, Any] = {}
+    for key in (
+        "ok",
+        "error",
+        "code",
+        "can_apply",
+        "trial_index",
+        "best_trial_index",
+        "rendered",
+        "compacted_images",
+        "source",
+        "halo_risk",
+        "validation_field",
+        "validation_reason",
+    ):
+        if key in payload:
+            summary[key] = payload[key]
+    score = payload.get("score")
+    if isinstance(score, dict) and "total" in score:
+        summary["score"] = {"total": score["total"]}
+    for nested_key, sub_key in (("trajectory_guard", "within_guard"), ("steering_drift", "within_scope")):
+        nested = payload.get(nested_key)
+        if isinstance(nested, dict) and sub_key in nested:
+            summary[nested_key] = {sub_key: nested[sub_key]}
+    kept = len(summary)
+    summary["compacted_payload"] = True
+    summary["omitted_keys"] = max(0, len(payload) - kept)
+    return summary
+
+
 def compact_conversation_with_stats(
     messages: list[dict[str, Any]],
     max_est_tokens: int = 6000,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Run `compact_conversation` and return `(compacted_messages, reduction_stats)`."""
     before = measure_conversation_budget(messages)
+    before_payloads = _count_compacted_payloads(messages)
     compacted = compact_conversation(messages, max_est_tokens=max_est_tokens)
     after = measure_conversation_budget(compacted)
+    after_payloads = _count_compacted_payloads(compacted)
     tokens_saved = max(0, before["est_tokens"] - after["est_tokens"])
     images_evicted = max(0, before["images"] - after["images"])
+    payloads_compacted = max(0, after_payloads - before_payloads)
     stats = {
-        "applied": bool(images_evicted > 0 or tokens_saved > 0),
+        "applied": bool(images_evicted > 0 or payloads_compacted > 0 or tokens_saved > 0),
         "before_est_tokens": before["est_tokens"],
         "after_est_tokens": after["est_tokens"],
         "tokens_saved": tokens_saved,
         "before_images": before["images"],
         "after_images": after["images"],
         "images_evicted": images_evicted,
+        "payloads_compacted": payloads_compacted,
         "before_tool_images": before["tool_images"],
         "after_tool_images": after["tool_images"],
     }
@@ -437,7 +1487,7 @@ def compact_conversation_with_stats(
 
 
 def compact_conversation(messages: list[dict[str, Any]], max_est_tokens: int = 6000) -> list[dict[str, Any]]:
-    """Evict older tool-returned images when context grows, keeping initial and latest images pinned."""
+    """Evict older tool-returned images (and oversized older tool payloads under pressure)."""
     copied = []
     for m in messages:
         cm = dict(m)
@@ -505,6 +1555,37 @@ def compact_conversation(messages: list[dict[str, Any]], max_est_tokens: int = 6
                         images=last_res.images[-1:], error=last_res.error,
                     )
                     copied[keep_idx]["results"] = new_results
+
+    # Phase 3: If context still exceeds max_est_tokens, summarize oversized older tool payloads strictly before the latest tool turn.
+    if sum(_estimate_message_tokens(m) for m in copied) > max_est_tokens:
+        tool_turn_indices = [
+            idx for idx, msg in enumerate(copied)
+            if msg.get("role") == "tool_results" and (msg.get("results") or ())
+        ]
+        if len(tool_turn_indices) > 1:
+            last_tool_idx = tool_turn_indices[-1]
+            for idx in tool_turn_indices[:-1]:
+                if idx == 0 or idx >= last_tool_idx:
+                    continue
+                if sum(_estimate_message_tokens(m) for m in copied) <= max_est_tokens:
+                    break
+                cur_results = list(copied[idx].get("results") or ())
+                changed = False
+                for pos, r in enumerate(cur_results):
+                    if not isinstance(r.payload, dict) or r.payload.get("compacted_payload") is True:
+                        continue
+                    orig_toks = estimate_text_tokens(json.dumps(r.payload, ensure_ascii=False, default=str))
+                    if orig_toks <= 160:
+                        continue
+                    compact_payload = _compact_older_tool_payload(r.payload)
+                    new_toks = estimate_text_tokens(json.dumps(compact_payload, ensure_ascii=False, default=str))
+                    if new_toks < orig_toks:
+                        cur_results[pos] = ToolResult(
+                            r.call_id, r.name, r.ok, compact_payload, images=r.images, error=r.error
+                        )
+                        changed = True
+                if changed:
+                    copied[idx]["results"] = cur_results
     return copied
 
 
@@ -551,12 +1632,14 @@ class StyleMemoryStore:
         self.path = Path(path)
         self._enabled = False
         self._preferences: list[str] = []
+        self._profile: dict[str, Any] = _empty_style_profile()
         self._loaded = False
 
     def load(self) -> None:
         self._loaded = True
         self._enabled = False
         self._preferences = []
+        self._profile = _empty_style_profile()
         if not self.path.exists():
             return
         try:
@@ -564,16 +1647,30 @@ class StyleMemoryStore:
             if len(raw) > self.MAX_BYTES:
                 raise ValueError
             doc = _strict_json_load(raw.decode("utf-8"))
-            if (type(doc) is not dict or set(doc) != {"schema_version", "enabled", "preferences"}
-                    or type(doc["schema_version"]) is not int or doc["schema_version"] != 1
-                    or type(doc["enabled"]) is not bool or not isinstance(doc["preferences"], list)):
+            req_keys = {"schema_version", "enabled", "preferences"}
+            allowed_keys = req_keys | {"style_profile"}
+            if (
+                type(doc) is not dict
+                or not (req_keys <= set(doc) <= allowed_keys)
+                or type(doc["schema_version"]) is not int or doc["schema_version"] != 1
+                or type(doc["enabled"]) is not bool
+                or not isinstance(doc["preferences"], list)
+            ):
                 raise ValueError
             prefs = [p.strip() for p in doc["preferences"] if _is_safe_preference(p)]
+            profile = (
+                validate_style_profile(doc["style_profile"])
+                if "style_profile" in doc
+                else _empty_style_profile()
+            )
+            assert profile is not None
             self._enabled = doc["enabled"]
             self._preferences = prefs[: self.MAX_PREFERENCES]
+            self._profile = profile
         except (OSError, ValueError, TypeError, UnicodeError):
             self._enabled = False
             self._preferences = []
+            self._profile = _empty_style_profile()
 
     def _ensure_loaded(self) -> None:
         if not self._loaded:
@@ -593,6 +1690,27 @@ class StyleMemoryStore:
         self._ensure_loaded()
         return tuple(self._preferences)
 
+    def style_profile(self) -> dict[str, Any]:
+        self._ensure_loaded()
+        if not self._enabled:
+            return _empty_style_profile()
+        return copy.deepcopy(self._profile)
+
+    def check_style_drift(
+        self,
+        candidate: EditValues | dict[str, Any],
+        *,
+        goal: str = "",
+        question: str = "",
+    ) -> dict[str, Any]:
+        self._ensure_loaded()
+        return evaluate_cross_photo_style_drift(
+            self.style_profile(),
+            candidate,
+            goal=goal,
+            question=question,
+        )
+
     def add_preference(self, rule: str) -> bool:
         self._ensure_loaded()
         if not _is_safe_preference(rule):
@@ -604,6 +1722,47 @@ class StyleMemoryStore:
         self._preferences = self._preferences[-self.MAX_PREFERENCES :]
         self.save()
         return True
+
+    def _update_profile(self, before: EditValues, after: EditValues, goal: str = "") -> None:
+        scalars = _extract_trajectory_scalars(after)
+        before_scalars = _extract_trajectory_scalars(before)
+        skip_axes = _creative_override_axes(goal, "")
+        n = int(self._profile.get("sample_count", 0))
+        alpha = 0.35 if n >= 1 else 1.0
+        axes = dict(self._profile.get("axes") or {})
+        for axis, (neutral, _, low_b, high_b) in _STYLE_PROFILE_AXIS_MAP.items():
+            if axis in skip_axes or abs(float(scalars[axis]) - float(before_scalars[axis])) < 1e-6:
+                continue  # learn only axes this edit moved, never creative looks
+            val = max(low_b, min(high_b, float(scalars[axis])))
+            abs_val = abs(val - neutral)
+            prev = axes.get(axis)
+            if not isinstance(prev, dict):
+                axes[axis] = {
+                    "ema": round(val, 4),
+                    "min": round(val, 4),
+                    "max": round(val, 4),
+                    "typical_abs": round(abs_val, 4),
+                }
+            else:
+                ema_next = (1.0 - alpha) * float(prev["ema"]) + alpha * val
+                typ_next = (1.0 - alpha) * float(prev["typical_abs"]) + alpha * abs_val
+                axes[axis] = {
+                    "ema": round(ema_next, 4),
+                    "min": round(min(float(prev["min"]), val), 4),
+                    "max": round(max(float(prev["max"]), val), 4),
+                    "typical_abs": round(typ_next, 4),
+                }
+        pref_base = dict(self._profile.get("preferred_base_rendering") or {})
+        if after.base_rendering in BASE_RENDERINGS:
+            pref_base[after.base_rendering] = int(pref_base.get(after.base_rendering, 0)) + 1
+        updated = {
+            "sample_count": n + 1,
+            "preferred_base_rendering": pref_base,
+            "axes": axes,
+        }
+        validated = validate_style_profile(updated)
+        assert validated is not None
+        self._profile = validated
 
     def record_applied_edit(self, before: EditValues, after: EditValues, goal: str = "") -> None:
         self._ensure_loaded()
@@ -626,12 +1785,21 @@ class StyleMemoryStore:
             candidates.append("Uses subtle 3-way Color Grading tonal mood.")
         if not candidates and after != before:
             candidates.append("Applies conservative incremental adjustments.")
+        profile_updated = False
+        if after != before:
+            self._update_profile(before, after, goal)
+            profile_updated = True
+        saved_rule = False
         for rule in candidates[:2]:
-            self.add_preference(rule)
+            if self.add_preference(rule):
+                saved_rule = True
+        if profile_updated and not saved_rule:
+            self.save()
 
     def clear(self) -> None:
         self._loaded = True
         self._preferences = []
+        self._profile = _empty_style_profile()
         self.save()
 
     def save(self) -> None:
@@ -640,6 +1808,7 @@ class StyleMemoryStore:
             "schema_version": 1,
             "enabled": bool(self._enabled),
             "preferences": list(self._preferences[-self.MAX_PREFERENCES :]),
+            "style_profile": validate_style_profile(self._profile) or _empty_style_profile(),
         }
         raw = (json.dumps(payload, ensure_ascii=False, allow_nan=False, indent=2) + "\n").encode("utf-8")
         if len(raw) > self.MAX_BYTES:
@@ -658,10 +1827,31 @@ class StyleMemoryStore:
 
     def prompt_snippet(self, max_chars: int = 400) -> str:
         self._ensure_loaded()
-        if not self._enabled or not self._preferences:
+        if not self._enabled:
             return ""
-        joined = " ".join(self._preferences)
-        return joined[:max_chars]
+        chunks: list[str] = []
+        if self._preferences:
+            chunks.append(" ".join(self._preferences))
+        sample_n = int(self._profile.get("sample_count", 0))
+        axes = self._profile.get("axes") or {}
+        if sample_n >= 2 and isinstance(axes, dict):
+            range_bits: list[str] = []
+            for key, label in (
+                ("exposure_ev", "EV"),
+                ("contrast", "Contrast"),
+                ("saturation", "Sat"),
+                ("vibrance", "Vib"),
+            ):
+                st = axes.get(key)
+                if isinstance(st, dict):
+                    neutral = _STYLE_PROFILE_AXIS_MAP[key][0]
+                    if abs(float(st["ema"]) - neutral) >= 0.03 or (float(st["max"]) - float(st["min"])) >= 0.05:
+                        range_bits.append(f"{label} {float(st['min']):+.2f}..{float(st['max']):+.2f}" if neutral == 0.0 else f"{label} {float(st['min']):.2f}..{float(st['max']):.2f}")
+            if range_bits:
+                chunks.append(f"Typical applied range ({sample_n} edits): {', '.join(range_bits)}.")
+        if not chunks:
+            return ""
+        return " ".join(chunks)[:max_chars]
 
 
 @dataclass(frozen=True)

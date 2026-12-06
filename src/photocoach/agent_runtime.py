@@ -14,15 +14,26 @@ from typing import Any, Callable
 
 import numpy as np
 
-from .agent_memory import measure_conversation_budget
+from .agent_memory import (
+    STYLE_PROFILE_AXIS_NAMES,
+    TRAJECTORY_AXIS_NAMES,
+    _count_compacted_payloads,
+    estimate_prompt_context_budget,
+    evaluate_trial_trajectory_guard,
+    measure_conversation_budget,
+    validate_style_profile,
+    validate_trajectory_digest,
+)
 from .agent_tools import ToolCall, ToolContext, ToolRegistry, ToolResult, build_default_tool_registry
 from .api_coach import (
     _FINAL_SCHEMA_KEYS,
     AGENT_INSTRUCTIONS,
+    FEEDBACK_SCHEMA,
     RETOUCH_AGENT_INSTRUCTIONS,
     ApiCoach,
     ApiError,
     TransportProgress,
+    _ollama_feedback_schema,
     request_context,
 )
 from .budget import BudgetExceeded, SessionBudget
@@ -37,8 +48,179 @@ from .coach_agent import (
     evaluate_trial_candidate,
     score_trial_candidate,
 )
+from .ollama_client import DEFAULT_NUM_CTX
 from .state import EditState, EditValues
 from .telemetry import forbidden_trace_literals, sanitize_trace_value
+
+
+_TRAJECTORY_GUARD_KEYS = frozenset({
+    "trajectory_active",
+    "style_profile_active",
+    "snapshots_analyzed",
+    "style_profile_samples",
+    "trajectory_risk",
+    "guard_triggers",
+    "style_drift_triggers",
+    "final_within_guard",
+    "overcooking_violations",
+    "reversal_violations",
+    "style_drift_parameters",
+})
+_TURN_TOKEN_BUDGET_INT_KEYS = (
+    "system_tokens",
+    "text_tokens",
+    "image_tokens",
+    "tool_schema_tokens",
+    "format_schema_tokens",
+    "reserved_output_tokens",
+    "overhead_tokens",
+    "estimated_prompt_tokens",
+    "estimated_total_tokens",
+    "image_count",
+    "tool_image_count",
+    "context_limit",
+    "headroom_tokens",
+    "overflow_tokens",
+)
+_TURN_TOKEN_BUDGET_KEYS = frozenset((*_TURN_TOKEN_BUDGET_INT_KEYS, "utilization_pct", "capped_at_max_ctx"))
+_TOKEN_BUDGET_SUMMARY_INT_KEYS = (
+    "turns_measured",
+    "peak_estimated_prompt_tokens",
+    "peak_estimated_total_tokens",
+    "peak_text_tokens",
+    "peak_image_tokens",
+    "peak_tool_schema_tokens",
+    "peak_format_schema_tokens",
+    "max_context_limit",
+    "min_headroom_tokens",
+    "max_overflow_tokens",
+    "capped_turns",
+)
+_TOKEN_BUDGET_SUMMARY_KEYS = frozenset((*_TOKEN_BUDGET_SUMMARY_INT_KEYS, "max_utilization_pct"))
+_TURN_ENTRY_KEYS = frozenset({
+    "turn", "status", "force_final", "protocol", "model", "input_tokens", "output_tokens",
+    "retries", "tool_calls", "compaction", "token_budget", "payload_bytes", "ollama", "schema_drift", "error",
+})
+_TURN_COMPACTION_KEYS = frozenset({
+    "compactor_enabled", "applied", "before_est_tokens", "after_est_tokens", "tokens_saved",
+    "before_images", "after_images", "images_evicted", "payloads_compacted",
+})
+_TURN_OLLAMA_KEYS = frozenset({
+    "num_ctx", "num_predict", "payload_images", "thinking_chars", "est_system_tokens",
+    "est_text_tokens", "est_image_tokens", "est_tool_schema_tokens", "est_format_schema_tokens",
+    "est_prompt_tokens", "est_total_tokens", "headroom_tokens", "overflow_tokens", "ctx_step_index",
+    "total_duration_ms", "load_duration_ms", "prompt_eval_duration_ms", "eval_duration_ms",
+    "eval_tok_per_sec", "utilization_pct", "think_disabled", "thinking_present",
+    "capped_at_max_ctx", "done_reason",
+})
+_COMPACTION_SUMMARY_KEYS = frozenset({
+    "turns_compacted", "total_tokens_saved", "total_images_evicted", "total_payloads_compacted",
+    "max_images_before_compaction", "max_images_after_compaction", "max_est_tokens_after_compaction",
+})
+_OLLAMA_SUMMARY_KEYS = frozenset({
+    "max_num_ctx", "turns_with_tool_calls", "total_tool_calls", "blocked_tool_calls",
+    "prose_turns", "thinking_turns", "aborted_turns", "ctx_step_ups", "capped_turns",
+    "min_headroom_tokens", "max_utilization_pct", "total_eval_ms", "total_load_ms", "total_prompt_eval_ms",
+})
+_TRIAL_LEDGER_ENTRY_KEYS = frozenset({
+    "trial_index", "can_apply", "status", "rendered", "action_label",
+    "score", "failed_checks", "warnings_count",
+})
+_BACKTRACKED_TRIAL_KEYS = frozenset({"from_trial_index", "to_trial_index", "from_score", "to_score", "reason"})
+_FAULT_RECOVERY_KEYS = frozenset({
+    "schema_drifts_recovered", "schema_drift_kinds", "repeated_tool_calls_blocked",
+    "mask_bounds_rejected", "mask_coercions", "oscillations_detected", "forced_final_reason",
+})
+_CANDIDATE_REFINEMENT_KEYS = frozenset({
+    "steer_id", "trial_index", "selected_subset_only", "has_proposal",
+    "within_scope", "changed", "out_of_scope", "magnitude_violations",
+})
+_VERIFICATION_GATE_KEYS = frozenset({
+    "turn_policy", "max_llm_turns", "turns_used", "gate_rejections",
+    "gate_rejection_reasons", "verified_count", "inferred_count", "unverified_count",
+})
+
+
+def _replay_bounded_float(value: Any, *, lo: float, hi: float, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"Invalid {label} in trace record.")
+    if isinstance(value, int) and (value < int(lo) - 1 or value > int(hi) + 1):
+        raise ValueError(f"Invalid {label} in trace record.")
+    try:
+        num = float(value)
+    except (OverflowError, TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid {label} in trace record.") from exc
+    if not math.isfinite(num) or not lo <= num <= hi:
+        raise ValueError(f"Invalid {label} in trace record.")
+    return num
+
+
+AUTO_LOCAL_MAX_TURNS = 8
+AUTO_CLOUD_MAX_TURNS = 5
+MAX_HARD_TURN_LIMIT = 16
+TURN_POLICIES = ("auto", "custom")
+
+
+def _values_after_actions(values: Any, actions: Any) -> Any:
+    """Apply every EditValues-touching action in order; non-value actions are skipped.
+
+    Falls back to the unchanged baseline when no action touches EditValues.
+    """
+    if actions is None:
+        return values
+    seq = actions if isinstance(actions, (tuple, list)) else (actions,)
+    cur = values
+    for act in seq:
+        nxt = values_after_action(cur, act)
+        if nxt is not None:
+            cur = nxt
+    return cur
+
+
+def auto_turn_limit_for_protocol(protocol: str) -> int:
+    """Return the built-in tiered safety hard cap for Auto adaptive turn management."""
+    return AUTO_LOCAL_MAX_TURNS if str(protocol or "").strip().lower() == "ollama" else AUTO_CLOUD_MAX_TURNS
+
+
+def resolve_run_budget(
+    protocol: str,
+    *,
+    turn_policy: str = "auto",
+    custom_max_turns: int | None = None,
+    custom_max_trials: int | None = None,
+    timeout_seconds: float = 90.0,
+    retouch_mode: str = "full_retouch",
+    max_run_usd: Decimal | None = None,
+    verify_before_finalize: bool = True,
+) -> "RunBudget":
+    """Resolve an explicit RunBudget honoring Auto tiered caps or explicit user overrides."""
+    policy = str(turn_policy or "auto").strip().lower()
+    if policy not in TURN_POLICIES:
+        raise ValueError("turn_policy must be 'auto' or 'custom'.")
+    if policy == "custom" and custom_max_turns is not None:
+        if isinstance(custom_max_turns, bool) or not isinstance(custom_max_turns, int):
+            raise ValueError("custom_max_turns must be an integer.")
+        max_turns = max(1, min(MAX_HARD_TURN_LIMIT, custom_max_turns))
+    else:
+        max_turns = auto_turn_limit_for_protocol(protocol)
+    default_trials = min(10, max(3, max_turns - 1)) if max_turns > 1 else 0
+    if custom_max_trials is not None:
+        if isinstance(custom_max_trials, bool) or not isinstance(custom_max_trials, int):
+            raise ValueError("custom_max_trials must be an integer.")
+        max_trials = max(0, min(10, custom_max_trials))
+    else:
+        max_trials = default_trials
+    mode = "coach" if max_turns <= 1 else retouch_mode
+    return RunBudget(
+        max_llm_turns=max_turns,
+        max_tool_calls=min(48, max(12, max_turns * 4)) if max_turns > 1 else 0,
+        max_trial_renders=max_trials,
+        max_wall_seconds=min(3600.0, max(120.0, float(timeout_seconds) * max_turns)),
+        max_run_usd=max_run_usd,
+        retouch_mode=mode,
+        turn_policy=policy,
+        verify_before_finalize=bool(verify_before_finalize),
+    )
 
 
 @dataclass(frozen=True)
@@ -49,10 +231,12 @@ class RunBudget:
     max_wall_seconds: float = 120.0
     max_run_usd: Decimal | None = None
     retouch_mode: str = "coach"
+    turn_policy: str = "auto"
+    verify_before_finalize: bool = True
 
     def __post_init__(self):
-        if type(self.max_llm_turns) is not int or not 1 <= self.max_llm_turns <= 16:
-            raise ValueError("max_llm_turns must be between 1 and 16.")
+        if type(self.max_llm_turns) is not int or not 1 <= self.max_llm_turns <= MAX_HARD_TURN_LIMIT:
+            raise ValueError(f"max_llm_turns must be between 1 and {MAX_HARD_TURN_LIMIT}.")
         if type(self.max_tool_calls) is not int or not 0 <= self.max_tool_calls <= 48:
             raise ValueError("max_tool_calls must be between 0 and 48.")
         if type(self.max_trial_renders) is not int or not 0 <= self.max_trial_renders <= 10:
@@ -61,6 +245,10 @@ class RunBudget:
             raise ValueError("max_wall_seconds must be in (0, 3600].")
         if self.retouch_mode not in ("coach", "full_retouch"):
             raise ValueError("retouch_mode must be 'coach' or 'full_retouch'.")
+        if self.turn_policy not in TURN_POLICIES:
+            raise ValueError("turn_policy must be 'auto' or 'custom'.")
+        if type(self.verify_before_finalize) is not bool:
+            raise ValueError("verify_before_finalize must be a bool.")
 
 
 @dataclass(frozen=True)
@@ -113,6 +301,8 @@ class AgentRunResult:
     backtracked_trial: dict[str, Any] | None = None
     fault_recovery: dict[str, Any] = field(default_factory=dict)
     candidate_refinement: dict[str, Any] | None = None
+    verification_gate: dict[str, Any] = field(default_factory=dict)
+    trajectory_guard: dict[str, Any] | None = None
     forbidden_literals: tuple[str, ...] = field(default=(), repr=False, compare=False)
 
     def to_record(self, request: CoachRequest | None = None) -> dict[str, Any]:
@@ -123,10 +313,30 @@ class AgentRunResult:
             "turns_compacted": sum(1 for c in comp_entries if c.get("applied")),
             "total_tokens_saved": sum(int(c.get("tokens_saved") or 0) for c in comp_entries),
             "total_images_evicted": sum(int(c.get("images_evicted") or 0) for c in comp_entries),
+            "total_payloads_compacted": sum(int(c.get("payloads_compacted") or 0) for c in comp_entries),
             "max_images_before_compaction": max((int(c.get("before_images") or 0) for c in comp_entries), default=0),
             "max_images_after_compaction": max((int(c.get("after_images") or 0) for c in comp_entries), default=0),
             "max_est_tokens_after_compaction": max((int(c.get("after_est_tokens") or 0) for c in comp_entries), default=0),
         }
+        tb_entries = [t.get("token_budget") for t in per_turn if isinstance(t.get("token_budget"), dict)]
+        token_budget_summary: dict[str, Any] | None = None
+        if tb_entries:
+            token_budget_summary = {
+                "turns_measured": len(tb_entries),
+                "peak_estimated_prompt_tokens": max(int(b.get("estimated_prompt_tokens") or 0) for b in tb_entries),
+                "peak_estimated_total_tokens": max(int(b.get("estimated_total_tokens") or 0) for b in tb_entries),
+                "peak_text_tokens": max(
+                    int(b.get("system_tokens") or 0) + int(b.get("text_tokens") or 0) for b in tb_entries
+                ),
+                "peak_image_tokens": max(int(b.get("image_tokens") or 0) for b in tb_entries),
+                "peak_tool_schema_tokens": max(int(b.get("tool_schema_tokens") or 0) for b in tb_entries),
+                "peak_format_schema_tokens": max(int(b.get("format_schema_tokens") or 0) for b in tb_entries),
+                "max_context_limit": max(int(b.get("context_limit") or 0) for b in tb_entries),
+                "min_headroom_tokens": min(int(b.get("headroom_tokens") or 0) for b in tb_entries),
+                "max_overflow_tokens": max(int(b.get("overflow_tokens") or 0) for b in tb_entries),
+                "max_utilization_pct": round(max(float(b.get("utilization_pct") or 0.0) for b in tb_entries), 1),
+                "capped_turns": sum(1 for b in tb_entries if b.get("capped_at_max_ctx")),
+            }
         ollama_summary: dict[str, Any] | None = None
         if self.protocol == "ollama":
             ol_entries = [t.get("ollama") for t in per_turn if isinstance(t.get("ollama"), dict)]
@@ -136,6 +346,14 @@ class AgentRunResult:
                 for tc in (t.get("tool_calls") or ())
                 if isinstance(tc, dict)
             ]
+            headrooms = [int(o["headroom_tokens"]) for o in ol_entries if type(o.get("headroom_tokens")) is int]
+            utils = [
+                float(o["utilization_pct"])
+                for o in ol_entries
+                if isinstance(o.get("utilization_pct"), (int, float))
+                and not isinstance(o.get("utilization_pct"), bool)
+                and math.isfinite(float(o["utilization_pct"]))
+            ]
             ollama_summary = {
                 "max_num_ctx": max((int(o.get("num_ctx") or 0) for o in ol_entries), default=0),
                 "turns_with_tool_calls": sum(1 for t in per_turn if (t.get("tool_calls") or ())),
@@ -144,10 +362,18 @@ class AgentRunResult:
                 "prose_turns": sum(1 for t in per_turn if t.get("status") == "prose"),
                 "thinking_turns": sum(1 for o in ol_entries if o.get("thinking_present")),
                 "aborted_turns": sum(1 for t in per_turn if t.get("status") == "aborted"),
+                "ctx_step_ups": sum(
+                    1 for o in ol_entries if type(o.get("num_ctx")) is int and o["num_ctx"] > DEFAULT_NUM_CTX
+                ),
+                "capped_turns": sum(1 for o in ol_entries if o.get("capped_at_max_ctx") is True),
                 "total_eval_ms": round(sum(float(o.get("eval_duration_ms") or 0.0) for o in ol_entries), 2),
                 "total_load_ms": round(sum(float(o.get("load_duration_ms") or 0.0) for o in ol_entries), 2),
                 "total_prompt_eval_ms": round(sum(float(o.get("prompt_eval_duration_ms") or 0.0) for o in ol_entries), 2),
             }
+            if headrooms:
+                ollama_summary["min_headroom_tokens"] = min(headrooms)
+            if utils:
+                ollama_summary["max_utilization_pct"] = round(max(utils), 1)
         record = {
             "schema_version": 1,
             "state_version": self.feedback.state_version,
@@ -168,11 +394,14 @@ class AgentRunResult:
             "diagnostics": {
                 "per_turn": per_turn,
                 "compaction_summary": compaction_summary,
+                "token_budget_summary": token_budget_summary,
                 "ollama_summary": ollama_summary,
                 "trial_ledger": [dict(item) for item in self.trial_ledger],
                 "backtracked_trial": dict(self.backtracked_trial) if self.backtracked_trial else None,
                 "fault_recovery": dict(self.fault_recovery) if self.fault_recovery else None,
                 "candidate_refinement": dict(self.candidate_refinement) if self.candidate_refinement else None,
+                "verification_gate": dict(self.verification_gate) if self.verification_gate else None,
+                "trajectory_guard": dict(self.trajectory_guard) if self.trajectory_guard else None,
             },
         }
         lits = self.forbidden_literals or forbidden_trace_literals(None, request)
@@ -181,7 +410,7 @@ class AgentRunResult:
 
 def replay_run_record(record: dict[str, Any]) -> dict[str, Any]:
     """Deterministically validate and summarize an exported AgentRunResult record offline."""
-    if not isinstance(record, dict) or record.get("schema_version") != 1:
+    if not isinstance(record, dict) or type(record.get("schema_version")) is not int or record["schema_version"] != 1:
         raise ValueError("Unsupported agent trace record schema.")
     spans = record.get("spans", [])
     checkpoints = record.get("checkpoints", [])
@@ -203,40 +432,122 @@ def replay_run_record(record: dict[str, Any]) -> dict[str, Any]:
     if has_token_counts and record.get("total_input_tokens") is not None and total_in != record["total_input_tokens"]:
         raise ValueError("Token ledger mismatch in trace replay.")
     compaction_summary = None
+    token_budget_summary: dict[str, Any] | None = None
+    per_turn_token_budgets: list[dict[str, Any]] = []
     ollama_summary = None
     trial_ledger: list[dict[str, Any]] | None = None
     backtracked_trial: dict[str, Any] | None = None
     fault_recovery: dict[str, Any] | None = None
     candidate_refinement: dict[str, Any] | None = None
+    verification_gate: dict[str, Any] | None = None
+    trajectory_guard: dict[str, Any] | None = None
     if "diagnostics" in record:
         diag = record["diagnostics"]
         if not isinstance(diag, dict):
             raise ValueError("Invalid diagnostics in trace record.")
         per_turn = diag.get("per_turn", [])
-        if not isinstance(per_turn, list) or any(
-            not isinstance(t, dict) or type(t.get("turn")) is not int or t["turn"] < 1
-            for t in per_turn
+        if (
+            not isinstance(per_turn, list)
+            or len(per_turn) > 16
+            or any(
+                not isinstance(t, dict)
+                or type(t.get("turn")) is not int
+                or not 1 <= t["turn"] <= 64
+                or not (set(t) <= _TURN_ENTRY_KEYS)
+                for t in per_turn
+            )
         ):
             raise ValueError("Invalid per-turn diagnostics in trace record.")
-        if isinstance(diag.get("compaction_summary"), dict):
-            compaction_summary = diag["compaction_summary"]
-        if isinstance(diag.get("ollama_summary"), dict):
-            ollama_summary = diag["ollama_summary"]
-        if "trial_ledger" in diag:
+        for t in per_turn:
+            if "tool_calls" in t and t["tool_calls"] is not None:
+                tc_list = t["tool_calls"]
+                if not isinstance(tc_list, list) or len(tc_list) > 16 or any(not isinstance(tc, dict) for tc in tc_list):
+                    raise ValueError("Invalid per-turn tool_calls in trace record.")
+            if "schema_drift" in t and t["schema_drift"] is not None:
+                sd_list = t["schema_drift"]
+                if (
+                    not isinstance(sd_list, list)
+                    or len(sd_list) > 16
+                    or any(not isinstance(s, str) or len(s) > 120 for s in sd_list)
+                ):
+                    raise ValueError("Invalid per-turn schema_drift in trace record.")
+            if "compaction" in t and t["compaction"] is not None:
+                comp = t["compaction"]
+                if not isinstance(comp, dict) or not (set(comp) <= _TURN_COMPACTION_KEYS):
+                    raise ValueError("Invalid per-turn compaction in trace record.")
+            if "ollama" in t and t["ollama"] is not None:
+                ol = t["ollama"]
+                if not isinstance(ol, dict) or not (set(ol) <= _TURN_OLLAMA_KEYS):
+                    raise ValueError("Invalid per-turn ollama in trace record.")
+            if "token_budget" in t and t["token_budget"] is not None:
+                tb = t["token_budget"]
+                if not isinstance(tb, dict) or not tb or not (set(tb) <= _TURN_TOKEN_BUDGET_KEYS):
+                    raise ValueError("Invalid per-turn token_budget keys in trace record.")
+                for ikey in _TURN_TOKEN_BUDGET_INT_KEYS:
+                    if ikey in tb and (type(tb[ikey]) is not int or not 0 <= tb[ikey] <= 10_000_000):
+                        raise ValueError(f"Invalid per-turn token_budget.{ikey} in trace record.")
+                if "utilization_pct" in tb:
+                    _replay_bounded_float(tb["utilization_pct"], lo=0.0, hi=999.9, label="per-turn token_budget.utilization_pct")
+                if "capped_at_max_ctx" in tb and type(tb["capped_at_max_ctx"]) is not bool:
+                    raise ValueError("Invalid per-turn token_budget.capped_at_max_ctx in trace record.")
+                per_turn_token_budgets.append(tb)
+        if "compaction_summary" in diag and diag["compaction_summary"] is not None:
+            cs = diag["compaction_summary"]
+            if (
+                not isinstance(cs, dict)
+                or not (set(cs) <= _COMPACTION_SUMMARY_KEYS)
+                or any(type(v) is not int or not 0 <= v <= 10_000_000 for v in cs.values())
+            ):
+                raise ValueError("Invalid compaction_summary in trace record.")
+            compaction_summary = cs
+        if "token_budget_summary" in diag and diag["token_budget_summary"] is not None:
+            tbs = diag["token_budget_summary"]
+            if not isinstance(tbs, dict) or not tbs or not (set(tbs) <= _TOKEN_BUDGET_SUMMARY_KEYS):
+                raise ValueError("Invalid token_budget_summary keys in trace record.")
+            for ikey in _TOKEN_BUDGET_SUMMARY_INT_KEYS:
+                if ikey in tbs and (type(tbs[ikey]) is not int or not 0 <= tbs[ikey] <= 10_000_000):
+                    raise ValueError(f"Invalid token_budget_summary.{ikey} in trace record.")
+            if "max_utilization_pct" in tbs:
+                _replay_bounded_float(tbs["max_utilization_pct"], lo=0.0, hi=999.9, label="token_budget_summary.max_utilization_pct")
+            token_budget_summary = tbs
+        if "ollama_summary" in diag and diag["ollama_summary"] is not None:
+            os_val = diag["ollama_summary"]
+            if not isinstance(os_val, dict) or not (set(os_val) <= _OLLAMA_SUMMARY_KEYS):
+                raise ValueError("Invalid ollama_summary in trace record.")
+            for k, v in os_val.items():
+                if k in ("total_eval_ms", "total_load_ms", "total_prompt_eval_ms"):
+                    _replay_bounded_float(v, lo=0.0, hi=86_400_000.0, label=f"ollama_summary.{k}")
+                elif k == "max_utilization_pct":
+                    _replay_bounded_float(v, lo=0.0, hi=999.9, label="ollama_summary.max_utilization_pct")
+                elif type(v) is not int or not 0 <= v <= 10_000_000:
+                    raise ValueError(f"Invalid ollama_summary.{k} in trace record.")
+            ollama_summary = os_val
+        if "trial_ledger" in diag and diag["trial_ledger"] is not None:
             raw_ledger = diag["trial_ledger"]
-            if not isinstance(raw_ledger, list) or any(not isinstance(it, dict) for it in raw_ledger):
+            if (
+                not isinstance(raw_ledger, list)
+                or len(raw_ledger) > 32
+                or any(not isinstance(it, dict) or not (set(it) <= _TRIAL_LEDGER_ENTRY_KEYS) for it in raw_ledger)
+            ):
                 raise ValueError("Invalid trial_ledger in trace record.")
             trial_ledger = raw_ledger
-        if isinstance(diag.get("backtracked_trial"), dict):
-            backtracked_trial = diag["backtracked_trial"]
+        if "backtracked_trial" in diag and diag["backtracked_trial"] is not None:
+            raw_bt = diag["backtracked_trial"]
+            if not isinstance(raw_bt, dict) or not (set(raw_bt) <= _BACKTRACKED_TRIAL_KEYS):
+                raise ValueError("Invalid backtracked_trial in trace record.")
+            backtracked_trial = raw_bt
         if "fault_recovery" in diag and diag["fault_recovery"] is not None:
             raw_fr = diag["fault_recovery"]
-            if not isinstance(raw_fr, dict):
+            if not isinstance(raw_fr, dict) or not (set(raw_fr) <= _FAULT_RECOVERY_KEYS):
                 raise ValueError("Invalid fault_recovery in trace record.")
+            if "schema_drift_kinds" in raw_fr:
+                kinds = raw_fr["schema_drift_kinds"]
+                if not isinstance(kinds, list) or len(kinds) > 16 or any(not isinstance(x, str) or len(x) > 64 for x in kinds):
+                    raise ValueError("Invalid fault_recovery.schema_drift_kinds in trace record.")
             fault_recovery = raw_fr
         if "candidate_refinement" in diag and diag["candidate_refinement"] is not None:
             raw_cr = diag["candidate_refinement"]
-            if not isinstance(raw_cr, dict) or raw_cr.get("steer_id") not in CANDIDATE_STEER_ORDER:
+            if not isinstance(raw_cr, dict) or not (set(raw_cr) <= _CANDIDATE_REFINEMENT_KEYS) or raw_cr.get("steer_id") not in CANDIDATE_STEER_ORDER:
                 raise ValueError("Invalid candidate_refinement in trace record.")
             if type(raw_cr.get("within_scope")) is not bool:
                 raise ValueError("Invalid candidate_refinement.within_scope in trace record.")
@@ -249,9 +560,46 @@ def replay_run_record(record: dict[str, Any]) -> dict[str, Any]:
             for lkey in ("changed", "out_of_scope", "magnitude_violations"):
                 if lkey in raw_cr:
                     val = raw_cr[lkey]
-                    if not isinstance(val, list) or any(not isinstance(x, str) for x in val):
+                    if not isinstance(val, list) or len(val) > 32 or any(not isinstance(x, str) or len(x) > 64 for x in val):
                         raise ValueError(f"Invalid candidate_refinement.{lkey} in trace record.")
             candidate_refinement = raw_cr
+        if "verification_gate" in diag and diag["verification_gate"] is not None:
+            raw_vg = diag["verification_gate"]
+            if not isinstance(raw_vg, dict) or not (set(raw_vg) <= _VERIFICATION_GATE_KEYS):
+                raise ValueError("Invalid verification_gate in trace record.")
+            if "gate_rejection_reasons" in raw_vg:
+                reasons = raw_vg["gate_rejection_reasons"]
+                if not isinstance(reasons, list) or len(reasons) > 16 or any(not isinstance(x, str) or len(x) > 120 for x in reasons):
+                    raise ValueError("Invalid verification_gate.gate_rejection_reasons in trace record.")
+            verification_gate = raw_vg
+        if "trajectory_guard" in diag and diag["trajectory_guard"] is not None:
+            raw_tg = diag["trajectory_guard"]
+            if not isinstance(raw_tg, dict) or not (set(raw_tg) <= _TRAJECTORY_GUARD_KEYS):
+                raise ValueError("Invalid trajectory_guard in trace record.")
+            if raw_tg.get("trajectory_risk") not in ("low", "moderate", "high"):
+                raise ValueError("Invalid trajectory_guard.trajectory_risk in trace record.")
+            if type(raw_tg.get("final_within_guard")) is not bool:
+                raise ValueError("Invalid trajectory_guard.final_within_guard in trace record.")
+            for bkey in ("trajectory_active", "style_profile_active"):
+                if bkey in raw_tg and type(raw_tg[bkey]) is not bool:
+                    raise ValueError(f"Invalid trajectory_guard.{bkey} in trace record.")
+            for ikey in ("snapshots_analyzed", "style_profile_samples", "guard_triggers", "style_drift_triggers"):
+                if ikey in raw_tg and (type(raw_tg[ikey]) is not int or not 0 <= raw_tg[ikey] <= 100_000):
+                    raise ValueError(f"Invalid trajectory_guard.{ikey} in trace record.")
+            for lkey, allowed_axes in (
+                ("overcooking_violations", TRAJECTORY_AXIS_NAMES),
+                ("reversal_violations", TRAJECTORY_AXIS_NAMES),
+                ("style_drift_parameters", STYLE_PROFILE_AXIS_NAMES),
+            ):
+                if lkey in raw_tg:
+                    val = raw_tg[lkey]
+                    if (
+                        not isinstance(val, list)
+                        or len(val) > 16
+                        or any(not isinstance(x, str) or x not in allowed_axes for x in val)
+                    ):
+                        raise ValueError(f"Invalid trajectory_guard.{lkey} in trace record.")
+            trajectory_guard = raw_tg
     return {
         "valid": True,
         "nodes": [s["node"] for s in spans],
@@ -262,11 +610,15 @@ def replay_run_record(record: dict[str, Any]) -> dict[str, Any]:
         "tokens": (total_in, total_out) if has_token_counts else None,
         "can_apply": bool(record.get("can_apply")),
         "compaction_summary": compaction_summary,
+        "token_budget_summary": token_budget_summary,
+        "per_turn_token_budgets": per_turn_token_budgets,
         "ollama_summary": ollama_summary,
         "trial_ledger": trial_ledger,
         "backtracked_trial": backtracked_trial,
         "fault_recovery": fault_recovery,
         "candidate_refinement": candidate_refinement,
+        "verification_gate": verification_gate,
+        "trajectory_guard": trajectory_guard,
     }
 
 
@@ -567,6 +919,8 @@ class AgentRuntime:
         playbook: Any | None = None,
         style_memory_snippet: str = "",
         working_memory_snippet: str = "",
+        trajectory_digest: dict[str, Any] | None = None,
+        style_profile: dict[str, Any] | None = None,
         compactor: Callable[[list[dict[str, Any]]], list[dict[str, Any]]] | None = None,
     ) -> None:
         self.adapter = adapter
@@ -576,6 +930,8 @@ class AgentRuntime:
         self.playbook = playbook
         self.style_memory_snippet = style_memory_snippet.strip()
         self.working_memory_snippet = working_memory_snippet.strip()
+        self.trajectory_digest = validate_trajectory_digest(trajectory_digest)
+        self.style_profile = validate_style_profile(style_profile)
         self.compactor = compactor
 
     def run(
@@ -688,6 +1044,21 @@ class AgentRuntime:
             ctx_dict["session_working_memory"] = self.working_memory_snippet
         if self.style_memory_snippet:
             ctx_dict["user_style_preferences"] = self.style_memory_snippet
+        traj_digest = validate_trajectory_digest(self.trajectory_digest)
+        if traj_digest is not None and not (
+            traj_digest["snapshots_analyzed"] >= 2
+            or traj_digest["risk_level"] != "low"
+            or traj_digest["undo_count"] > 0
+        ):
+            traj_digest = None
+        if traj_digest is not None:
+            ctx_dict["session_edit_trajectory"] = copy.deepcopy(traj_digest)
+        validated_style = validate_style_profile(self.style_profile)
+        active_style_profile = (
+            validated_style
+            if (validated_style is not None and validated_style["sample_count"] >= 2 and validated_style["axes"])
+            else None
+        )
         user_text = json.dumps(ctx_dict, ensure_ascii=False, allow_nan=False)
         images = [("Before this editing round", request.before_preview)] if include_before else []
         images.append(("Current effect", request.current_preview))
@@ -701,15 +1072,23 @@ class AgentRuntime:
                 EditValues.from_dict(cand_ref["candidate_parameters"]),
                 EditValues.from_dict(request.parameters),
             )
+        live_ev = EditValues.from_dict(request.parameters)
         obs_detail: dict[str, Any] = {
             "include_before": include_before,
             "tools": len(self.registry.specs()),
             "is_follow_up": bool(request.follow_up),
             "has_selected_region": getattr(request, "roi", None) is not None,
             "has_candidate_refinement": cand_ref is not None,
+            "has_trajectory_digest": traj_digest is not None,
+            "has_style_profile": active_style_profile is not None,
             "user_presets_count": len(ctx.user_presets),
             "snapshots_count": len(ctx.snapshots),
         }
+        if traj_digest is not None:
+            obs_detail["trajectory_risk"] = traj_digest["risk_level"]
+            obs_detail["trajectory_warnings"] = len(traj_digest.get("warnings") or ())
+        if active_style_profile is not None:
+            obs_detail["style_profile_samples"] = int(active_style_profile["sample_count"])
         if getattr(request, "roi", None) is not None:
             obs_detail["selected_region_box"] = [round(float(v), 4) for v in request.roi]
         if cand_ref is not None:
@@ -746,6 +1125,24 @@ class AgentRuntime:
         mask_coercions = 0
         oscillations_detected = 0
         trial_validation_failures = 0
+        last_turn_failed_tools: list[str] = []
+        unresolved_failed_tools: dict[str, str] = {}
+        succeeded_tools: list[str] = []
+        gate_rejections = 0
+        gate_rejection_reasons: list[str] = []
+        trajectory_guard_triggers = 0
+        style_drift_triggers = 0
+        schema_chars_cache: dict[bool, int] = {}
+
+        def _schema_chars(is_final: bool) -> int:
+            if not is_final:
+                return 0
+            cached = schema_chars_cache.get(True)
+            if cached is None:
+                schema_doc = _ollama_feedback_schema() if protocol == "ollama" else FEEDBACK_SCHEMA
+                cached = len(json.dumps(schema_doc, ensure_ascii=False))
+                schema_chars_cache[True] = cached
+            return cached
 
         for turn in range(1, self.run_budget.max_llm_turns + 1):
             ensure_active()
@@ -766,7 +1163,14 @@ class AgentRuntime:
             turn_out: int | None = None
             turn_start = time.monotonic()
             compaction_info: dict[str, Any] | None = None
+            turn_token_budget: dict[str, Any] | None = None
             retries_used = 0
+            sys_prompt = (
+                RETOUCH_AGENT_INSTRUCTIONS
+                if self.run_budget.retouch_mode == "full_retouch"
+                else AGENT_INSTRUCTIONS
+            )
+            max_out_opt = int(getattr(adapter_cfg, "max_output_tokens", 0) or 0)
             for attempt in range(2):
                 ensure_active()
                 ticket = None
@@ -794,14 +1198,18 @@ class AgentRuntime:
                 try:
                     try:
                         pre_budget = measure_conversation_budget(messages)
+                        pre_payloads = _count_compacted_payloads(messages)
                         call_messages = self.compactor(messages) if self.compactor is not None else messages
                         post_budget = measure_conversation_budget(call_messages)
+                        post_payloads = _count_compacted_payloads(call_messages)
+                        payloads_compacted = max(0, post_payloads - pre_payloads)
                         compaction_info = {
                             "compactor_enabled": self.compactor is not None,
                             "applied": bool(
                                 self.compactor is not None
                                 and (
                                     pre_budget["images"] > post_budget["images"]
+                                    or payloads_compacted > 0
                                     or pre_budget["est_tokens"] > post_budget["est_tokens"]
                                 )
                             ),
@@ -811,11 +1219,16 @@ class AgentRuntime:
                             "before_images": pre_budget["images"],
                             "after_images": post_budget["images"],
                             "images_evicted": max(0, pre_budget["images"] - post_budget["images"]),
+                            "payloads_compacted": payloads_compacted,
                         }
-                        sys_prompt = (
-                            RETOUCH_AGENT_INSTRUCTIONS
-                            if self.run_budget.retouch_mode == "full_retouch"
-                            else AGENT_INSTRUCTIONS
+                        turn_token_budget = estimate_prompt_context_budget(
+                            call_messages,
+                            system_prompt=sys_prompt,
+                            tools=() if force_final else tools,
+                            protocol=protocol or "generic",
+                            output_tokens=max_out_opt,
+                            has_final_schema=force_final,
+                            final_schema_chars=_schema_chars(force_final),
                         )
                         response = self.adapter.step(
                             request,
@@ -872,7 +1285,18 @@ class AgentRuntime:
                     "before_images": cur_budget["images"],
                     "after_images": cur_budget["images"],
                     "images_evicted": 0,
+                    "payloads_compacted": 0,
                 }
+            if turn_token_budget is None:
+                turn_token_budget = estimate_prompt_context_budget(
+                    messages,
+                    system_prompt=sys_prompt,
+                    tools=() if force_final else tools,
+                    protocol=protocol or "generic",
+                    output_tokens=max_out_opt,
+                    has_final_schema=force_final,
+                    final_schema_chars=_schema_chars(force_final),
+                )
             if response is None:
                 turn_diagnostics.append({
                     "turn": turn,
@@ -883,6 +1307,7 @@ class AgentRuntime:
                     "error": aborted_reason[:200],
                     "retries": retries_used,
                     "compaction": compaction_info,
+                    "token_budget": turn_token_budget,
                 })
                 break
 
@@ -896,6 +1321,28 @@ class AgentRuntime:
             resp_diag = getattr(response, "diagnostics", None)
             if not isinstance(resp_diag, dict):
                 resp_diag = {}
+            ol_diag = resp_diag.get("ollama") if isinstance(resp_diag.get("ollama"), dict) else None
+            if protocol == "ollama" and ol_diag is not None and type(ol_diag.get("est_prompt_tokens")) is int:
+                res_out = turn_token_budget["reserved_output_tokens"]
+                if type(ol_diag.get("num_predict")) is int and ol_diag["num_predict"] > 0:
+                    res_out = min(8192, max(512, ol_diag["num_predict"]))
+                turn_token_budget = {
+                    **turn_token_budget,
+                    "system_tokens": int(ol_diag.get("est_system_tokens", turn_token_budget["system_tokens"])),
+                    "text_tokens": int(ol_diag.get("est_text_tokens", turn_token_budget["text_tokens"])),
+                    "image_tokens": int(ol_diag.get("est_image_tokens", turn_token_budget["image_tokens"])),
+                    "tool_schema_tokens": int(ol_diag.get("est_tool_schema_tokens", turn_token_budget["tool_schema_tokens"])),
+                    "format_schema_tokens": int(ol_diag.get("est_format_schema_tokens", turn_token_budget["format_schema_tokens"])),
+                    "reserved_output_tokens": int(res_out),
+                    "overhead_tokens": 1024,
+                    "estimated_prompt_tokens": int(ol_diag["est_prompt_tokens"]),
+                    "estimated_total_tokens": int(ol_diag.get("est_total_tokens", turn_token_budget["estimated_total_tokens"])),
+                    "context_limit": int(ol_diag.get("num_ctx") or turn_token_budget["context_limit"]),
+                    "headroom_tokens": int(ol_diag.get("headroom_tokens", turn_token_budget["headroom_tokens"])),
+                    "overflow_tokens": int(ol_diag.get("overflow_tokens", turn_token_budget["overflow_tokens"])),
+                    "utilization_pct": float(ol_diag.get("utilization_pct", turn_token_budget["utilization_pct"])),
+                    "capped_at_max_ctx": bool(ol_diag.get("capped_at_max_ctx", False)),
+                }
             reason_detail: dict[str, Any] = {}
             if protocol:
                 reason_detail["protocol"] = protocol
@@ -904,10 +1351,17 @@ class AgentRuntime:
                     "applied": compaction_info["applied"],
                     "tokens_saved": compaction_info["tokens_saved"],
                     "images_evicted": compaction_info["images_evicted"],
+                    "payloads_compacted": compaction_info["payloads_compacted"],
                     "after_images": compaction_info["after_images"],
                 }
-            if isinstance(resp_diag.get("ollama"), dict):
-                reason_detail["ollama"] = dict(resp_diag["ollama"])
+            reason_detail["token_budget"] = {
+                "est_prompt_tokens": turn_token_budget["estimated_prompt_tokens"],
+                "image_tokens": turn_token_budget["image_tokens"],
+                "headroom_tokens": turn_token_budget["headroom_tokens"],
+                "utilization_pct": turn_token_budget["utilization_pct"],
+            }
+            if isinstance(ol_diag, dict):
+                reason_detail["ollama"] = dict(ol_diag)
             turn_drifts = resp_diag.get("schema_drift")
             if isinstance(turn_drifts, (list, tuple)) and turn_drifts:
                 clean_drifts = [str(d) for d in turn_drifts if isinstance(d, str) and d]
@@ -928,11 +1382,12 @@ class AgentRuntime:
                     "retries": retries_used,
                     "tool_calls": tool_rows,
                     "compaction": compaction_info,
+                    "token_budget": turn_token_budget,
                 }
                 if type(resp_diag.get("payload_bytes")) is int:
                     entry["payload_bytes"] = resp_diag["payload_bytes"]
-                if isinstance(resp_diag.get("ollama"), dict):
-                    entry["ollama"] = dict(resp_diag["ollama"])
+                if isinstance(ol_diag, dict):
+                    entry["ollama"] = dict(ol_diag)
                 if "schema_drift" in reason_detail:
                     entry["schema_drift"] = list(reason_detail["schema_drift"])
                 return entry
@@ -1081,6 +1536,49 @@ class AgentRuntime:
                                     "preserve the anchor candidate's untouched controls and retry."
                                 )
                                 reflex["instruction"] = f"{reflex.get('instruction', '')} {drift_msg}".strip()
+                        elif (
+                            cand_ref_evs is None
+                            and (traj_digest is not None or active_style_profile is not None)
+                            and ctx.last_trial is not None
+                        ):
+                            t_actions = ctx.last_trial[0]
+                            t_action = tuple(t_actions)
+                            guard_res = evaluate_trial_trajectory_guard(
+                                traj_digest,
+                                live_ev,
+                                _values_after_actions(live_ev, t_action),
+                                style_profile=active_style_profile,
+                                goal=request.goal,
+                                question=getattr(request, "question", ""),
+                            )
+                            result.payload["trajectory_guard"] = guard_res
+                            ref_detail["trajectory_within_guard"] = bool(guard_res["within_guard"])
+                            if not guard_res["within_guard"]:
+                                trajectory_guard_triggers += 1
+                                if guard_res["style_drift_parameters"]:
+                                    style_drift_triggers += 1
+                                needs_repair = True
+                                ref_detail["passed"] = False
+                                ref_detail["needs_repair"] = True
+                                g_reasons = list(reflex.get("reasons") or ())
+                                if (
+                                    guard_res["overcooking_violations"] or guard_res["reversal_violations"]
+                                ) and "trajectory_overcooking" not in g_reasons:
+                                    g_reasons.append("trajectory_overcooking")
+                                if (
+                                    guard_res["style_drift_parameters"]
+                                    and "cross_photo_style_drift" not in g_reasons
+                                ):
+                                    g_reasons.append("cross_photo_style_drift")
+                                reflex["needs_repair"] = True
+                                reflex["reasons"] = g_reasons
+                                ref_detail["reasons"] = g_reasons
+                                guard_notice = " ".join(guard_res.get("notices") or ())[:240]
+                                guard_msg = (
+                                    f"Trajectory/style guard flagged over-cooking or style drift ({guard_notice}); "
+                                    "dial back magnitude, stabilize, or stop cleanly."
+                                )
+                                reflex["instruction"] = f"{reflex.get('instruction', '')} {guard_msg}".strip()
                         add_span("reflect", f"trial_{result.payload.get('trial_index', ctx.trial_count)}_check",
                                  ref_start, "ok" if not needs_repair else "blocked",
                                  detail=ref_detail)
@@ -1148,6 +1646,18 @@ class AgentRuntime:
                     stalled_turns += 1
                 else:
                     stalled_turns = 0
+                last_turn_failed_tools = []
+                for tr_row in turn_tool_rows:
+                    tname = str(tr_row.get("name") or tr_row.get("tool") or "")
+                    if tr_row.get("ok"):
+                        if tname and tname not in succeeded_tools:
+                            succeeded_tools.append(tname)
+                        unresolved_failed_tools.pop(tname, None)
+                    else:
+                        err_code = str(tr_row.get("error") or "tool_error")
+                        if err_code not in ("repeated_tool_call", "no_op") and tname:
+                            last_turn_failed_tools.append(tname)
+                            unresolved_failed_tools[tname] = err_code
                 if (
                     stalled_turns >= 2
                     or (repeated_tool_calls_blocked >= 2 and ctx.trial_ledger.best() is not None)
@@ -1158,10 +1668,78 @@ class AgentRuntime:
                 continue
 
             if response.final_feedback is not None:
+                cand_fb = response.final_feedback
+                cand_plan = cand_fb.agent_plan
+                cand_decision = cand_plan.decision if cand_plan is not None else "recommend"
+                is_edit_proposal = bool(cand_fb.actions) and cand_decision == "recommend"
+                latest_trial_now = ctx.trial_ledger.latest()
+                best_trial_now = ctx.trial_ledger.best()
+                can_gate_retry = (
+                    self.run_budget.verify_before_finalize
+                    and not force_final
+                    and turn < self.run_budget.max_llm_turns
+                    and not forced_final_reason
+                    and gate_rejections < 2
+                    and time.monotonic() < deadline
+                    and (self.session_budget is None or self.session_budget.blocked_reason is None)
+                )
+                gate_block_reason = ""
+                gate_correction = ""
+                if (
+                    can_gate_retry
+                    and is_edit_proposal
+                    and ctx.trial_count == 0
+                    and self.run_budget.max_trial_renders > 0
+                    and render_trial is not None
+                ):
+                    gate_block_reason = "unverified_edit_proposal"
+                    gate_correction = (
+                        "Verification gate blocked premature completion: you proposed edit actions without running "
+                        "'propose_and_preview_trial' to inspect and verify the actual rendered result. "
+                        "Do not claim completion from assumptions alone. Call 'propose_and_preview_trial' with your "
+                        "proposed actions (or diagnostic tools first) so the result is objectively verified before finalizing."
+                    )
+                elif (
+                    can_gate_retry
+                    and is_edit_proposal
+                    and ctx.trial_count < self.run_budget.max_trial_renders
+                    and (
+                        bool(last_turn_failed_tools)
+                        or (latest_trial_now is not None and not latest_trial_now.can_apply and best_trial_now is None)
+                    )
+                ):
+                    gate_block_reason = "unrepaired_failure"
+                    failed_str = ", ".join(last_turn_failed_tools) if last_turn_failed_tools else "propose_and_preview_trial (blocked)"
+                    gate_correction = (
+                        f"Verification gate blocked premature completion: a prior step failed or was blocked ({failed_str}) "
+                        "and no verified passing candidate exists yet. Analyze the cause and call a tool to repair and "
+                        "re-verify your edit within the remaining turn budget instead of skipping or claiming success."
+                    )
+                if gate_block_reason:
+                    gate_rejections += 1
+                    gate_rejection_reasons.append(gate_block_reason)
+                    add_span(
+                        "reflect",
+                        "verification_gate",
+                        turn_start,
+                        "blocked",
+                        in_tok=turn_in,
+                        out_tok=turn_out,
+                        detail={
+                            "reason": gate_block_reason,
+                            "turn": turn,
+                            "failed_tools": list(last_turn_failed_tools),
+                        },
+                    )
+                    turn_diagnostics.append(_build_turn_entry("verification_blocked", []))
+                    messages.append(response.raw_assistant_message)
+                    messages.append({"role": "user", "text": gate_correction})
+                    last_turn_failed_tools = []
+                    continue
                 add_span("reason", f"turn_{turn}_final", turn_start, "ok",
                          in_tok=turn_in, out_tok=turn_out, detail=reason_detail)
                 turn_diagnostics.append(_build_turn_entry("final", []))
-                final_feedback = response.final_feedback
+                final_feedback = cand_fb
                 break
 
             # Unstructured intermediate text (e.g. model forgot schema); ask strictly on next turn.
@@ -1204,6 +1782,23 @@ class AgentRuntime:
                 candidate_style_drift(s_id, r_base, r_anchor, values_after_action(l_ev, cand.actions[0]))["within_scope"]
             )
 
+        def _candidate_within_trajectory_guard(cand: TrialCandidate | None) -> bool:
+            if cand_ref_evs is not None or (traj_digest is None and active_style_profile is None):
+                return True
+            if cand is None or not cand.actions:
+                return False
+            act = tuple(cand.actions)
+            return bool(
+                evaluate_trial_trajectory_guard(
+                    traj_digest,
+                    live_ev,
+                    _values_after_actions(live_ev, act),
+                    style_profile=active_style_profile,
+                    goal=request.goal,
+                    question=getattr(request, "question", ""),
+                )["within_guard"]
+            )
+
         def _select_best_candidate() -> TrialCandidate | None:
             if cand_ref_evs is not None:
                 in_scope = [
@@ -1212,6 +1807,13 @@ class AgentRuntime:
                 ]
                 if in_scope:
                     return max(in_scope, key=lambda c: (float(c.score.total), int(c.trial_index)))
+            elif traj_digest is not None or active_style_profile is not None:
+                in_guard = [
+                    c for c in ctx.trial_ledger.candidates
+                    if c.can_apply and c.actions and _candidate_within_trajectory_guard(c)
+                ]
+                if in_guard:
+                    return max(in_guard, key=lambda c: (round(float(c.score.total), 2), int(c.trial_index)))
             return ctx.trial_ledger.best()
 
         backtracked_info: dict[str, Any] | None = None
@@ -1397,17 +1999,32 @@ class AgentRuntime:
                         )
                         allow_backtrack = final_failed or score_regressed
                         if cand_ref_evs is not None and allow_backtrack and not final_failed:
-                            steer_id, ref_base, ref_anchor, live_ev = cand_ref_evs
+                            steer_id, ref_base, ref_anchor, live_ev_ref = cand_ref_evs
                             cur_act = final_feedback.actions[0] if len(final_feedback.actions) == 1 else None
                             best_act = best_cand.actions[0] if len(best_cand.actions) == 1 else None
                             cur_ok = candidate_style_drift(
-                                steer_id, ref_base, ref_anchor, values_after_action(live_ev, cur_act)
+                                steer_id, ref_base, ref_anchor, values_after_action(live_ev_ref, cur_act)
                             )["within_scope"]
                             best_ok = candidate_style_drift(
-                                steer_id, ref_base, ref_anchor, values_after_action(live_ev, best_act)
+                                steer_id, ref_base, ref_anchor, values_after_action(live_ev_ref, best_act)
                             )["within_scope"]
                             if cur_ok and not best_ok:
                                 allow_backtrack = False
+                        elif cand_ref_evs is None and (traj_digest is not None or active_style_profile is not None) and not final_failed:
+                            cur_act = tuple(final_feedback.actions)
+                            cur_guard_ok = evaluate_trial_trajectory_guard(
+                                traj_digest,
+                                live_ev,
+                                _values_after_actions(live_ev, cur_act),
+                                style_profile=active_style_profile,
+                                goal=request.goal,
+                                question=getattr(request, "question", ""),
+                            )["within_guard"]
+                            best_guard_ok = _candidate_within_trajectory_guard(best_cand)
+                            if cur_guard_ok and not best_guard_ok:
+                                allow_backtrack = False
+                            elif (not cur_guard_ok) and best_guard_ok:
+                                allow_backtrack = True
                         if allow_backtrack:
                             from_idx = (
                                 matched_trial_idx
@@ -1497,19 +2114,104 @@ class AgentRuntime:
                 "magnitude_violations": list(drift_res["magnitude_violations"]),
             }
 
+        verified_items: list[str] = []
+        inferred_items: list[str] = []
+        unverified_items: list[str] = []
+        for tname in succeeded_tools:
+            if tname == "propose_and_preview_trial":
+                continue
+            verified_items.append(f"Tool '{tname}' executed and returned objective data.")
+        rep = final_feedback.agent_report
+        best_final = ctx.trial_ledger.best()
+        if rep is not None and rep.trial_preview is not None:
+            if rep.can_apply:
+                score_txt = f" (score {best_final.score.total:.1f}/100)" if best_final is not None else ""
+                verified_items.append(
+                    f"Trial render passed objective verification checks{score_txt}."
+                )
+            else:
+                unverified_items.append(
+                    "Trial render did not pass objective verification checks and requires review before applying."
+                )
+        elif final_feedback.actions:
+            unverified_items.append(
+                "Proposed edit actions were not visually verified with a trial render."
+            )
+        for tname, err_code in unresolved_failed_tools.items():
+            unverified_items.append(f"Tool '{tname}' failed ({err_code}) without a subsequent verified retry.")
+        if final_feedback.agent_plan is not None:
+            for finding in final_feedback.agent_plan.findings[:4]:
+                inferred_items.append(f"{finding.region}: {finding.observation} ({finding.confidence})")
+            if final_feedback.agent_plan.uncertainty:
+                unverified_items.append(final_feedback.agent_plan.uncertainty)
+        elif final_feedback.evidence:
+            for ev_line in final_feedback.evidence[:4]:
+                inferred_items.append(str(ev_line))
+        evidence_breakdown = {
+            "verified": tuple(verified_items),
+            "inferred": tuple(inferred_items),
+            "unverified": tuple(unverified_items),
+        }
+        verification_gate_summary = {
+            "turn_policy": self.run_budget.turn_policy,
+            "max_llm_turns": int(self.run_budget.max_llm_turns),
+            "turns_used": int(turns_used),
+            "gate_rejections": int(gate_rejections),
+            "gate_rejection_reasons": list(gate_rejection_reasons),
+            "verified_count": len(verified_items),
+            "inferred_count": len(inferred_items),
+            "unverified_count": len(unverified_items),
+        }
+
+        trajectory_guard_diag: dict[str, Any] | None = None
+        if cand_ref_evs is None and (traj_digest is not None or active_style_profile is not None):
+            tg_policy_blocked = bool(final_feedback.action_notice) or (
+                final_feedback.agent_plan is not None and final_feedback.agent_plan.decision != "recommend"
+            )
+            tg_fin_action = (
+                tuple(final_feedback.actions) if not tg_policy_blocked else ()
+            )
+            fin_guard = evaluate_trial_trajectory_guard(
+                traj_digest,
+                live_ev,
+                _values_after_actions(live_ev, tg_fin_action),
+                style_profile=active_style_profile,
+                goal=request.goal,
+                question=getattr(request, "question", ""),
+            )
+            trajectory_guard_diag = {
+                "trajectory_active": traj_digest is not None,
+                "style_profile_active": active_style_profile is not None,
+                "snapshots_analyzed": int(traj_digest["snapshots_analyzed"]) if traj_digest is not None else 0,
+                "style_profile_samples": int(active_style_profile["sample_count"]) if active_style_profile is not None else 0,
+                "trajectory_risk": str(fin_guard["risk_level"]),
+                "guard_triggers": int(trajectory_guard_triggers),
+                "style_drift_triggers": int(style_drift_triggers),
+                "final_within_guard": bool(fin_guard["within_guard"]),
+                "overcooking_violations": list(fin_guard["overcooking_violations"])[:8],
+                "reversal_violations": list(fin_guard["reversal_violations"])[:8],
+                "style_drift_parameters": list(fin_guard["style_drift_parameters"])[:8],
+            }
+
         finalize_detail: dict[str, Any] = {
             "can_apply": bool(final_feedback.agent_report and final_feedback.agent_report.can_apply),
             "trial_candidates": len(final_feedback.trial_candidates),
             "backtracked": backtracked_info is not None,
+            "turn_policy": self.run_budget.turn_policy,
+            "gate_rejections": int(gate_rejections),
         }
         if cand_ref_diag is not None:
             finalize_detail["candidate_steer_id"] = cand_ref_diag["steer_id"]
             finalize_detail["candidate_refinement_within_scope"] = cand_ref_diag["within_scope"]
+        if trajectory_guard_diag is not None:
+            finalize_detail["trajectory_within_guard"] = trajectory_guard_diag["final_within_guard"]
+            finalize_detail["trajectory_guard_triggers"] = trajectory_guard_diag["guard_triggers"]
         add_span("finalize", "ready_for_user", fin_start, "ok", detail=finalize_detail)
         final_feedback = replace(
             final_feedback,
             agent_trace=tuple(spans),
             inspected_crops=tuple(ctx.inspected_crops),
+            evidence_breakdown=evidence_breakdown,
         )
         fault_recovery_summary = {
             "schema_drifts_recovered": schema_drifts_recovered,
@@ -1538,5 +2240,7 @@ class AgentRuntime:
             backtracked_trial=backtracked_info,
             fault_recovery=fault_recovery_summary,
             candidate_refinement=cand_ref_diag,
+            verification_gate=verification_gate_summary,
+            trajectory_guard=trajectory_guard_diag,
             forbidden_literals=forbidden_trace_literals(state, request),
         )

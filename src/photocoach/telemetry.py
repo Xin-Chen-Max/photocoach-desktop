@@ -170,9 +170,23 @@ _COMPACTION_SUMMARY_INT_KEYS = (
     "turns_compacted",
     "total_tokens_saved",
     "total_images_evicted",
+    "total_payloads_compacted",
     "max_images_before_compaction",
     "max_images_after_compaction",
     "max_est_tokens_after_compaction",
+)
+_TOKEN_BUDGET_SUMMARY_INT_KEYS = (
+    "turns_measured",
+    "peak_estimated_prompt_tokens",
+    "peak_estimated_total_tokens",
+    "peak_text_tokens",
+    "peak_image_tokens",
+    "peak_tool_schema_tokens",
+    "peak_format_schema_tokens",
+    "max_context_limit",
+    "min_headroom_tokens",
+    "max_overflow_tokens",
+    "capped_turns",
 )
 _OLLAMA_SUMMARY_INT_KEYS = (
     "max_num_ctx",
@@ -182,11 +196,15 @@ _OLLAMA_SUMMARY_INT_KEYS = (
     "prose_turns",
     "thinking_turns",
     "aborted_turns",
+    "ctx_step_ups",
+    "capped_turns",
+    "min_headroom_tokens",
 )
 _OLLAMA_SUMMARY_FLOAT_KEYS = (
     "total_eval_ms",
     "total_load_ms",
     "total_prompt_eval_ms",
+    "max_utilization_pct",
 )
 _FAULT_RECOVERY_INT_KEYS = (
     "schema_drifts_recovered",
@@ -202,12 +220,39 @@ _TURN_COMPACTION_INT_KEYS = (
     "before_images",
     "after_images",
     "images_evicted",
+    "payloads_compacted",
+)
+_TURN_TOKEN_BUDGET_INT_KEYS = (
+    "system_tokens",
+    "text_tokens",
+    "image_tokens",
+    "tool_schema_tokens",
+    "format_schema_tokens",
+    "reserved_output_tokens",
+    "overhead_tokens",
+    "estimated_prompt_tokens",
+    "estimated_total_tokens",
+    "image_count",
+    "tool_image_count",
+    "context_limit",
+    "headroom_tokens",
+    "overflow_tokens",
 )
 _TURN_OLLAMA_INT_KEYS = (
     "num_ctx",
     "num_predict",
     "payload_images",
     "thinking_chars",
+    "est_system_tokens",
+    "est_text_tokens",
+    "est_image_tokens",
+    "est_tool_schema_tokens",
+    "est_format_schema_tokens",
+    "est_prompt_tokens",
+    "est_total_tokens",
+    "headroom_tokens",
+    "overflow_tokens",
+    "ctx_step_index",
 )
 _TURN_OLLAMA_FLOAT_KEYS = (
     "total_duration_ms",
@@ -215,6 +260,7 @@ _TURN_OLLAMA_FLOAT_KEYS = (
     "prompt_eval_duration_ms",
     "eval_duration_ms",
     "eval_tok_per_sec",
+    "utilization_pct",
 )
 
 
@@ -348,11 +394,21 @@ def _sanitize_per_turn_diagnostics(raw_turns: Any) -> list[dict[str, Any]]:
         )
         if comp is not None:
             entry["compaction"] = comp
+        tb = _allowlist_dict(
+            item.get("token_budget"),
+            int_keys=_TURN_TOKEN_BUDGET_INT_KEYS,
+            float_keys=("utilization_pct",),
+            bool_keys=("capped_at_max_ctx",),
+        )
+        if tb is not None:
+            if "utilization_pct" in tb:
+                tb["utilization_pct"] = min(999.9, tb["utilization_pct"])
+            entry["token_budget"] = tb
         ol = _allowlist_dict(
             item.get("ollama"),
             int_keys=_TURN_OLLAMA_INT_KEYS,
             float_keys=_TURN_OLLAMA_FLOAT_KEYS,
-            bool_keys=("think_disabled", "thinking_present"),
+            bool_keys=("think_disabled", "thinking_present", "capped_at_max_ctx"),
             str_keys=("done_reason",),
         )
         if ol is not None:
@@ -369,16 +425,27 @@ def summarize_trace_diagnostics(record: dict[str, Any]) -> dict[str, Any]:
     if diag is not None:
         raw_per_turn = diag.get("per_turn")
         raw_compaction = diag.get("compaction_summary")
+        raw_tb = diag.get("token_budget_summary")
         raw_ollama = diag.get("ollama_summary")
         raw_fault = diag.get("fault_recovery")
+        raw_tg = diag.get("trajectory_guard")
     else:
         raw_per_turn = record.get("per_turn")
         raw_compaction = record.get("compaction")
+        raw_tb = record.get("token_budget")
         raw_ollama = record.get("ollama")
         raw_fault = record.get("fault_recovery")
+        raw_tg = record.get("trajectory_guard")
 
     per_turn = _sanitize_per_turn_diagnostics(raw_per_turn)
     compaction = _allowlist_dict(raw_compaction, int_keys=_COMPACTION_SUMMARY_INT_KEYS)
+    token_budget = _allowlist_dict(
+        raw_tb,
+        int_keys=_TOKEN_BUDGET_SUMMARY_INT_KEYS,
+        float_keys=("max_utilization_pct",),
+    )
+    if token_budget is not None and "max_utilization_pct" in token_budget:
+        token_budget["max_utilization_pct"] = min(999.9, token_budget["max_utilization_pct"])
     ollama = _allowlist_dict(
         raw_ollama,
         int_keys=_OLLAMA_SUMMARY_INT_KEYS,
@@ -397,6 +464,23 @@ def summarize_trace_diagnostics(record: dict[str, Any]) -> dict[str, Any]:
                 for k in raw_kinds[:8]
                 if isinstance(k, str) and k.strip()
             ]
+    trajectory_guard = _allowlist_dict(
+        raw_tg,
+        int_keys=("snapshots_analyzed", "style_profile_samples", "guard_triggers", "style_drift_triggers"),
+        bool_keys=("trajectory_active", "style_profile_active", "final_within_guard"),
+        str_keys=("trajectory_risk",),
+    )
+    if trajectory_guard is not None and isinstance(raw_tg, dict):
+        risk = str(trajectory_guard.get("trajectory_risk") or "")
+        trajectory_guard["trajectory_risk"] = risk if risk in ("low", "moderate", "high") else "low"
+        for lkey in ("overcooking_violations", "reversal_violations", "style_drift_parameters"):
+            raw_list = raw_tg.get(lkey)
+            if isinstance(raw_list, (list, tuple)):
+                trajectory_guard[lkey] = [
+                    _clean_bounded_str(item, 64)
+                    for item in raw_list[:8]
+                    if isinstance(item, str) and item.strip()
+                ]
     summary = {
         "run_id": _clean_bounded_str(record.get("run_id"), 64),
         "protocol": _clean_bounded_str(record.get("protocol"), 32),
@@ -411,8 +495,10 @@ def summarize_trace_diagnostics(record: dict[str, Any]) -> dict[str, Any]:
         "can_apply": _safe_bool(record.get("can_apply")),
         "per_turn_count": len(per_turn),
         "compaction": compaction,
+        "token_budget": token_budget,
         "ollama": ollama,
         "fault_recovery": fault_recovery,
+        "trajectory_guard": trajectory_guard,
         "per_turn": per_turn,
     }
     sanitized = sanitize_trace_value(summary)
@@ -559,6 +645,7 @@ def _status_label(status: str, zh: bool) -> str:
         "tool_calls": ("tools", "工具调用"),
         "final": ("final", "最终建议"),
         "prose": ("prose retry", "纯文本重试"),
+        "verification_blocked": ("verification blocked", "校验拦截"),
         "aborted": ("aborted", "提前中止"),
     }
     pair = labels.get(status)
@@ -629,11 +716,14 @@ def _format_run_lines(summary: dict[str, Any], index: int, *, zh: bool) -> tuple
         turns_c = comp.get("turns_compacted", 0)
         tok_saved = comp.get("total_tokens_saved", 0)
         imgs_evicted = comp.get("total_images_evicted", 0)
+        payloads_c = comp.get("total_payloads_compacted", 0)
         max_b = comp.get("max_images_before_compaction")
         max_a = comp.get("max_images_after_compaction")
         max_est = comp.get("max_est_tokens_after_compaction")
         if zh:
             comp_str = f"上下文压缩：{turns_c} 轮触发 · 节省约 {tok_saved} tokens · 清理 {imgs_evicted} 张图"
+            if payloads_c:
+                comp_str += f" · 摘要 {payloads_c} 条负载"
             if max_b is not None and max_a is not None:
                 comp_str += f"（图像峰值 {max_b} → {max_a}" + (f"，最高约 {max_est} tokens" if max_est is not None else "") + "）"
         else:
@@ -641,15 +731,63 @@ def _format_run_lines(summary: dict[str, Any], index: int, *, zh: bool) -> tuple
                 f"Compaction: {_plural(turns_c, 'compacted turn')} · saved {tok_saved} est. tokens · "
                 f"evicted {_plural(imgs_evicted, 'image')}"
             )
+            if payloads_c:
+                comp_str += f" · summarized {_plural(payloads_c, 'payload')}"
             if max_b is not None and max_a is not None:
                 comp_str += f" (peak images {max_b} -> {max_a}" + (f", max {max_est} est. tokens" if max_est is not None else "") + ")"
         lines.append(comp_str)
+
+    tb_sum = summary.get("token_budget")
+    if isinstance(tb_sum, dict) and tb_sum:
+        tb_parts: list[str] = []
+        peak_tot = tb_sum.get("peak_estimated_total_tokens")
+        max_lim = tb_sum.get("max_context_limit")
+        max_util = tb_sum.get("max_utilization_pct")
+        if peak_tot is not None and max_lim is not None:
+            util_txt = (
+                f" · 最高占用 {max_util:.1f}%"
+                if zh
+                else f" · max util {max_util:.1f}%"
+            ) if max_util is not None else ""
+            tb_parts.append(
+                f"峰值 {peak_tot}/{max_lim} tokens{util_txt}"
+                if zh
+                else f"peak {peak_tot}/{max_lim} est. tokens{util_txt}"
+            )
+        p_txt = tb_sum.get("peak_text_tokens")
+        p_img = tb_sum.get("peak_image_tokens")
+        p_tool = tb_sum.get("peak_tool_schema_tokens")
+        p_fmt = tb_sum.get("peak_format_schema_tokens")
+        split_bits: list[str] = []
+        if p_txt is not None:
+            split_bits.append(f"{'文本' if zh else 'text'} {p_txt}")
+        if p_img is not None:
+            split_bits.append(f"{'图像' if zh else 'img'} {p_img}")
+        if p_tool:
+            split_bits.append(f"{'工具' if zh else 'tools'} {p_tool}")
+        if p_fmt:
+            split_bits.append(f"{'格式' if zh else 'schema'} {p_fmt}")
+        if split_bits:
+            tb_parts.append("/".join(split_bits))
+        min_hr = tb_sum.get("min_headroom_tokens")
+        if min_hr is not None:
+            tb_parts.append(f"{'最小余量' if zh else 'min headroom'}={min_hr}")
+        if tb_sum.get("capped_turns"):
+            tb_parts.append(f"{'触及上限轮次' if zh else 'capped turns'}={tb_sum['capped_turns']}")
+        if tb_parts:
+            lines.append(("上下文预算：" if zh else "Context budget: ") + " · ".join(tb_parts))
 
     ollama = summary.get("ollama")
     if isinstance(ollama, dict) and ollama:
         parts: list[str] = []
         if "max_num_ctx" in ollama:
             parts.append(f"max num_ctx={ollama['max_num_ctx']}")
+        if "ctx_step_ups" in ollama and ollama["ctx_step_ups"]:
+            parts.append(f"{'扩容轮次' if zh else 'step-ups'}={ollama['ctx_step_ups']}")
+        if "min_headroom_tokens" in ollama and not (
+            isinstance(tb_sum, dict) and tb_sum.get("min_headroom_tokens") is not None
+        ):
+            parts.append(f"{'最小余量' if zh else 'min headroom'}={ollama['min_headroom_tokens']}")
         if "thinking_turns" in ollama:
             parts.append(f"{'推理轮次' if zh else 'thinking turns'}={ollama['thinking_turns']}")
         if "total_tool_calls" in ollama or "blocked_tool_calls" in ollama:
@@ -689,6 +827,29 @@ def _format_run_lines(summary: dict[str, Any], index: int, *, zh: bool) -> tuple
             fr_parts.append(f"{'强制收敛' if zh else 'forced final'}={reason_disp}")
         if fr_parts:
             lines.append(("容错自愈：" if zh else "Fault recovery: ") + " · ".join(fr_parts))
+
+    tg = summary.get("trajectory_guard")
+    if isinstance(tg, dict) and tg:
+        tg_parts: list[str] = []
+        risk = str(tg.get("trajectory_risk") or "low")
+        risk_zh = {"low": "低", "moderate": "中", "high": "高"}.get(risk, risk)
+        if tg.get("trajectory_active"):
+            snaps = int(tg.get("snapshots_analyzed") or 0)
+            tg_parts.append(f"风险={risk_zh}(快照 {snaps})" if zh else f"risk={risk} ({snaps} snapshots)")
+        if tg.get("style_profile_active"):
+            s_cnt = int(tg.get("style_profile_samples") or 0)
+            tg_parts.append(f"风格基线={s_cnt}次" if zh else f"style={s_cnt} edits")
+        triggers = int(tg.get("guard_triggers") or 0)
+        if triggers > 0:
+            tg_parts.append(f"拦截={triggers}" if zh else f"triggers={triggers}")
+        within = tg.get("final_within_guard")
+        if within is not None:
+            tg_parts.append(("最终合规" if within else "仍含偏移") if zh else ("final=ok" if within else "final=flagged"))
+        viols = list(tg.get("overcooking_violations") or ()) + list(tg.get("reversal_violations") or ()) + list(tg.get("style_drift_parameters") or ())
+        if viols:
+            tg_parts.append(", ".join(str(v) for v in viols[:4]))
+        if tg_parts:
+            lines.append(("轨迹与风格防漂移：" if zh else "Trajectory guard: ") + " · ".join(tg_parts))
 
     per_turn = summary.get("per_turn") or []
     if not per_turn:
@@ -734,9 +895,31 @@ def _format_run_lines(summary: dict[str, Any], index: int, *, zh: bool) -> tuple
 
         t_comp = t.get("compaction")
         if isinstance(t_comp, dict) and t_comp.get("applied"):
-            t_parts.append(
-                f"{'压缩' if zh else 'compacted'} -{t_comp.get('tokens_saved', 0)}tok/-{t_comp.get('images_evicted', 0)}img"
+            p_bit = (
+                f"/-{t_comp.get('payloads_compacted', 0)}pay"
+                if t_comp.get("payloads_compacted")
+                else ""
             )
+            t_parts.append(
+                f"{'压缩' if zh else 'compacted'} -{t_comp.get('tokens_saved', 0)}tok/-{t_comp.get('images_evicted', 0)}img{p_bit}"
+            )
+
+        t_tb = t.get("token_budget")
+        if isinstance(t_tb, dict) and t_tb:
+            tb_bits: list[str] = []
+            txt_sum = (t_tb.get("system_tokens") or 0) + (t_tb.get("text_tokens") or 0)
+            if "system_tokens" in t_tb or "text_tokens" in t_tb:
+                tb_bits.append(f"{'文本' if zh else 'txt'}={txt_sum}")
+            if "image_tokens" in t_tb:
+                tb_bits.append(f"{'图像' if zh else 'img'}={t_tb['image_tokens']}")
+            if t_tb.get("tool_schema_tokens"):
+                tb_bits.append(f"{'工具' if zh else 'tools'}={t_tb['tool_schema_tokens']}")
+            elif t_tb.get("format_schema_tokens"):
+                tb_bits.append(f"{'格式' if zh else 'schema'}={t_tb['format_schema_tokens']}")
+            if "headroom_tokens" in t_tb:
+                tb_bits.append(f"{'余量' if zh else 'headroom'}={t_tb['headroom_tokens']}")
+            if tb_bits:
+                t_parts.append(("预算(" if zh else "budget(") + ", ".join(tb_bits) + ")")
 
         t_ol = t.get("ollama")
         if isinstance(t_ol, dict) and t_ol:
@@ -826,7 +1009,7 @@ def format_run_diagnostics_html(records: Iterable[dict[str, Any]], *, zh: bool =
                 )
             elif line.startswith(("Aborted:", "中止原因：")):
                 row_html.append(f'<p style="margin:2px 0; color:#f08b8b;">{escape(line, quote=True)}</p>')
-            elif line.startswith(("Compaction:", "上下文压缩：", "Ollama summary:", "Ollama 汇总：")):
+            elif line.startswith(("Compaction:", "上下文压缩：", "Context budget:", "上下文预算：", "Ollama summary:", "Ollama 汇总：", "Trajectory guard:", "轨迹与风格防漂移：")):
                 row_html.append(f'<p style="margin:2px 0; color:#9fc6ff;">{escape(line, quote=True)}</p>')
             else:
                 row_html.append(f'<p style="margin:2px 0; color:#dcdcdc;">{escape(line, quote=True)}</p>')
@@ -870,7 +1053,7 @@ def export_otel_spans(
             span_attrs: dict[str, Any] = {
                 "agent.node": safe_node,
                 "agent.status": safe_status,
-                "agent.duration_ms": float(getattr(span, "duration_ms", 0.0)),
+                "agent.duration_ms": _safe_opt_float(getattr(span, "duration_ms", 0.0)) or 0.0,
             }
             if getattr(span, "input_tokens", None) is not None:
                 span_attrs["llm.input_tokens"] = int(span.input_tokens)
@@ -889,10 +1072,16 @@ def export_otel_spans(
                             span_attrs[f"ollama.{key}"] = val
                 comp = detail.get("compaction")
                 if isinstance(comp, dict):
-                    for key in ("tokens_saved", "images_evicted"):
+                    for key in ("tokens_saved", "images_evicted", "payloads_compacted"):
                         val = comp.get(key)
-                        if isinstance(val, (int, float, bool)):
+                        if isinstance(val, (int, float)) and not isinstance(val, bool):
                             span_attrs[f"compaction.{key}"] = val
+                tb = detail.get("token_budget")
+                if isinstance(tb, dict):
+                    for key in ("est_prompt_tokens", "image_tokens", "headroom_tokens", "utilization_pct"):
+                        val = tb.get(key)
+                        if isinstance(val, (int, float)) and not isinstance(val, bool):
+                            span_attrs[f"budget.{key}"] = val
             with tracer.start_as_current_span(
                 f"photocoach.agent.{safe_node or 'step'}.{safe_name or 'op'}",
                 attributes=span_attrs,

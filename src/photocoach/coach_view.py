@@ -5,7 +5,7 @@ from typing import Any
 
 from PySide6.QtCore import Qt, Signal, QTimer, QPointF, QRectF
 from PySide6.QtGui import QTextOption, QColorSpace, QImage, QPixmap, QPainter, QPen, QColor, QFontMetrics
-from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QDialog, QDialogButtonBox, QFrame, QHBoxLayout,
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFrame, QHBoxLayout,
                               QLabel, QPushButton, QScrollArea, QSizePolicy, QSplitter, QStyle, QStyleOptionButton,
                               QTextBrowser, QVBoxLayout, QWidget, QPlainTextEdit, QMenu, QToolButton)
 
@@ -1167,6 +1167,19 @@ class CoachOutput(QTextBrowser):
             lines.append("Uncertainty: " + plan.uncertainty)
         if feedback.agent_report:
             lines.extend(feedback.agent_report.lines(self._lang == "zh"))
+        breakdown = getattr(feedback, "evidence_breakdown", None)
+        if isinstance(breakdown, dict):
+            zh = self._lang == "zh"
+            for key, en_h, zh_h in (
+                ("verified", "VERIFIED RESULTS", "已验证结果"),
+                ("inferred", "MODEL INFERENCES", "模型推断"),
+                ("unverified", "UNVERIFIED ASSUMPTIONS", "未验证假设"),
+            ):
+                items = breakdown.get(key) or ()
+                if items:
+                    lines.append("")
+                    lines.append(zh_h if zh else en_h)
+                    lines.extend(f"- {_display_text(str(it))}" for it in items)
         return "\n".join(lines)
 
     def _render_feedback(self):
@@ -1237,6 +1250,23 @@ class CoachOutput(QTextBrowser):
                 details += f'<p>{label("Uncertainty", "不确定性")}: {_body(feedback.agent_plan.uncertainty)}</p>'
             if feedback.agent_report:
                 details += f'<p>{_text(" → ".join(feedback.agent_report.trace))}</p>'
+            breakdown = getattr(feedback, "evidence_breakdown", None)
+            if isinstance(breakdown, dict):
+                sections = []
+                for key, en_h, zh_h, col in (
+                    ("verified", "Verified results", "已验证结果", "#8fd4a4"),
+                    ("inferred", "Model inferences", "模型推断", "#9fc6ff"),
+                    ("unverified", "Unverified assumptions", "未验证假设", "#e2b872"),
+                ):
+                    items = breakdown.get(key) or ()
+                    if items:
+                        lis = "".join(f'<li>{_body(str(it))}</li>' for it in items)
+                        sections.append(
+                            f'<p style="color:{col};margin-bottom:2px;"><b>{label(en_h, zh_h)}</b></p>'
+                            f'<ul style="margin-top:0;margin-bottom:6px;padding-left:18px;color:#cccccc;">{lis}</ul>'
+                        )
+                if sections:
+                    details += "".join(sections)
             if getattr(feedback, "agent_trace", ()):
                 trace_items = []
                 for span in feedback.agent_trace:
@@ -1613,6 +1643,7 @@ class CoachResponsePanel(QWidget):
     applySubsetRequested = Signal(int, tuple, bool)
     trialSubsetPreviewRequested = Signal(tuple)
     trialSubsetPreviewCancelled = Signal()
+    trialBeforeSourceRequested = Signal(str)
     refineRequested = Signal(str, object)
     refineDriftEvaluated = Signal(str)
 
@@ -1635,6 +1666,10 @@ class CoachResponsePanel(QWidget):
         self._subset_preview_cache: dict[tuple[Any, ...], object] = {}
         self._subset_preview_pending_ids: tuple[str, ...] | None = None
         self._subset_preview_error: str = ""
+        self._trial_before_source_id: str = "current"
+        self._trial_before_ref_cache: dict[str, tuple[Any, dict[str, Any]]] = {}
+        self._trial_before_ref_pending: str | None = None
+        self._trial_before_ref_error: str = ""
         self._trial_splitter_sized_for = None
         # Pending candidate steer: {"steer", "base", "anchor", "headers"}; never sends anything itself.
         self._pending_refine: dict[str, Any] | None = None
@@ -1865,6 +1900,19 @@ class CoachResponsePanel(QWidget):
         self.trial_hold_toggle.hide()
         top_bar.addWidget(self.trial_hold_toggle)
 
+        self.trial_before_source = QComboBox(self.trial)
+        self.trial_before_source.setObjectName("trialBeforeSource")
+        self.trial_before_source.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.trial_before_source.setMinimumContentsLength(3)
+        self.trial_before_source.setMinimumWidth(0)
+        self.trial_before_source.setMaximumWidth(210)
+        self.trial_before_source.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.trial_before_source.addItem("Current edit", "current")
+        self.trial_before_source.addItem("Camera as-shot (embedded JPEG)", "camera_as_shot")
+        self.trial_before_source.addItem("RAW initial development", "raw_baseline")
+        self.trial_before_source.currentIndexChanged.connect(self._on_trial_before_source_changed)
+        top_bar.addWidget(self.trial_before_source, 1)
+
         top_bar.addStretch()
 
         self._trial_zoom_group = QButtonGroup(self.trial)
@@ -1879,6 +1927,12 @@ class CoachResponsePanel(QWidget):
             top_bar.addWidget(zbtn)
             self.trial_zoom_buttons[factor] = zbtn
         trial_layout.addLayout(top_bar)
+
+        self.trial_before_note = ElidedLabel()
+        self.trial_before_note.setProperty("secondary", True)
+        self.trial_before_note.setStyleSheet("color:#d9b36c; font-size:12px;")
+        self.trial_before_note.hide()
+        trial_layout.addWidget(self.trial_before_note)
 
         self.trial_candidate_bar = QWidget(self.trial)
         self.trial_candidate_bar.setObjectName("trialCandidateBar")
@@ -2267,6 +2321,7 @@ class CoachResponsePanel(QWidget):
                 self.trial_mode_buttons["hold"],
                 self.trial_mode_buttons["side_by_side"],
                 self.trial_hold_toggle,
+                self.trial_before_source,
                 self.trial_zoom_buttons[1.0],
                 self.trial_zoom_buttons[2.0],
                 self.trial_zoom_buttons[3.0],
@@ -2444,6 +2499,17 @@ class CoachResponsePanel(QWidget):
         self._subset_preview_cache.clear()
         self._subset_preview_pending_ids = None
         self._subset_preview_error = ""
+        self._trial_before_source_id = "current"
+        self._trial_before_ref_cache.clear()
+        self._trial_before_ref_pending = None
+        self._trial_before_ref_error = ""
+        if hasattr(self, "trial_before_source"):
+            self.trial_before_source.blockSignals(True)
+            self.trial_before_source.setCurrentIndex(0)
+            self.trial_before_source.blockSignals(False)
+        if hasattr(self, "trial_before_note"):
+            self.trial_before_note.setText("")
+            self.trial_before_note.hide()
         self._trial_splitter_sized_for = None
         self._selected_ids_by_trial.clear()
         self.trialSubsetPreviewCancelled.emit()
@@ -2698,6 +2764,19 @@ class CoachResponsePanel(QWidget):
         for factor, zbtn in self.trial_zoom_buttons.items():
             zname = zbtn.text()
             zbtn.setAccessibleName(f"试调对比缩放 {zname}" if zh else f"Trial comparison zoom {zname}")
+        if hasattr(self, "trial_before_label"):
+            self.trial_before_label.setText("对比基准" if zh else "Before")
+        if hasattr(self, "trial_before_source"):
+            self.trial_before_source.setAccessibleName("试调对比基准参考源" if zh else "Trial comparison before reference")
+            before_labels = {
+                "current": ("当前编辑" if zh else "Current edit"),
+                "camera_as_shot": ("拍照原片（机内直出）" if zh else "Camera as-shot (embedded JPEG)"),
+                "raw_baseline": ("RAW 初始显影" if zh else "RAW initial development"),
+            }
+            for i in range(self.trial_before_source.count()):
+                key = str(self.trial_before_source.itemData(i) or "")
+                if key in before_labels:
+                    self.trial_before_source.setItemText(i, before_labels[key])
         self.trial_compare.setAccessibleName(
             "试调对比画布（左右键微调分屏，加减号或滚轮缩放，0 键复位）"
             if zh
@@ -2987,6 +3066,84 @@ class CoachResponsePanel(QWidget):
                 )
             )
 
+    def _set_trial_before_note(self, text: str) -> None:
+        self.trial_before_note.setText(text)
+        self.trial_before_note.setVisible(bool(text))
+
+    def _on_trial_before_source_changed(self, index: int) -> None:
+        source_id = str(self.trial_before_source.itemData(index) or "current")
+        if source_id not in ("current", "camera_as_shot", "raw_baseline"):
+            source_id = "current"
+        self._trial_before_source_id = source_id
+        self._trial_before_ref_error = ""
+        if source_id == "current":
+            self._trial_before_ref_pending = None
+            self._set_trial_before_note("")
+            self._refresh_trial_preview_for_selection()
+            return
+        if source_id in self._trial_before_ref_cache:
+            self._trial_before_ref_pending = None
+            self._refresh_trial_preview_for_selection()
+            return
+        self._trial_before_ref_pending = source_id
+        zh = self._lang == "zh"
+        self._set_trial_before_note("正在加载对比基准…" if zh else "Loading reference…")
+        self.trialBeforeSourceRequested.emit(source_id)
+
+    def set_trial_before_reference(self, feedback, source_id: str, pixels, info: dict[str, Any] | None = None) -> None:
+        if feedback is not self.output._feedback:
+            return
+        if pixels is None:
+            return
+        self._trial_before_ref_cache[str(source_id)] = (pixels, dict(info or {}))
+        if self._trial_before_ref_pending == source_id:
+            self._trial_before_ref_pending = None
+        self._trial_before_ref_error = ""
+        if self._trial_before_source_id == source_id:
+            self._refresh_trial_preview_for_selection()
+
+    def set_trial_before_reference_error(self, feedback, source_id: str, message: str) -> None:
+        if feedback is not self.output._feedback:
+            return
+        if self._trial_before_ref_pending == source_id:
+            self._trial_before_ref_pending = None
+        self._trial_before_ref_error = str(message or "")
+        if self._trial_before_source_id == source_id:
+            zh = self._lang == "zh"
+            self._set_trial_before_note(
+                f"无法加载参考源：{self._trial_before_ref_error}" if zh else f"Reference unavailable: {self._trial_before_ref_error}"
+            )
+
+    def _resolve_trial_before_image(self, feedback, report) -> tuple[Any, str]:
+        zh = self._lang == "zh"
+        default_title = ("当前编辑" if zh else "Current edit") + f" · v{feedback.state_version}"
+        default_px = report.current_preview if report.current_preview is not None else report.trial_preview
+        source_id = getattr(self, "_trial_before_source_id", "current")
+        if source_id == "current":
+            self._set_trial_before_note("")
+            return default_px, default_title
+        cached = self._trial_before_ref_cache.get(source_id)
+        if cached is None:
+            if self._trial_before_ref_error:
+                self._set_trial_before_note(
+                    "参考源加载失败，暂显示当前编辑" if zh else "Reference failed; showing current edit"
+                )
+            elif self._trial_before_ref_pending == source_id:
+                self._set_trial_before_note("正在加载对比基准…" if zh else "Loading reference…")
+            return default_px, default_title
+        ref_px, info = cached
+        resolved = str(info.get("compare_source") or "")
+        if source_id == "camera_as_shot":
+            if resolved == "raw_baseline_fallback":
+                self._set_trial_before_note(
+                    "无相机内嵌预览，已回退到 RAW 初始显影" if zh else "No embedded camera preview; fell back to RAW baseline"
+                )
+                return ref_px, ("RAW 初始显影（回退）" if zh else "RAW baseline (fallback)")
+            self._set_trial_before_note("")
+            return ref_px, ("拍照原片（机内直出）" if zh else "Camera as-shot")
+        self._set_trial_before_note("")
+        return ref_px, ("RAW 初始显影" if zh else "RAW baseline")
+
     def _refresh_trial_preview_for_selection(self) -> None:
         feedback = self.output._feedback
         if feedback is None:
@@ -2996,8 +3153,7 @@ class CoachResponsePanel(QWidget):
         if report is None or report.trial_preview is None:
             return
         zh = self._lang == "zh"
-        before_title = ("当前编辑" if zh else "Current edit") + f" · v{feedback.state_version}"
-        before_px = report.current_preview if report.current_preview is not None else report.trial_preview
+        before_px, before_title = self._resolve_trial_before_image(feedback, report)
         selected = self.selected_action_item_ids()
         total = len(self._action_items)
         trial_prefix = (f"试调 {active_idx}" if zh else f"Trial {active_idx}") if active_idx is not None else ("试调" if zh else "Trial")
@@ -3328,7 +3484,11 @@ def usage_summary(budget: SessionBudget, mock_calls: int, cloud: bool, *, zh: bo
     if use_zh:
         amount = "费用未知" if cost is None else f"估算 ${cost:.4f}"
         active = " · 发送中" if budget.in_flight else ""
+        if budget.call_limit is None:
+            return f"当前会话已请求 {budget.attempts} 次（本机不限次）· {amount}{active}"
         return f"当前会话已请求 {budget.attempts}/{budget.call_limit} 次 · {amount}{active}"
     amount = "Cost unknown" if cost is None else f"Est. ${cost:.4f}"
     active = " · Sending" if budget.in_flight else ""
+    if budget.call_limit is None:
+        return f"{budget.attempts} local attempts this session (unlimited) · {amount}{active}"
     return f"{budget.attempts}/{budget.call_limit} API attempts this session · {amount}{active}"

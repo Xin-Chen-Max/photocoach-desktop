@@ -398,3 +398,288 @@ def test_playbook_rag_bilingual_en_zh_recall_across_all_30_cards_and_fuzz():
     assert len(rag.search("exposure shadows highlights color", top_k=99)) <= 5
     assert len(rag.search("exposure", top_k=0)) == 1
     assert isinstance(rag.search("exposure " * 500, top_k=2), list)
+
+
+def test_round36_trajectory_digest_and_cross_photo_style_profile(tmp_path):
+    import pytest
+    from photocoach.agent_memory import (
+        evaluate_cross_photo_style_drift,
+        evaluate_trial_trajectory_guard,
+        summarize_edit_trajectory,
+        validate_style_profile,
+        validate_trajectory_digest,
+    )
+
+    # 1. Cumulative multi-step escalation + compound over-cooking + mask stack pressure
+    snaps_esc = [
+        EditValues(),
+        EditValues(exposure_ev=0.60, saturation=1.22, contrast=0.20,
+                   local_gradients=(LinearGradient("m1", "Sky", (0.0, 0.0), (1.0, 0.5)),)),
+        EditValues(exposure_ev=1.10, saturation=1.35, contrast=0.32,
+                   local_gradients=(
+                       LinearGradient("m1", "Sky", (0.0, 0.0), (1.0, 0.5)),
+                       LinearGradient("m2", "Ground", (0.0, 1.0), (1.0, 0.5)),
+                   )),
+        EditValues(exposure_ev=1.45, saturation=1.42, contrast=0.35,
+                   local_gradients=(
+                       LinearGradient("m1", "Sky", (0.0, 0.0), (1.0, 0.5)),
+                       LinearGradient("m2", "Ground", (0.0, 1.0), (1.0, 0.5)),
+                       LinearGradient("m3", "Rim", (0.2, 0.2), (0.8, 0.8)),
+                   )),
+    ]
+    d_esc = summarize_edit_trajectory(snaps_esc)
+    assert d_esc["snapshots_analyzed"] == 4
+    assert d_esc["risk_level"] == "high"
+    assert "exposure_ev" in d_esc["overcooking_risks"]
+    assert "saturation" in d_esc["overcooking_risks"]
+    assert d_esc["compound_overcooking"] is True
+    assert d_esc["mask_count"] == 3
+    assert any("Local masks accumulated" in w for w in d_esc["warnings"])
+
+    # 2. Gentle single pullback (0.0 -> +0.60 -> +0.40) is NOT whipsaw reversing
+    d_pullback = summarize_edit_trajectory([
+        EditValues(),
+        EditValues(exposure_ev=0.60),
+        EditValues(exposure_ev=0.40),
+    ])
+    assert d_pullback["reversing_parameters"] == []
+    assert d_pullback["risk_level"] == "low"
+
+    # 3. True whipsaw reversals (0.0 -> +0.35 -> -0.25 -> +0.32) flagged cleanly
+    d_whipsaw = summarize_edit_trajectory([
+        EditValues(),
+        EditValues(contrast=0.35),
+        EditValues(contrast=-0.25),
+        EditValues(contrast=0.32),
+    ])
+    assert "contrast" in d_whipsaw["reversing_parameters"]
+    assert d_whipsaw["risk_level"] in ("moderate", "high")
+
+    # 4. SessionWorkingMemory trajectory_digest merges StateStore events and strictly isolates photo switches
+    store = StateStore()
+    s0 = store.activate(Path(r"C:\Private\p1.ARW"), "hash-p1-secret")
+    store.set_exposure(0.60)
+    store.set_exposure(1.10)
+    store.set_exposure(1.45)
+    mem = SessionWorkingMemory()
+    mem.record(s0.photo_id, s0.session_id, TurnSummary(0, "Lift", "recommend", "Brighten", parameters=s0.values.to_dict()))
+    d_mem = mem.trajectory_digest(store.current.values, events=store.project_events(),
+                                  photo_id=s0.photo_id, session_id=s0.session_id)
+    assert "exposure_ev" in d_mem["overcooking_risks"]
+    assert "Overcooking risk:" in mem.trajectory_prompt_snippet(
+        store.current.values, events=store.project_events(), photo_id=s0.photo_id, session_id=s0.session_id
+    )
+    # Switching to photo-2 with same SessionWorkingMemory instance must NOT leak photo-1 snapshots
+    d_other = mem.trajectory_digest(EditValues(), photo_id="photo-2", session_id="sess-2")
+    assert d_other["snapshots_analyzed"] == 1 and d_other["overcooking_risks"] == [] and d_other["turns_recorded"] == 0
+
+    # 5. Strict validation rejects paths, hashes, secrets, forbidden keys, NaN, bools, and oversize payloads
+    bad_key = dict(d_esc, goal="leak")
+    with pytest.raises(ValueError, match="Invalid trajectory digest structure"):
+        validate_trajectory_digest(bad_key)
+    bad_warn = dict(d_esc, warnings=[r"Read C:\Users\Private\7C204108.ARW"])
+    with pytest.raises(ValueError, match="Unsafe literal"):
+        validate_trajectory_digest(bad_warn)
+    bad_hash = dict(d_esc, warnings=["Hash " + ("a" * 40)])
+    with pytest.raises(ValueError, match="Hex hash"):
+        validate_trajectory_digest(bad_hash)
+    bad_bool = dict(d_esc, undo_count=True)
+    with pytest.raises(ValueError, match="Invalid integer"):
+        validate_trajectory_digest(bad_bool)
+
+    # 6. StyleMemoryStore backwards-compatible 3-key load, opt-in profile, clear, and cross-photo drift guard
+    legacy_path = tmp_path / "legacy-style.json"
+    legacy_path.write_text(json.dumps({
+        "schema_version": 1,
+        "enabled": True,
+        "preferences": ["Prefers subtle contrast."],
+    }), encoding="utf-8")
+    legacy_store = StyleMemoryStore(legacy_path)
+    assert legacy_store.enabled is True
+    assert legacy_store.preferences() == ("Prefers subtle contrast.",)
+    assert legacy_store.style_profile()["sample_count"] == 0
+
+    # Disabled store ignores record_applied_edit completely
+    disabled_store = StyleMemoryStore(tmp_path / "disabled-style.json")
+    disabled_store.record_applied_edit(EditValues(), EditValues(exposure_ev=0.35, contrast=0.15))
+    assert disabled_store.style_profile()["sample_count"] == 0
+
+    # Enabled store builds quantitative envelope across edits, persists across reload, and clears cleanly
+    prof_path = tmp_path / "profile-style.json"
+    st = StyleMemoryStore(prof_path)
+    st.set_enabled(True)
+    for ev_v, c_v, sat_v, vib_v in (
+        (0.20, 0.08, 1.04, 0.12),
+        (0.25, 0.06, 1.02, 0.15),
+        (0.18, 0.10, 1.05, 0.10),
+        (0.22, 0.07, 1.03, 0.14),
+    ):
+        st.record_applied_edit(EditValues(), EditValues(exposure_ev=ev_v, contrast=c_v, saturation=sat_v, vibrance=vib_v))
+    assert st.style_profile()["sample_count"] == 4
+    assert "Typical applied range (4 edits)" in st.prompt_snippet(max_chars=450)
+    reloaded = StyleMemoryStore(prof_path)
+    assert reloaded.style_profile() == st.style_profile()
+    drift_bad = reloaded.check_style_drift(EditValues(contrast=0.55, saturation=1.60))
+    assert drift_bad["active"] is True and drift_bad["within_style"] is False
+    assert {"contrast", "saturation"} <= set(drift_bad["drifted_parameters"])
+    drift_ok = reloaded.check_style_drift(EditValues(exposure_ev=0.22, contrast=0.10, saturation=1.06, vibrance=0.16))
+    assert drift_ok["within_style"] is True
+    # Creative user intent (B&W high-contrast / ZH) overrides style-drift alarm
+    drift_bw = reloaded.check_style_drift(EditValues(contrast=0.55, saturation=0.0), goal="高反差黑白摄影")
+    assert drift_bw["within_style"] is True and drift_bw["override_detected"] is True
+    reloaded.clear()
+    assert reloaded.style_profile()["sample_count"] == 0 and reloaded.preferences() == ()
+
+    # Corrupt style_profile fails closed safely
+    corrupt_path = tmp_path / "corrupt-style.json"
+    corrupt_path.write_text(json.dumps({
+        "schema_version": 1,
+        "enabled": True,
+        "preferences": ["Prefers subtle contrast."],
+        "style_profile": {"sample_count": -5, "preferred_base_rendering": {}, "axes": {}},
+    }), encoding="utf-8")
+    corrupt_store = StyleMemoryStore(corrupt_path)
+    assert corrupt_store.enabled is False and corrupt_store.style_profile()["sample_count"] == 0
+
+    # 7. evaluate_trial_trajectory_guard allows pullbacks and untouched extreme baselines, catches escalation/whipsaw
+    g_push = evaluate_trial_trajectory_guard(
+        d_esc, EditValues(exposure_ev=1.45, saturation=1.42), EditValues(exposure_ev=1.95, saturation=1.65)
+    )
+    assert g_push["within_guard"] is False and set(g_push["overcooking_violations"]) == {"exposure_ev", "saturation"}
+    g_pull = evaluate_trial_trajectory_guard(
+        d_esc, EditValues(exposure_ev=1.45, saturation=1.42), EditValues(exposure_ev=1.30, saturation=1.30)
+    )
+    assert g_pull["within_guard"] is True
+    g_untouched = evaluate_trial_trajectory_guard(
+        d_esc, EditValues(exposure_ev=1.45, saturation=1.42), EditValues(exposure_ev=1.45, saturation=1.42, shadows=0.12)
+    )
+    assert g_untouched["within_guard"] is True
+    g_flip = evaluate_trial_trajectory_guard(d_whipsaw, EditValues(contrast=0.32), EditValues(contrast=-0.20))
+    assert g_flip["within_guard"] is False and g_flip["reversal_violations"] == ["contrast"]
+    g_unflip = evaluate_trial_trajectory_guard(d_whipsaw, EditValues(contrast=0.32), EditValues(contrast=0.14))
+    assert g_unflip["within_guard"] is True
+    with pytest.raises(ValueError, match="sample_count"):
+        validate_style_profile({"sample_count": True, "preferred_base_rendering": {}, "axes": {}})
+    assert evaluate_cross_photo_style_drift(None, EditValues())["active"] is False
+
+
+def test_round37_dynamic_budget_phase3_compaction_negation_and_pullback(tmp_path):
+    from photocoach.agent_memory import (
+        _creative_override_axes,
+        estimate_image_tokens,
+        estimate_prompt_context_budget,
+        estimate_text_tokens,
+        evaluate_cross_photo_style_drift,
+        summarize_edit_trajectory,
+    )
+
+    # 1. Dynamic CJK-aware text & protocol-aware image token estimation
+    assert estimate_text_tokens("a" * 400, ascii_chars_per_token=4) == 100
+    assert estimate_text_tokens("影" * 100, ascii_chars_per_token=4) > 100
+    px_small = np.full((24, 24, 3), 100, dtype=np.uint8)
+    px_hi = np.full((512, 768, 3), 100, dtype=np.uint8)
+    px_sq = np.full((768, 768, 3), 100, dtype=np.uint8)
+    assert estimate_image_tokens(px_small, protocol="gemini") == 256
+    assert estimate_image_tokens(px_hi, protocol="gemini") == 532
+    assert estimate_image_tokens(px_sq, protocol="gemini") == 784
+    assert estimate_image_tokens(px_small, protocol="ollama") == 2200
+    assert estimate_image_tokens(px_hi, protocol="ollama") == 2600
+    assert estimate_image_tokens(px_sq, protocol="ollama") == 3200
+
+    tools = build_default_tool_registry().specs()
+    msgs_budget = [
+        {"role": "user", "text": "CANARY_SECRET_QUESTION " + ("测试" * 40), "images": [("Current", px_hi)]},
+        {"role": "assistant", "raw_message": {"role": "assistant", "content": "Calling tool", "thinking": "T" * 1000}},
+        {"role": "tool_results", "results": [ToolResult("c1", "inspect_region_100pct", True, {"ok": True}, images=(ToolImage("Crop", px_sq),))]},
+    ]
+    ol_b = estimate_prompt_context_budget(msgs_budget, system_prompt="SYS" * 100, tools=tools, protocol="ollama")
+    gem_b = estimate_prompt_context_budget(msgs_budget, system_prompt="SYS" * 100, protocol="gemini", has_final_schema=True)
+    assert ol_b["image_tokens"] == 2600 + 3200
+    assert ol_b["tool_schema_tokens"] > 0 and ol_b["format_schema_tokens"] == 0
+    assert ol_b["context_limit"] >= 16384 and ol_b["headroom_tokens"] >= 0
+    assert gem_b["image_tokens"] == 532 + 784
+    assert gem_b["format_schema_tokens"] > 0 and gem_b["tool_schema_tokens"] == 0
+    assert "CANARY_SECRET_QUESTION" not in json.dumps(ol_b)
+
+    # 2. Phase-3 older-tool-payload compaction under pressure keeps latest turn & status keys, stays idempotent
+    bulky_payload = {
+        "source": "user_canvas_roi",
+        "halo_risk": "low",
+        "can_apply": True,
+        "trial_index": 1,
+        "score": {"total": 91.5, "extra_details": "z" * 1200},
+        "huge_diagnostic_blob": ["item_" + str(i) for i in range(180)],
+    }
+    pressure_msgs = [
+        {"role": "user", "text": "x" * 1600, "images": [("Current", px_small)]},
+        {"role": "assistant", "raw_parts": [{"functionCall": {"name": "inspect_region_diagnostics"}}]},
+        {"role": "tool_results", "results": [ToolResult("t1", "inspect_region_diagnostics", True, dict(bulky_payload), images=(ToolImage("ROI", px_small),))]},
+        {"role": "assistant", "raw_parts": [{"functionCall": {"name": "propose_and_preview_trial"}}]},
+        {"role": "tool_results", "results": [ToolResult("t2", "propose_and_preview_trial", True, dict(bulky_payload), images=(ToolImage("Trial #2", px_small),))]},
+    ]
+    compacted, stats = compact_conversation_with_stats(pressure_msgs, max_est_tokens=900)
+    assert stats["applied"] is True and stats["images_evicted"] == 1 and stats["payloads_compacted"] == 1
+    assert stats["tokens_saved"] > 200
+    older_p = compacted[2]["results"][0].payload
+    assert older_p["compacted_payload"] is True and older_p["compacted_images"] == ["ROI"]
+    assert older_p["score"] == {"total": 91.5} and older_p["halo_risk"] == "low"
+    # Latest tool turn remains completely uncompacted (both image and full payload preserved)
+    latest_r = compacted[4]["results"][0]
+    assert len(latest_r.images) == 1 and "compacted_payload" not in latest_r.payload and "huge_diagnostic_blob" in latest_r.payload
+    # Input unmutated and re-compaction strictly idempotent
+    assert "huge_diagnostic_blob" in pressure_msgs[2]["results"][0].payload
+    compacted_again, stats_again = compact_conversation_with_stats(compacted, max_est_tokens=900)
+    assert compacted_again == compacted and stats_again["applied"] is False and stats_again["payloads_compacted"] == 0
+
+    # 3. Negation-aware creative override detection (EN/ZH)
+    assert _creative_override_axes("Balanced look", "not too vivid — 不要太鲜艳") == set()
+    assert _creative_override_axes("Avoid high contrast", "don't make it moody or matte") == set()
+    assert "saturation" in _creative_override_axes("", "not too dark, but make colors vivid")
+    assert "saturation" in _creative_override_axes("", "画面不够鲜艳，想更浓郁")
+    assert {"saturation", "contrast"} <= _creative_override_axes("Dramatic high contrast B&W", "Black and white")
+
+    st = StyleMemoryStore(tmp_path / "neg-style.json")
+    st.set_enabled(True)
+    for ev_v, c_v, sat_v in ((0.20, 0.08, 1.03), (0.24, 0.07, 1.04), (0.22, 0.09, 1.02)):
+        st.record_applied_edit(EditValues(), EditValues(exposure_ev=ev_v, contrast=c_v, saturation=sat_v))
+    neg_drift = st.check_style_drift(
+        EditValues(contrast=0.55, saturation=1.60),
+        goal="Natural portrait",
+        question="Keep it natural, not too vivid — 不要太鲜艳, avoid harsh contrast",
+    )
+    assert neg_drift["within_style"] is False and {"contrast", "saturation"} <= set(neg_drift["drifted_parameters"])
+
+    # 4. Digest-level same-side pullback fix eliminates false overcooking/whipsaw/compound alarms
+    for seq in (
+        [EditValues(exposure_ev=1.80), EditValues(exposure_ev=1.50), EditValues(exposure_ev=1.25)],
+        [EditValues(), EditValues(exposure_ev=1.60), EditValues(exposure_ev=1.25)],
+        [EditValues(), EditValues(exposure_ev=0.30), EditValues(exposure_ev=0.70), EditValues(exposure_ev=0.15)],
+    ):
+        d_ok = summarize_edit_trajectory(seq)
+        assert d_ok["overcooking_risks"] == [] and d_ok["escalated_parameters"] == [] and d_ok["reversing_parameters"] == []
+        assert d_ok["risk_level"] == "low"
+
+    d_sync_pull = summarize_edit_trajectory([
+        EditValues(exposure_ev=1.60, contrast=0.50, saturation=1.45),
+        EditValues(exposure_ev=1.25, contrast=0.35, saturation=1.30),
+    ])
+    assert d_sync_pull["compound_overcooking"] is False and d_sync_pull["risk_level"] == "low"
+
+    d_extreme_still = summarize_edit_trajectory([EditValues(), EditValues(exposure_ev=2.40), EditValues(exposure_ev=2.10)])
+    assert "exposure_ev" in d_extreme_still["overcooking_risks"]
+    d_true_flip = summarize_edit_trajectory([EditValues(), EditValues(contrast=0.35), EditValues(contrast=-0.50)])
+    assert "contrast" in d_true_flip["reversing_parameters"]
+
+    # Round 37 audit edge cases: trailing negation, "不是", curly apostrophe, >48-char clause, conjunctive positive
+    import pytest
+    from photocoach.agent_memory import _validate_safe_digest_text
+
+    assert _creative_override_axes("", "高反差就不用了，黑白不需要") == set()
+    assert _creative_override_axes("", "保持自然，不是黑白") == set()
+    assert _creative_override_axes("", "don’t make it vivid; a monochrome look is not desired") == set()
+    assert _creative_override_axes("", "avoid pushing skin tones and background into overly harsh high contrast") == set()
+    assert {"saturation", "vibrance"} <= _creative_override_axes("", "make it vivid and avoid harsh high contrast")
+    with pytest.raises(ValueError, match="Unsafe literal"):
+        _validate_safe_digest_text("sk-1234567890abcdef leaked", 120, "warnings")
+
+

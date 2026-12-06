@@ -1123,9 +1123,21 @@ def test_secondary_coach_dialogs_accessibility_tab_order_high_dpi_and_trial_keyb
                 sr_chain = _walk_tabbable(sr, sr.question_view, sr_tabs)
                 assert [sr_chain.index(w) for w in (
                     sr.question_view, sr.goal_view, sr.include_before, sr.retouch_mode,
-                    sr.agent_loop_enabled, sr.agent_max_turns, sr.skip_session,
+                    sr.turn_policy_combo, sr.advanced_turn_button, sr.skip_session,
                     sr.details_button, sr.context, sr.send_button, sr.cancel_button,
                 )] == list(range(11))
+                # Expanding Advanced turn settings & selecting Custom exposes override controls in exact Tab order.
+                sr.turn_policy_combo.setCurrentIndex(sr.turn_policy_combo.findData("custom"))
+                application.processEvents()
+                sr_adv_tabs = [w for _, _, w in _audit_dialog(sr)]
+                sr_adv_chain = _walk_tabbable(sr, sr.question_view, sr_adv_tabs)
+                assert [sr_adv_chain.index(w) for w in (
+                    sr.question_view, sr.goal_view, sr.include_before, sr.retouch_mode,
+                    sr.turn_policy_combo, sr.advanced_turn_button,
+                    sr.agent_loop_enabled, sr.agent_max_turns, sr.agent_max_trials,
+                    sr.restore_auto_button, sr.skip_session,
+                    sr.details_button, sr.context, sr.send_button, sr.cancel_button,
+                )] == list(range(15))
                 QTest.keyClick(sr, Qt.Key.Key_Escape)
                 application.processEvents()
                 assert not sr.isVisible()
@@ -1701,6 +1713,7 @@ def test_selective_coach_action_checklist_bidirectional_sync_and_accessibility(a
             panel.trial_mode_buttons["split"],
             panel.trial_mode_buttons["hold"],
             panel.trial_mode_buttons["side_by_side"],
+            panel.trial_before_source,
             panel.trial_zoom_buttons[1.0],
             panel.trial_zoom_buttons[2.0],
             panel.trial_zoom_buttons[3.0],

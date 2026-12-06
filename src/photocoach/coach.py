@@ -418,6 +418,7 @@ class CoachFeedback:
     inspected_crops: tuple[tuple[str, np.ndarray], ...] = field(default=(), repr=False, compare=False)
     follow_up_context: dict[str, Any] | None = None
     trial_candidates: tuple[Any, ...] = field(default=(), repr=False, compare=False)
+    evidence_breakdown: dict[str, tuple[str, ...]] | None = None
 
     def text(self) -> str:
         response = (f"Question: {self.question}\n\n" if self.question else "")

@@ -25,8 +25,9 @@ from PySide6.QtWidgets import (
 )
 
 from . import __version__
-from .imaging import (DecodedCache, ExportOptions, RawOptions, decode_raw,
-                      export_image, export_target_size, quantize_srgb, render_srgb)
+from .imaging import (CameraPreviewResult, DecodedCache, ExportOptions, RawOptions,
+                      align_preview_to_composition, decode_raw, export_image,
+                      export_target_size, extract_camera_preview, quantize_srgb, render_srgb)
 from .models import ProbeState, ProbeStore
 from .state import EditValues
 from .lens import LensCorrections
@@ -40,7 +41,10 @@ from .coach import MockCoach, CoachFeedback, build_request
 from .coach_agent import check_trial
 from .agent_memory import (PlaybookRAG, SessionWorkingMemory, StyleMemoryStore,
                            TurnSummary, compact_conversation)
-from .agent_runtime import AgentProgress, AgentRunResult, AgentRuntime, RunBudget
+from .agent_runtime import (
+    AgentProgress, AgentRunResult, AgentRuntime, RunBudget,
+    auto_turn_limit_for_protocol, resolve_run_budget,
+)
 from .agent_tools import build_default_tool_registry
 from .telemetry import TraceStore, export_otel_spans, forbidden_trace_literals
 from .devmode import dev_mode_enabled
@@ -49,7 +53,7 @@ from .api_coach import ApiCoach, ApiError, ApiResult, TransportProgress, TRANSPO
 from .budget import SessionBudget
 from .coach_ui import ApiSettingsDialog, SendReviewDialog, TextProbeReviewDialog, budget_text
 from .coach_view import format_live_agent_step, usage_summary
-from .settings import (SettingsStore, SettingsError, DEFAULT_PANEL_STATES,
+from .settings import (SettingsStore, SettingsError, DEFAULT_PANEL_STATES, DEFAULT_AGENT_PREFERENCES,
                        resolve_api_key, credential_target)
 from .presets import (EditPreset, PresetError, PresetImportResult, PresetStore, apply_preset_values,
                       create_preset, delete_preset, export_preset_bundle, find_preset,
@@ -118,14 +122,23 @@ HISTOGRAM_CACHE_MAX_ENTRIES = 4
 _DEFAULT_SAMPLED_HISTOGRAM = sampled_histogram
 
 
-def baseline_render_spec(state: ProbeState) -> tuple[RawOptions, EditValues]:
-    """Return aligned Baseline (RawOptions, EditValues) keeping current crop, angle, and distortion."""
+DEFAULT_BASELINE_RENDERING = "natural_v1"
+COMPARE_REFERENCE_MODES = ("camera_as_shot", "raw_baseline")
+
+
+def baseline_render_spec(state: ProbeState, *, uncropped: bool = False) -> tuple[RawOptions, EditValues]:
+    """Return strictly isolated RAW initial development (never polluted by live edits).
+
+    - Uses camera white balance and fixed DEFAULT_BASELINE_RENDERING ('natural_v1') with neutral edits.
+    - When uncropped is False (default), keeps current crop/angle/distortion for aligned comparison.
+    - When uncropped is True, restores full uncropped framing and zero distortion.
+    """
     return (
         RawOptions(),
         EditValues(
-            base_rendering=state.base_rendering,
-            composition=state.composition,
-            lens_corrections=LensCorrections(state.lens_corrections.distortion),
+            base_rendering=DEFAULT_BASELINE_RENDERING,
+            composition=Composition() if uncropped else state.composition,
+            lens_corrections=LensCorrections() if uncropped else LensCorrections(state.lens_corrections.distortion),
         ),
     )
 
@@ -148,22 +161,25 @@ def snapshot_render_spec(state: ProbeState, snapshot) -> tuple[RawOptions, EditV
     return snap.raw_options, snap
 
 
-def comparison_reference_spec(state: ProbeState, snapshot=None) -> tuple[RawOptions, EditValues]:
+def comparison_reference_spec(
+    state: ProbeState, snapshot=None, *, uncropped: bool = False
+) -> tuple[RawOptions, EditValues]:
     """Return aligned reference (RawOptions, EditValues) for Baseline or a saved snapshot."""
     if snapshot is not None:
         return snapshot_render_spec(state, snapshot)
-    return baseline_render_spec(state)
+    return baseline_render_spec(state, uncropped=uncropped)
 
 
-def display_render_spec(state: ProbeState) -> tuple[RawOptions, EditValues]:
+def display_render_spec(state: ProbeState, *, uncropped: bool = False) -> tuple[RawOptions, EditValues]:
     """Return the (RawOptions, EditValues) pair to render on canvas without altering state.values.
 
-    - Baseline comparison keeps current crop/angle and distortion with neutral vignetting and lateral CA.
+    - Baseline comparison uses isolated RAW initial development (never inheriting edited base_rendering),
+      aligning crop/angle/distortion unless uncropped=True.
     - Snapshot A/B comparison keeps the snapshot's tone/color/detail/local masks while
       aligning crop/angle and distortion to the active viewport geometry so pan/zoom stay intact.
     """
     if state.compare_baseline:
-        return baseline_render_spec(state)
+        return baseline_render_spec(state, uncropped=uncropped)
     if state.compare_snapshot is not None:
         return snapshot_render_spec(state, state.compare_snapshot)
     return state.raw_options, state.values
@@ -187,10 +203,14 @@ class PreviewEngine:
         self.histogram_reuse_hits = 0
         self._adjusting_key = None
         self._adjusting_pixels = None
+        self._camera_preview_key = None
+        self._camera_preview: CameraPreviewResult | None = None
 
     def clear(self) -> None:
         self._adjusting_key = None
         self._adjusting_pixels = None
+        self._camera_preview_key = None
+        self._camera_preview = None
         self._geometry.clear()
         self.cache.clear()
         self._small_key = None
@@ -348,9 +368,110 @@ class PreviewEngine:
         self._remember_preview(photo, values, pixels)
         return replace(photo, metadata=self._display_metadata(photo, values, full_pixels=pixels)), pixels
 
-    def render(self, state: ProbeState):
+    def camera_preview(self, state: ProbeState, *, photo=None) -> CameraPreviewResult:
+        """Extract and cache the read-only camera embedded JPEG/bitmap preview for state."""
         self._check_cancel()
-        options, values = display_render_spec(state)
+        key = (state.photo_id, state.source_path)
+        if self._camera_preview_key == key and self._camera_preview is not None:
+            return self._camera_preview
+        expected_size = None
+        orientation_flip = None
+        loaded = photo or self.cache.peek_loaded(state.photo_id, RawOptions())
+        if loaded is not None:
+            meta = loaded.metadata
+            if "visible_size" in meta:
+                expected_size = oriented_size(meta)
+            if "orientation_flip" in meta:
+                orientation_flip = int(meta["orientation_flip"])
+        result = extract_camera_preview(
+            state.source_path,
+            expected_size=expected_size,
+            orientation_flip=orientation_flip,
+            cancel=self.cancel,
+        )
+        self._camera_preview_key = key
+        self._camera_preview = result
+        return result
+
+    def _render_camera_as_shot(
+        self,
+        state: ProbeState,
+        *,
+        uncropped: bool = False,
+        request: DetailRequest | None = None,
+        photo=None,
+    ) -> tuple[np.ndarray, float, dict] | None:
+        started = time.perf_counter()
+        cam = self.camera_preview(state, photo=photo)
+        if cam.pixels is None:
+            return None
+        comp = Composition() if uncropped else state.composition
+        dist = 0.0 if uncropped else state.lens_corrections.distortion
+        if request is not None and not uncropped:
+            l, t, r, b = request.rect
+            step = max(1, int(request.step))
+            tw = max(1, int(math.ceil((r - l) / step)))
+            th = max(1, int(math.ceil((b - t) / step)))
+            src_size = request.source_size or request.full_size
+            pixels = align_preview_to_composition(
+                cam.pixels,
+                comp,
+                source_size=src_size,
+                rect=request.rect,
+                target_size=(tw, th),
+                distortion=dist,
+            )
+        else:
+            src_size = None
+            loaded = photo or self.cache.peek_loaded(state.photo_id, RawOptions())
+            if loaded is not None and "visible_size" in loaded.metadata:
+                src_size = oriented_size(loaded.metadata)
+            if comp == Composition() and not dist:
+                pixels = cam.pixels
+            else:
+                out_w, out_h = output_size((cam.pixels.shape[1], cam.pixels.shape[0]), comp)
+                pixels = align_preview_to_composition(
+                    cam.pixels,
+                    comp,
+                    source_size=src_size or (cam.pixels.shape[1], cam.pixels.shape[0]),
+                    target_size=(out_w, out_h),
+                    distortion=dist,
+                )
+        info = {
+            "compare_source": cam.source_kind,
+            "compare_fallback_reason": "",
+            "compare_uncropped": bool(uncropped),
+        }
+        return pixels, time.perf_counter() - started, info
+
+    def render(self, state: ProbeState, *, compare_ref_mode: str = "raw_baseline", compare_uncropped: bool = False):
+        self._check_cancel()
+        options, values = display_render_spec(state, uncropped=compare_uncropped)
+        compare_info: dict | None = None
+        if state.compare_baseline and compare_ref_mode == "camera_as_shot":
+            photo = self._cache_get(
+                state.source_path, RawOptions(), half_size=True, before_decode=self._clear_derived
+            )
+            if photo.metadata["sha256"] != state.photo_id:
+                raise RuntimeError("The source file has changed. Reopen the photo.")
+            cam_rendered = self._render_camera_as_shot(state, uncropped=compare_uncropped, photo=photo)
+            if cam_rendered is not None:
+                pixels, elapsed, info = cam_rendered
+                metadata = self._display_metadata(photo, values, full_pixels=pixels)
+                metadata.update(info)
+                return pixels, elapsed, metadata
+            cam = self.camera_preview(state, photo=photo)
+            compare_info = {
+                "compare_source": "raw_baseline_fallback",
+                "compare_fallback_reason": cam.fallback_reason or "missing_thumbnail",
+                "compare_uncropped": bool(compare_uncropped),
+            }
+        elif state.compare_baseline:
+            compare_info = {
+                "compare_source": "raw_baseline",
+                "compare_fallback_reason": "",
+                "compare_uncropped": bool(compare_uncropped),
+            }
         if values.detail.active:
             # A half-size decode changes the radius/noise represented by detail
             # controls. Restored projects must use the same native filters too.
@@ -358,7 +479,10 @@ class PreviewEngine:
             full = output_size(size, values.composition)
             request = DetailRequest(0, full, (0, 0, *full),
                                     max(1, int(np.ceil(max(full) / 1600))), size)
-            return self.detail(state, request)
+            return self.detail(
+                state, request,
+                compare_ref_mode=compare_ref_mode, compare_uncropped=compare_uncropped,
+            )
         photo, small = self.photo(state.source_path, options)
         if photo.metadata["sha256"] != state.photo_id:
             raise RuntimeError("The source file has changed. Reopen the photo.")
@@ -370,6 +494,8 @@ class PreviewEngine:
         small_out = output_size((photo.linear_rgb.shape[1], photo.linear_rgb.shape[0]), values.composition)
         usable_for_hist = max(pixels.shape[0], pixels.shape[1]) >= min(512, max(small_out))
         metadata = self._display_metadata(photo, values, full_pixels=pixels if usable_for_hist else None)
+        if compare_info is not None:
+            metadata.update(compare_info)
         if self.overlay_spec is not None:
             self._overlay(metadata,pixels,RenderGeometry.full(oriented_size(photo.metadata),values.composition,(pixels.shape[1],pixels.shape[0]),values.lens_corrections.distortion))
         return pixels, time.perf_counter() - started, metadata
@@ -391,8 +517,16 @@ class PreviewEngine:
         pixels = self._render_small(photo, small, values, cancel=self.cancel, timer=None)
         return pixels, output_size(oriented_size(photo.metadata), values.composition)
 
-    def render_reference(self, state: ProbeState, ref_snapshot=None, request: DetailRequest | None = None):
-        """Render aligned Baseline or snapshot pixels for Split Wipe / Hold Before without updating histogram."""
+    def render_reference(
+        self,
+        state: ProbeState,
+        ref_snapshot=None,
+        request: DetailRequest | None = None,
+        *,
+        ref_mode: str = "raw_baseline",
+        uncropped: bool = False,
+    ):
+        """Render aligned Camera As-Shot, RAW Baseline, or snapshot pixels without updating histogram."""
         self._check_cancel()
         ref_state = replace(
             state,
@@ -402,16 +536,47 @@ class PreviewEngine:
         prev_overlay = self.overlay_spec
         self.overlay_spec = None
         try:
+            if ref_snapshot is None and "render" not in self.__dict__ and "detail" not in self.__dict__:
+                if ref_mode == "camera_as_shot":
+                    cam_rendered = self._render_camera_as_shot(
+                        state, uncropped=uncropped, request=request
+                    )
+                    if cam_rendered is not None:
+                        return cam_rendered
+                    cam = self.camera_preview(state)
+                    fallback_info = {
+                        "compare_source": "raw_baseline_fallback",
+                        "compare_fallback_reason": cam.fallback_reason or "missing_thumbnail",
+                        "compare_uncropped": bool(uncropped),
+                    }
+                else:
+                    fallback_info = {
+                        "compare_source": "raw_baseline",
+                        "compare_fallback_reason": "",
+                        "compare_uncropped": bool(uncropped),
+                    }
+            else:
+                fallback_info = (
+                    {"compare_source": "raw_baseline_fallback", "compare_fallback_reason": "mocked_renderer"}
+                    if ref_snapshot is None and ref_mode == "camera_as_shot"
+                    else None
+                )
             if request is not None:
                 if "detail" in self.__dict__:
                     pixels, elapsed, _ = self.detail(ref_state, request)
                 else:
-                    pixels, elapsed, _ = self.detail(ref_state, request, include_metadata=False)
-                return pixels, elapsed, None
+                    pixels, elapsed, _ = self.detail(
+                        ref_state,
+                        request,
+                        include_metadata=False,
+                        compare_ref_mode="raw_baseline",
+                        compare_uncropped=uncropped,
+                    )
+                return pixels, elapsed, fallback_info
             if "render" in self.__dict__:
                 pixels, elapsed, _ = self.render(ref_state)
-                return pixels, elapsed, None
-            options, values = comparison_reference_spec(state, ref_snapshot)
+                return pixels, elapsed, fallback_info
+            options, values = comparison_reference_spec(state, ref_snapshot, uncropped=uncropped)
             if values.detail.active:
                 size = self._source_size(ref_state)
                 full = output_size(size, values.composition)
@@ -422,8 +587,14 @@ class PreviewEngine:
                     max(1, int(np.ceil(max(full) / 1600))),
                     size,
                 )
-                pixels, elapsed, _ = self.detail(ref_state, req, include_metadata=False)
-                return pixels, elapsed, None
+                pixels, elapsed, _ = self.detail(
+                    ref_state,
+                    req,
+                    include_metadata=False,
+                    compare_ref_mode="raw_baseline",
+                    compare_uncropped=uncropped,
+                )
+                return pixels, elapsed, fallback_info
             photo = self._cache_get(
                 ref_state.source_path,
                 options,
@@ -448,9 +619,49 @@ class PreviewEngine:
             )
             started = time.perf_counter()
             pixels = self._render_small(photo, small, values, cancel=self.cancel, timer=None)
-            return pixels, time.perf_counter() - started, None
+            return pixels, time.perf_counter() - started, fallback_info
         finally:
             self.overlay_spec = prev_overlay
+
+    def render_trial_reference(
+        self,
+        state: ProbeState,
+        *,
+        ref_mode: str = "camera_as_shot",
+        max_edge: int = 768,
+        cancel=None,
+    ) -> tuple[np.ndarray, dict]:
+        """Render a bounded reference preview (Camera As-Shot or RAW initial development) for Trial Compare."""
+        if cancel is not None and cancel.is_set():
+            raise CancelledError()
+        prev_cancel = self.cancel
+        if cancel is not None:
+            self.cancel = cancel
+        try:
+            if ref_mode == "camera_as_shot":
+                cam_rendered = self._render_camera_as_shot(state, uncropped=False)
+                if cam_rendered is not None:
+                    pixels, _, info = cam_rendered
+                    h, w = pixels.shape[:2]
+                    if max(h, w) > max_edge:
+                        scale = max_edge / float(max(h, w))
+                        tw, th = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
+                        pixels = align_preview_to_composition(
+                            pixels, Composition(), target_size=(tw, th)
+                        )
+                    return pixels, info
+                cam = self.camera_preview(state)
+                info = {
+                    "compare_source": "raw_baseline_fallback",
+                    "compare_fallback_reason": cam.fallback_reason or "missing_thumbnail",
+                }
+            else:
+                info = {"compare_source": "raw_baseline", "compare_fallback_reason": ""}
+            _, base_values = baseline_render_spec(state, uncropped=False)
+            pixels = self.render_trial_values(state, base_values, cancel=cancel)
+            return pixels, info
+        finally:
+            self.cancel = prev_cancel
 
     def _source_size(self, state):
         self._check_cancel()
@@ -459,9 +670,43 @@ class PreviewEngine:
         photo = self._cache_get(state.source_path, options, half_size=not warm, before_decode=self._clear_derived)
         return oriented_size(photo.metadata)
 
-    def detail(self, state: ProbeState, request: DetailRequest, *, include_metadata=True):
+    def detail(
+        self,
+        state: ProbeState,
+        request: DetailRequest,
+        *,
+        include_metadata=True,
+        compare_ref_mode: str = "raw_baseline",
+        compare_uncropped: bool = False,
+    ):
         self._check_cancel()
-        options, values = display_render_spec(state)
+        options, values = display_render_spec(state, uncropped=compare_uncropped)
+        compare_info: dict | None = None
+        if state.compare_baseline and compare_ref_mode == "camera_as_shot":
+            cam_rendered = self._render_camera_as_shot(
+                state, uncropped=compare_uncropped, request=None if compare_uncropped else request
+            )
+            if cam_rendered is not None:
+                pixels, elapsed, info = cam_rendered
+                metadata = {}
+                if include_metadata:
+                    loaded = self.cache.peek_loaded(state.photo_id, RawOptions())
+                    if loaded is not None:
+                        metadata = self._display_metadata(loaded, values, full_pixels=pixels)
+                metadata.update(info)
+                return pixels, elapsed, metadata
+            cam = self.camera_preview(state)
+            compare_info = {
+                "compare_source": "raw_baseline_fallback",
+                "compare_fallback_reason": cam.fallback_reason or "missing_thumbnail",
+                "compare_uncropped": bool(compare_uncropped),
+            }
+        elif state.compare_baseline:
+            compare_info = {
+                "compare_source": "raw_baseline",
+                "compare_fallback_reason": "",
+                "compare_uncropped": bool(compare_uncropped),
+            }
         started = time.perf_counter()
         size = request.source_size or request.full_size
         photo = self._cache_get(state.source_path, options, half_size=False,
@@ -523,6 +768,8 @@ class PreviewEngine:
             self._display_metadata(photo, values, full_pixels=pixels if usable_for_hist else None)
             if include_metadata else {}
         )
+        if compare_info is not None:
+            metadata.update(compare_info)
         if self.overlay_spec is not None:
             self._overlay(metadata,pixels,RenderGeometry((photo.linear_rgb.shape[1],photo.linear_rgb.shape[0]),values.composition,request.rect,(pixels.shape[1],pixels.shape[0]),values.lens_corrections.distortion))
         return pixels, time.perf_counter() - started, metadata
@@ -812,6 +1059,10 @@ class MainWindow(QMainWindow):
         self._compare_ref_spec_key = None
         self._compare_ref_quick_ready = False
         self._compare_ref_detail_gen: int | None = None
+        self._compare_ref_mode: str = "camera_as_shot"
+        self._compare_uncropped: bool = False
+        self._compare_resolved_source: str = ""
+        self._compare_fallback_reason: str = ""
         self._metadata = {}
         self._metadata_binding = None
         self._render_diagnostics = {}
@@ -828,6 +1079,9 @@ class MainWindow(QMainWindow):
         self._review_settings = None
         self._review_include_before = True
         self._review_max_turns = 1
+        self._review_turn_policy = "auto"
+        self._review_max_trials: int | None = None
+        self._agent_preferences: dict[str, object] = dict(DEFAULT_AGENT_PREFERENCES)
         self._project_path: Path | None = None
         self._opening_project: Path | None = None
         self._close_approved = False
@@ -842,10 +1096,11 @@ class MainWindow(QMainWindow):
         self._session_settings = {}
         self._session_only_ids = set()
         self.api_budget = SessionBudget()
-        self.local_budget = SessionBudget(call_limit=100, input_usd_per_million=0, output_usd_per_million=0)
+        self.local_budget = SessionBudget(call_limit=None, input_usd_per_million=0, output_usd_per_million=0)
         self._network_budget = None
         self._local_dialog = None
         self._composition_dialog = None
+        self._batch_dialog = None
         self.credentials = credentials if credentials is not None else WindowsCredentialStore()
         self.connection_store = None
         self.settings_store = settings_store
@@ -862,6 +1117,7 @@ class MainWindow(QMainWindow):
             self.connection_store = ConnectionStore(settings_store.path if settings_store is not None else None)
             self.settings_store = self.connection_store
             self.ui_settings_store = SettingsStore(self.connection_store.path)
+            self._agent_preferences = self.ui_settings_store.load_agent_preferences()
             self.preset_store = PresetStore(self.connection_store.path.with_name("presets.json"))
             self.model_catalog_store = ModelCatalogStore(self.connection_store.path.with_name('model_catalog.json'))
             self.connection_book = self.connection_store.load()
@@ -1402,7 +1658,7 @@ class MainWindow(QMainWindow):
                 self.coach_roi_button.setChecked(False)
             self._set_hold_before(False)
             self._update_loupe_readout(None)
-        for widget in (self.exposure_slider, self.base_rendering, self.wb_mode, self.apply_wb, self.compare, self.edited_button,
+        for widget in (self.exposure_slider, self.base_rendering, self.wb_mode, self.apply_wb, self.compare, self.compare_ref_button, self.edited_button,
                        self.split_compare_button, self.hold_before_button,
                        self.fit_button, self.actual_size_button, self.zoom_preset_button, self.composition_button, self.crop_open_button,
                        self.export_button, self.report_button, self.save_project_button,
@@ -1600,12 +1856,12 @@ class MainWindow(QMainWindow):
         elif job.kind in ("backdrop", "load", "project_load", "api_prepare", "coach"):
             if job.cancel is None:
                 job.cancel = threading.Event()
-        elif job.kind == "trial_subset":
+        elif job.kind in ("trial_subset", "trial_before_ref"):
             if job.cancel is None:
                 job.cancel = threading.Event()
             if (
                 self._active is not None
-                and self._active[1].kind == "trial_subset"
+                and self._active[1].kind in ("trial_subset", "trial_before_ref")
                 and self._active[1].trial_subset_key != job.trial_subset_key
                 and self._active[1].cancel is not None
             ):
@@ -1631,7 +1887,7 @@ class MainWindow(QMainWindow):
                 self._pending = job
             elif job.kind == "compare_ref":
                 self._pending_compare = job
-            elif job.kind == "trial_subset":
+            elif job.kind in ("trial_subset", "trial_before_ref"):
                 if self._pending_trial_subset is not None and self._pending_trial_subset.cancel is not None:
                     self._pending_trial_subset.cancel.set()
                 self._pending_trial_subset = job
@@ -1676,9 +1932,9 @@ class MainWindow(QMainWindow):
             # A save/export/crop preparation freezes a captured state. A pick
             # finishing meanwhile must not edit behind those disabled controls.
             valid = valid and not self._exporting
-        if job.kind in ("preview", "detail", "adjusting", "backdrop", "coach", "coach_check", "api_prepare", "composition_prepare", "wb_pick", "trial_subset"):
+        if job.kind in ("preview", "detail", "adjusting", "backdrop", "coach", "coach_check", "api_prepare", "composition_prepare", "wb_pick", "trial_subset", "trial_before_ref"):
             valid = valid and self.store.accepts(job.snapshot)
-        if job.kind == "trial_subset":
+        if job.kind in ("trial_subset", "trial_before_ref"):
             feedback = self.coach_text._feedback
             valid = (
                 valid
@@ -1718,6 +1974,17 @@ class MainWindow(QMainWindow):
         if valid and not self._closing:
             if job.kind == "agent_tool":
                 pass
+            elif job.kind == "trial_before_ref":
+                source_id = str(job.trial_subset_key[1])
+                if error is not None:
+                    self.coach_response.set_trial_before_reference_error(
+                        self.coach_text._feedback, source_id, str(error)
+                    )
+                else:
+                    ref_px, ref_info = result
+                    self.coach_response.set_trial_before_reference(
+                        self.coach_text._feedback, source_id, ref_px, ref_info
+                    )
             elif job.kind == "trial_subset":
                 sub_idx = job.trial_subset_key[3] if len(job.trial_subset_key) > 3 else None
                 if error is not None:
@@ -1818,6 +2085,7 @@ class MainWindow(QMainWindow):
                 self._final_frame_binding = self._frame_binding(job.snapshot)
                 self.preview.set_quality("Quick preview")
                 self._show_metadata(metadata)
+                self._apply_compare_source_info(metadata)
                 self._record_render_details(job, elapsed, presentation=time.perf_counter() - presented)
                 self.status.clear()
                 self._view_changed()
@@ -1834,11 +2102,12 @@ class MainWindow(QMainWindow):
                 if self.store.preview_revision != job.snapshot.revision:
                     self.store.mark_preview(job.snapshot)
                 self._show_metadata(metadata)
+                self._apply_compare_source_info(metadata)
                 self._record_render_details(job, elapsed, presentation=time.perf_counter() - presented)
                 self.status.clear()
                 if self._compare_needs_reference():
                     self._request_compare_reference(defer=True)
-                options, _ = display_render_spec(job.snapshot)
+                options, _ = display_render_spec(job.snapshot, uncropped=self._compare_uncropped)
                 if (
                     not self.preview.has_current_full_frame()
                     and not self._interactive_preview
@@ -1854,7 +2123,8 @@ class MainWindow(QMainWindow):
                         snap,
                     )
             elif job.kind == "compare_ref":
-                pixels, _, _ = result
+                pixels, _, ref_info = result
+                self._apply_compare_source_info(ref_info)
                 if job.view_request is not None:
                     if self.preview.display_comparison_detail(pixels, job.view_request):
                         self._compare_ref_spec_key = job.compare_key
@@ -2001,14 +2271,14 @@ class MainWindow(QMainWindow):
                     self._wb_sampling = False
                     self.pick_wb.setEnabled(self.exposure_slider.isEnabled() and not self._exporting)
                 continue
-            if pending.kind in ("preview", "detail", "adjusting", "backdrop", "coach", "coach_check", "api_prepare", "composition_prepare", "wb_pick", "trial_subset") and not self.store.accepts(pending.snapshot):
+            if pending.kind in ("preview", "detail", "adjusting", "backdrop", "coach", "coach_check", "api_prepare", "composition_prepare", "wb_pick", "trial_subset", "trial_before_ref") and not self.store.accepts(pending.snapshot):
                 if pending.cancel is not None:
                     pending.cancel.set()
                 if pending.kind == "wb_pick":
                     self._wb_sampling = False
                     self.pick_wb.setEnabled(self.exposure_slider.isEnabled() and not self._exporting)
                 continue
-            if pending.kind == "trial_subset":
+            if pending.kind in ("trial_subset", "trial_before_ref"):
                 feedback = self.coach_text._feedback
                 if (
                     pending.coach_token != self._coach_generation
@@ -2188,13 +2458,138 @@ class MainWindow(QMainWindow):
                 self._compare_ref_snapshot_id = None
         return None
 
+    def _call_engine_render(self, state: ProbeState, *, ref_mode: str, uncropped: bool):
+        if "render" in self.engine.__dict__:
+            return self.engine.render(state)
+        return self.engine.render(state, compare_ref_mode=ref_mode, compare_uncropped=uncropped)
+
+    def _call_engine_detail(self, state: ProbeState, request: DetailRequest, *, ref_mode: str, uncropped: bool):
+        if "detail" in self.engine.__dict__:
+            return self.engine.detail(state, request)
+        return self.engine.detail(state, request, compare_ref_mode=ref_mode, compare_uncropped=uncropped)
+
+    def _call_engine_render_reference(
+        self,
+        state: ProbeState,
+        ref_snapshot=None,
+        request: DetailRequest | None = None,
+        *,
+        ref_mode: str,
+        uncropped: bool,
+    ):
+        if "render_reference" in self.engine.__dict__:
+            if request is not None:
+                return self.engine.render_reference(state, ref_snapshot, request)
+            return self.engine.render_reference(state, ref_snapshot)
+        return self.engine.render_reference(state, ref_snapshot, request, ref_mode=ref_mode, uncropped=uncropped)
+
+    def _apply_compare_source_info(self, info) -> None:
+        if not isinstance(info, dict) or "compare_source" not in info:
+            return
+        src = str(info.get("compare_source") or "")
+        reason = str(info.get("compare_fallback_reason") or "")
+        if src == self._compare_resolved_source and reason == self._compare_fallback_reason:
+            return
+        self._compare_resolved_source = src
+        self._compare_fallback_reason = reason
+        self._sync_compare_labels()
+        self._refresh_view_notice()
+
+    def _compare_before_text(self, zh: bool) -> tuple[str, str]:
+        """Return (short_label, fallback_suffix) for the active non-snapshot Before reference."""
+        state = self.store.current
+        cropped = bool(
+            self._compare_uncropped
+            and state is not None
+            and (state.composition != Composition() or state.lens_corrections.distortion != 0.0)
+        )
+        uncrop_suffix = ("（未裁剪）" if zh else " (uncropped)") if cropped else ""
+        if self._compare_ref_mode == "raw_baseline":
+            return (("RAW 初始显影" if zh else "RAW baseline") + uncrop_suffix), ""
+        # camera_as_shot mode
+        if self._compare_resolved_source in ("embedded_jpeg", "embedded_bitmap"):
+            return (("拍照原片" if zh else "Camera as-shot") + uncrop_suffix), ""
+        if self._compare_resolved_source == "raw_baseline_fallback":
+            suffix = (
+                "（无相机内嵌预览，已回退 RAW 基准）"
+                if zh
+                else " (Camera preview unavailable; using RAW baseline)"
+            )
+            return (("RAW 基准" if zh else "Baseline") + uncrop_suffix), suffix
+        # Before first resolution in camera_as_shot mode: label as Camera as-shot.
+        return (("拍照原片" if zh else "Camera as-shot") + uncrop_suffix), ""
+
+    def _sync_compare_ref_menu(self) -> None:
+        if hasattr(self, "compare_ref_actions"):
+            for mode_id, act in self.compare_ref_actions.items():
+                act.blockSignals(True)
+                act.setChecked(mode_id == self._compare_ref_mode)
+                act.blockSignals(False)
+        if hasattr(self, "compare_uncropped_action"):
+            self.compare_uncropped_action.blockSignals(True)
+            self.compare_uncropped_action.setChecked(self._compare_uncropped)
+            self.compare_uncropped_action.blockSignals(False)
+
+    def set_compare_reference_mode(self, mode: str) -> None:
+        if mode not in COMPARE_REFERENCE_MODES:
+            raise ValueError(f"Unknown compare reference mode: {mode}")
+        if mode == self._compare_ref_mode:
+            self._sync_compare_ref_menu()
+            return
+        self._compare_ref_mode = mode
+        self._compare_resolved_source = ""
+        self._compare_fallback_reason = ""
+        self._sync_compare_ref_menu()
+        self._sync_compare_labels()
+        self._refresh_view_notice()
+        state = self.store.current
+        if state is None or self._exporting:
+            return
+        if self._compare_needs_reference():
+            self._compare_ref_spec_key = None
+            self._compare_ref_quick_ready = False
+            self._compare_ref_detail_gen = None
+            self.preview.clear_comparison_buffers()
+            self._request_compare_reference()
+        elif state.compare_baseline:
+            self.request_preview()
+
+    def set_compare_uncropped(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        if enabled == self._compare_uncropped:
+            self._sync_compare_ref_menu()
+            return
+        self._compare_uncropped = enabled
+        self._sync_compare_ref_menu()
+        state = self.store.current
+        if state is None or self._exporting:
+            self._sync_compare_labels()
+            self._refresh_view_notice()
+            return
+        has_crop = state.composition != Composition() or state.lens_corrections.distortion != 0.0
+        if enabled and has_crop and self._split_compare:
+            # Uncropped full original cannot pixel-align in Split Wipe; switch cleanly to full Before view.
+            self.change_compare(True)
+            return
+        self._sync_compare_labels()
+        self._refresh_view_notice()
+        if state.compare_baseline:
+            self.request_preview()
+        elif self._compare_needs_reference():
+            self._compare_ref_spec_key = None
+            self._compare_ref_quick_ready = False
+            self._compare_ref_detail_gen = None
+            self.preview.clear_comparison_buffers()
+            self._request_compare_reference()
+
     def _current_compare_spec_key(self):
         state = self.store.current
         if state is None:
             return None
         ref_snap = self._compare_ref_target()
-        options, values = comparison_reference_spec(state, ref_snap)
-        target_id = f"snap:{ref_snap.id}" if ref_snap is not None else "baseline"
+        uncropped = bool(self._compare_uncropped and ref_snap is None and not self._split_compare)
+        options, values = comparison_reference_spec(state, ref_snap, uncropped=uncropped)
+        target_id = f"snap:{ref_snap.id}" if ref_snap is not None else f"{self._compare_ref_mode}:{int(uncropped)}"
         return (state.photo_id, state.session_id, target_id, options, values)
 
     def _compare_needs_reference(self) -> bool:
@@ -2217,11 +2612,11 @@ class MainWindow(QMainWindow):
             else:
                 loading = f"正在加载快照: {short}…" if zh else f"Loading {short}…"
         else:
-            before = "原片基准" if zh else "Baseline"
+            before, _ = self._compare_before_text(zh)
             if failed:
-                loading = "原片基准不可用" if zh else "Baseline unavailable"
+                loading = f"{before}不可用" if zh else f"{before} unavailable"
             else:
-                loading = "正在加载原片基准…" if zh else "Loading Baseline…"
+                loading = f"正在加载{before}…" if zh else f"Loading {before}…"
         after = "编辑效果" if zh else "Edited"
         self.preview.set_comparison_labels(before, after, loading)
 
@@ -2254,7 +2649,11 @@ class MainWindow(QMainWindow):
         self._compare_ref_spec_key = None
         self._compare_ref_quick_ready = False
         self._compare_ref_detail_gen = None
+        self._compare_uncropped = False
+        self._compare_resolved_source = ""
+        self._compare_fallback_reason = ""
         self._pending_compare = None
+        self._sync_compare_ref_menu()
         if hasattr(self, "hold_before_button"):
             self._set_hold_button_visual(False)
         self.preview.set_hold_before(False)
@@ -2339,10 +2738,14 @@ class MainWindow(QMainWindow):
                 and self._pending_compare.view_request.generation == req.generation
             ):
                 return None
+            ref_mode = self._compare_ref_mode
+            uncropped = bool(self._compare_uncropped and ref_snap is None and not self._split_compare)
             return Job(
                 "compare_ref",
                 self._generation,
-                lambda s=state, rs=ref_snap, r=req: self.engine.render_reference(s, rs, r),
+                lambda s=state, rs=ref_snap, r=req, rm=ref_mode, uc=uncropped: self._call_engine_render_reference(
+                    s, rs, r, ref_mode=rm, uncropped=uc
+                ),
                 state,
                 view_request=req,
                 compare_key=spec_key,
@@ -2357,10 +2760,14 @@ class MainWindow(QMainWindow):
             and self._pending_compare.view_request is None
         ):
             return None
+        ref_mode = self._compare_ref_mode
+        uncropped = bool(self._compare_uncropped and ref_snap is None and not self._split_compare)
         return Job(
             "compare_ref",
             self._generation,
-            lambda s=state, rs=ref_snap: self.engine.render_reference(s, rs),
+            lambda s=state, rs=ref_snap, rm=ref_mode, uc=uncropped: self._call_engine_render_reference(
+                s, rs, ref_mode=rm, uncropped=uc
+            ),
             state,
             compare_key=spec_key,
         )
@@ -2453,7 +2860,13 @@ class MainWindow(QMainWindow):
                 short_name = snap.name if len(snap.name) <= 18 else snap.name[:17] + "…"
                 text = f"按住查看快照：{short_name}" if zh else f"Peeking snapshot: {short_name}"
             else:
-                text = "按住查看原片基准" if zh else "Peeking: Baseline"
+                before_lbl, fallback_suffix = self._compare_before_text(zh)
+                text = (f"按住查看{before_lbl}" if zh else f"Peeking: {before_lbl}") + fallback_suffix
+            self.view_notice.setText(text)
+            return
+        if state and state.compare_baseline:
+            before_lbl, fallback_suffix = self._compare_before_text(zh)
+            text = (f"对比参考：{before_lbl}" if zh else f"Viewing: {before_lbl}") + fallback_suffix
             self.view_notice.setText(text)
             return
         if state and state.compare_snapshot is not None:
@@ -2475,7 +2888,12 @@ class MainWindow(QMainWindow):
                 short_name = snap.name if len(snap.name) <= 18 else snap.name[:17] + "…"
                 text = f"分屏对比：{short_name} | 编辑效果" if zh else f"Split wipe: {short_name} | Edited"
             else:
-                text = "分屏对比：原片基准 | 编辑效果" if zh else "Split wipe: Baseline | Edited"
+                before_lbl, fallback_suffix = self._compare_before_text(zh)
+                text = (
+                    f"分屏对比：{before_lbl} | 编辑效果"
+                    if zh
+                    else f"Split wipe: {before_lbl} | Edited"
+                ) + fallback_suffix
             self.view_notice.setText(text)
             return
         self.local_controller.show_notice()
@@ -2772,11 +3190,16 @@ class MainWindow(QMainWindow):
                 self._settle_timer.stop()
                 self._refining_preview |= self._has_formal_preview(self.store.current)
             self._stop_detail()
-            self.preview.set_composition(self.store.current.composition, distortion=self.store.current.lens_corrections.distortion)
+            state = self.store.current
+            uncropped_view = bool(state.compare_baseline and self._compare_uncropped)
+            self.preview.set_composition(
+                Composition() if uncropped_view else state.composition,
+                distortion=0.0 if uncropped_view else state.lens_corrections.distortion,
+            )
             self.preview.invalidate_edit("Adjusting" if interactive else "Refining")
             self.histogram.mark_updating()
-            state = self.store.current
             self._show_version()
+            ref_mode = self._compare_ref_mode
             if interactive:
                 if self._gesture_preview_edge is None:
                     self._gesture_preview_edge = ADJUSTING_MAX_EDGE
@@ -2786,16 +3209,27 @@ class MainWindow(QMainWindow):
                 self._queue(Job("adjusting", self._generation, lambda: self.engine.adjusting(state, request),
                                 state, view_request=request))
                 return
-            options, _ = display_render_spec(state)
+            options, _ = display_render_spec(state, uncropped=uncropped_view)
             if (self._refining_preview or (self.preview.needs_detail() and
                     self.engine.cache.full_identity == (state.photo_id, options))):
                 # Refine gestures through the formal path even at Fit. A cold
                 # full decode is paid once, not replaced with a false detail label.
                 request = self.preview.detail_request()
-                self._queue(Job("detail", self._generation, lambda: self.engine.detail(state, request),
-                                state, view_request=request))
+                self._queue(Job(
+                    "detail", self._generation,
+                    lambda s=state, r=request, rm=ref_mode, uc=uncropped_view: self._call_engine_detail(
+                        s, r, ref_mode=rm, uncropped=uc
+                    ),
+                    state, view_request=request,
+                ))
             else:
-                self._queue(Job("preview", self._generation, lambda: self.engine.render(state), state))
+                self._queue(Job(
+                    "preview", self._generation,
+                    lambda s=state, rm=ref_mode, uc=uncropped_view: self._call_engine_render(
+                        s, ref_mode=rm, uncropped=uc
+                    ),
+                    state,
+                ))
 
     def _has_formal_preview(self, state):
         """Keep settled quality for this photo session across passive refreshes."""
@@ -2805,11 +3239,24 @@ class MainWindow(QMainWindow):
     def _resume_preview_job(self, state):
         """Resume the intended final quality after output/coach work drops a render."""
         self._refining_preview |= self._has_formal_preview(state)
+        ref_mode = self._compare_ref_mode
+        uncropped_view = bool(state.compare_baseline and self._compare_uncropped)
         if self._refining_preview:
             request = self.preview.detail_request()
-            return Job("detail", self._generation, lambda: self.engine.detail(state, request),
-                       state, view_request=request)
-        return Job("preview", self._generation, lambda: self.engine.render(state), state)
+            return Job(
+                "detail", self._generation,
+                lambda s=state, r=request, rm=ref_mode, uc=uncropped_view: self._call_engine_detail(
+                    s, r, ref_mode=rm, uncropped=uc
+                ),
+                state, view_request=request,
+            )
+        return Job(
+            "preview", self._generation,
+            lambda s=state, rm=ref_mode, uc=uncropped_view: self._call_engine_render(
+                s, ref_mode=rm, uncropped=uc
+            ),
+            state,
+        )
 
     def _view_status(self) -> None:
         from .i18n import get_language
@@ -2922,14 +3369,21 @@ class MainWindow(QMainWindow):
             return
         # A quick render already queued for the current edit takes precedence.
         state = self.store.current
-        options, _ = display_render_spec(state)
+        uncropped_view = bool(state.compare_baseline and self._compare_uncropped)
+        options, _ = display_render_spec(state, uncropped=uncropped_view)
         if (not self._refining_preview and self.store.preview_revision != state.revision and
                 self.engine.cache.full_identity != (state.photo_id, options)):
             return
         state, request = self.store.current, self.preview.detail_request()
+        ref_mode = self._compare_ref_mode
         self.preview.set_quality("Refining" if self._refining_preview else "Loading detail")
-        self._queue(Job("detail", self._generation, lambda: self.engine.detail(state, request),
-                        state, view_request=request))
+        self._queue(Job(
+            "detail", self._generation,
+            lambda s=state, r=request, rm=ref_mode, uc=uncropped_view: self._call_engine_detail(
+                s, r, ref_mode=rm, uncropped=uc
+            ),
+            state, view_request=request,
+        ))
 
     def _export_full_dimensions(self, state: ProbeState) -> tuple[int, int] | None:
         if (
@@ -3179,7 +3633,7 @@ class MainWindow(QMainWindow):
             if self._pending_trial_subset.cancel is not None:
                 self._pending_trial_subset.cancel.set()
             self._pending_trial_subset = None
-        if self._active is not None and self._active[1].kind == "trial_subset":
+        if self._active is not None and self._active[1].kind in ("trial_subset", "trial_before_ref"):
             if self._active[1].cancel is not None:
                 self._active[1].cancel.set()
 
@@ -4544,6 +4998,35 @@ class MainWindow(QMainWindow):
             ))
         return True
 
+    def _request_trial_before_reference(self, source_id: str) -> None:
+        state = self.store.current
+        feedback = self.coach_text._feedback
+        if (
+            self._closing
+            or self._exporting
+            or state is None
+            or feedback is None
+            or source_id not in ("camera_as_shot", "raw_baseline")
+        ):
+            return
+        self._trial_subset_token += 1
+        token = self._trial_subset_token
+        cancel = threading.Event()
+        ref_key = (weakref.ref(feedback), source_id, token)
+        self._queue(
+            Job(
+                "trial_before_ref",
+                self._generation,
+                lambda s=state, rm=source_id, c=cancel: self.engine.render_trial_reference(
+                    s, ref_mode=rm, cancel=c
+                ),
+                state,
+                coach_token=self._coach_generation,
+                cancel=cancel,
+                trial_subset_key=ref_key,
+            )
+        )
+
     def _request_trial_subset_preview(self, selected_ids: tuple[str, ...]) -> None:
         state = self.store.current
         feedback = self.coach_text._feedback
@@ -4799,6 +5282,58 @@ class MainWindow(QMainWindow):
             raise err
         return res
 
+    def _confirm_budget_shortfall(self, budget: SessionBudget, requested_turns: int, reason: str) -> int | None:
+        """Explicitly notify the user when remaining session budget cannot cover requested_turns (never silently downgrade)."""
+        from .i18n import tr
+
+        affordable = 0
+        for candidate in range(requested_turns - 1, 0, -1):
+            if budget.can_authorize_turns(candidate) is None:
+                affordable = candidate
+                break
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle(tr("Session budget insufficient for turn limit", "当前会话预算不足"))
+        if affordable >= 1:
+            detail = tr(
+                f"{reason}\n\n"
+                f"PhotoCoach will not silently downgrade your {requested_turns}-turn verification budget. "
+                f"You can run explicitly with up to {affordable} turn(s), raise your session budget, or cancel.",
+                f"{reason}\n\n"
+                f"PhotoCoach 不会静默降级你请求的 {requested_turns} 轮验证上限。"
+                f"你可以明确选择以剩余 {affordable} 轮运行、先提高会话预算，或取消本次请求。",
+            )
+        else:
+            detail = tr(
+                f"{reason}\n\nRaise your session budget in AI settings or cancel.",
+                f"{reason}\n\n请在 AI 设置中提高当前会话预算，或取消本次请求。",
+            )
+        box.setText(detail)
+        use_affordable_btn = None
+        if affordable >= 1:
+            use_affordable_btn = box.addButton(
+                tr(f"Run with {affordable} turn(s)", f"以 {affordable} 轮运行"),
+                QMessageBox.ButtonRole.AcceptRole,
+            )
+        adjust_btn = box.addButton(tr("Adjust budget…", "调整预算…"), QMessageBox.ButtonRole.ActionRole)
+        cancel_btn = box.addButton(tr("Cancel", "取消"), QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(cancel_btn)
+        box.exec()
+        clicked = box.clickedButton()
+        if use_affordable_btn is not None and clicked is use_affordable_btn:
+            return affordable
+        if clicked is adjust_btn:
+            QTimer.singleShot(0, self.configure_api)
+        return None
+
+    def _save_agent_preferences(self, prefs: dict[str, object]) -> None:
+        self._agent_preferences = dict(prefs)
+        if self.ui_settings_store is not None:
+            try:
+                self.ui_settings_store.save_agent_preferences(self._agent_preferences)
+            except SettingsError:
+                pass
+
     def review_api_request(self, request, job) -> None:
         if (self._closing or self._network_active or self._reviewing or not self.api_settings or
                 self.coach_mode.currentIndex() != 1 or self.coach.paused or self._exporting or
@@ -4828,23 +5363,39 @@ class MainWindow(QMainWindow):
         else:
             effective_cfg = settings.config
         skip_session = False
-        max_turns = 1
-        retouch_mode = "full_retouch"
+        turn_policy = str(self._agent_preferences.get("turn_policy") or "auto")
+        max_turns = auto_turn_limit_for_protocol(effective_cfg.protocol)
+        max_trials: int | None = None
+        retouch_mode = str(self._agent_preferences.get("retouch_mode") or "full_retouch")
         self._reviewing = True
         self._update_coach_status()
         try:
             if self._review_settings is settings:
                 accepted = True
                 include_before = self._review_include_before
-                max_turns = getattr(self, "_review_max_turns", 1)
+                turn_policy = getattr(self, "_review_turn_policy", "auto")
+                max_turns = getattr(self, "_review_max_turns", max_turns)
+                max_trials = getattr(self, "_review_max_trials", None)
                 retouch_mode = getattr(self, "_review_retouch_mode", "full_retouch")
             else:
-                dialog = SendReviewDialog(self, request, effective_cfg, budget)
+                try:
+                    dialog = SendReviewDialog(
+                        self, request, effective_cfg, budget, agent_preferences=self._agent_preferences
+                    )
+                except TypeError:
+                    dialog = SendReviewDialog(self, request, effective_cfg, budget)
                 accepted = dialog.exec() == QDialog.DialogCode.Accepted
                 include_before = dialog.include_before.isChecked()
                 skip_session = dialog.skip_session.isChecked()
+                if hasattr(dialog, "selected_turn_policy"):
+                    turn_policy = dialog.selected_turn_policy()
+                else:
+                    turn_policy = "custom"
                 max_turns = getattr(dialog, "selected_max_turns", lambda: 1)()
+                max_trials = getattr(dialog, "selected_max_trials", lambda: None)()
                 retouch_mode = getattr(dialog, "selected_retouch_mode", lambda: "full_retouch")()
+                if accepted and hasattr(dialog, "agent_preferences_snapshot"):
+                    self._save_agent_preferences(dialog.agent_preferences_snapshot())
                 dialog.deleteLater()
         finally:
             self._reviewing = False
@@ -4860,10 +5411,22 @@ class MainWindow(QMainWindow):
         if skip_session:
             self._review_settings = settings
             self._review_include_before = include_before
+            self._review_turn_policy = turn_policy
             self._review_max_turns = max_turns
+            self._review_max_trials = max_trials
             self._review_retouch_mode = retouch_mode
-        while max_turns > 1 and budget.can_authorize_turns(max_turns) is not None:
-            max_turns -= 1
+        if max_turns > 1:
+            shortfall = budget.can_authorize_turns(max_turns)
+            if shortfall is not None:
+                chosen = self._confirm_budget_shortfall(budget, max_turns, shortfall)
+                if chosen is None:
+                    self.coach_text.setPlainText(
+                        f"{shortfall} Request cancelled; no API attempt was made.",
+                        kind="cancelled",
+                    )
+                    return
+                max_turns = chosen
+                turn_policy = "custom"
         if max_turns <= 1:
             retouch_mode = "coach"
         try:
@@ -4884,13 +5447,38 @@ class MainWindow(QMainWindow):
             return
         cancel = threading.Event()
         use_agent_loop = (max_turns > 1 and getattr(adapter, "supports_tools", False) and hasattr(adapter, "step"))
-        progress = AgentProgress(max_turns) if use_agent_loop else TransportProgress()
+        run_budget = resolve_run_budget(
+            effective_cfg.protocol,
+            turn_policy=turn_policy,
+            custom_max_turns=max_turns if turn_policy == "custom" else None,
+            custom_max_trials=max_trials if turn_policy == "custom" else None,
+            timeout_seconds=effective_cfg.timeout_seconds,
+            retouch_mode=retouch_mode,
+        )
+        progress = AgentProgress(run_budget.max_llm_turns) if use_agent_loop else TransportProgress()
         if effective_cfg.protocol == "ollama":
             progress.advance("local_preparing")
         job.coach_request = request
         local_config = self.local_config
         style_snippet = self.style_memory.prompt_snippet()
+        style_prof = self.style_memory.style_profile() if self.style_memory.enabled else None
+        active_style_profile = (
+            style_prof
+            if (style_prof and style_prof.get("sample_count", 0) >= 2 and style_prof.get("axes"))
+            else None
+        )
         working_snippet = self.agent_memory.prompt_snippet()
+        traj_digest = self.agent_memory.trajectory_digest(
+            job.snapshot.values,
+            events=self.store.project_events(),
+            photo_id=job.snapshot.photo_id,
+            session_id=job.snapshot.session_id,
+        )
+        active_traj_digest = (
+            traj_digest
+            if (traj_digest["snapshots_analyzed"] >= 2 or traj_digest["risk_level"] != "low" or traj_digest["undo_count"] > 0)
+            else None
+        )
         user_presets_snap = tuple(self._presets)
         snapshots_snap = tuple(self.store.snapshots)
 
@@ -4900,17 +5488,13 @@ class MainWindow(QMainWindow):
             runtime = AgentRuntime(
                 adapter,
                 build_default_tool_registry(),
-                run_budget=RunBudget(
-                    max_llm_turns=max_turns,
-                    max_tool_calls=min(48, max(12, max_turns * 4)),
-                    max_trial_renders=min(10, max(3, max_turns - 1)),
-                    max_wall_seconds=min(3600.0, max(120.0, float(effective_cfg.timeout_seconds) * max_turns)),
-                    retouch_mode=retouch_mode,
-                ),
+                run_budget=run_budget,
                 session_budget=budget,
                 playbook=self.playbook,
                 style_memory_snippet=style_snippet,
                 working_memory_snippet=working_snippet,
+                trajectory_digest=active_traj_digest,
+                style_profile=active_style_profile,
                 compactor=compact_conversation,
             )
             return runtime.run(
@@ -5305,6 +5889,90 @@ class MainWindow(QMainWindow):
             return self.engine.check_coach_trial(state, request, self.coach.analyze(request))
         self._queue(Job("coach", self._generation, analyze_current, state, token, automatic=automatic))
 
+    def _batch_connection_summary(self) -> tuple[bool, bool, str, str]:
+        settings = self.api_settings
+        if settings is None:
+            return False, False, "ollama", ""
+        cfg = settings.config
+        if cfg.protocol == "ollama":
+            model = self.local_config.model
+            host = urlsplit(self.local_config.endpoint).hostname or "127.0.0.1"
+            return True, False, "ollama", f"{model} · {host}"
+        host = urlsplit(cfg.endpoint).hostname or cfg.protocol
+        return True, True, cfg.protocol, f"{cfg.model} · {host}"
+
+    def _build_batch_adapter(self) -> tuple[ApiCoach, Any]:
+        settings = self.api_settings
+        if settings is None:
+            raise ValueError("Configure an AI Coach connection first.")
+        if settings.config.protocol == "ollama":
+            local_out = 0 if settings.config.max_output_tokens in (0, 4096, 8192) else settings.config.max_output_tokens
+            effective_cfg = replace(
+                settings.config,
+                endpoint=self.local_config.endpoint,
+                model=self.local_config.model,
+                max_output_tokens=local_out,
+            )
+            adapter = ApiCoach(effective_cfg, "")
+            if not getattr(self.local_config, "supports_tools", True):
+                adapter.supports_tools = False
+            return adapter, effective_cfg
+        effective_cfg = (
+            replace(
+                settings.config,
+                max_output_tokens=max(settings.config.max_output_tokens, 8192),
+                timeout_seconds=max(settings.config.timeout_seconds, 90),
+            )
+            if settings.config.protocol == "gemini"
+            and (settings.config.max_output_tokens <= 1500 or settings.config.timeout_seconds <= 60)
+            else settings.config
+        )
+        key = resolve_api_key(settings, self.credentials)
+        return ApiCoach(effective_cfg, key), effective_cfg
+
+    def _open_batch_review_target(self, target: Path) -> None:
+        if self._closing or self._exporting:
+            return
+        path = Path(target)
+        if not path.is_file():
+            return
+        if path.suffix.lower() == ".photocoach":
+            self.open_project(path)
+        else:
+            self.open_raw(path)
+        self.raise_()
+        self.activateWindow()
+
+    def open_batch_retouch(self) -> None:
+        if self._closing:
+            return
+        from .batch_ui import BatchRetouchDialog
+        from .i18n import get_language
+
+        style_prof = self.style_memory.style_profile() if self.style_memory.enabled else None
+        if self._batch_dialog is None:
+            self._batch_dialog = BatchRetouchDialog(
+                self,
+                adapter_factory=self._build_batch_adapter,
+                connection_summary_provider=self._batch_connection_summary,
+                user_presets=self._presets,
+                playbook=self.playbook,
+                style_memory_snippet=self.style_memory.prompt_snippet(),
+                style_profile=style_prof,
+                initial_export_options=self._last_export_options,
+                initial_export_format=self._last_export_format,
+                agent_preferences=self._agent_preferences,
+                lang=get_language(),
+            )
+            self._batch_dialog.openReviewRequested.connect(self._open_batch_review_target)
+        else:
+            self._batch_dialog.set_style_memory(self.style_memory.prompt_snippet(), style_prof)
+            self._batch_dialog.set_language(get_language())
+            self._batch_dialog.refresh_connection_status()
+        self._batch_dialog.show()
+        self._batch_dialog.raise_()
+        self._batch_dialog.activateWindow()
+
     def closeEvent(self, event) -> None:
         self.local_controller.layer.finish()
         self.spots_controller.layer.finish()
@@ -5320,6 +5988,8 @@ class MainWindow(QMainWindow):
         self.shortcuts_dialog.hide()
         self.photo_info.hide()
         self.preview_details.hide()
+        if self._batch_dialog is not None:
+            self._batch_dialog.close()
         if self._composition_dialog is not None:
             self._closing = True
             self._composition_dialog.reject()

@@ -754,10 +754,17 @@ def build_workspace(self) -> None:
     self.open_button.clicked.connect(self.choose_raw)
     self.save_project_button = QPushButton("Save")
     self.save_project_button.clicked.connect(self.save_project)
+    self.batch_button = QPushButton("Batch…")
+    self.batch_button.setObjectName("batchRetouchButton")
+    self.batch_button.setAccessibleName("Batch auto-retouch and save")
+    self.batch_button.setToolTip(
+        "Select a folder or multiple photos for automated verified AI retouching and auto-saving (originals stay read-only)."
+    )
+    self.batch_button.clicked.connect(self.open_batch_retouch)
     self.export_button = QPushButton("Export")
     self.export_button.setObjectName("exportAction")
     self.export_button.clicked.connect(self.choose_export)
-    for button in (self.open_button, self.save_project_button):
+    for button in (self.open_button, self.save_project_button, self.batch_button):
         toolbar.addWidget(button)
     self.filename = ElidedLabel()
     self.filename.setText("No photo open")
@@ -819,6 +826,7 @@ def build_workspace(self) -> None:
     self.fit_button.setCheckable(True)
     self.fit_button.setAccessibleName("Fit photo to canvas")
     self.fit_button.setToolTip("Fit whole photo to the viewport (or double-click canvas).")
+    self.fit_button.ensurePolished()
     self.fit_button.setMinimumWidth(max(44, self.fit_button.fontMetrics().horizontalAdvance(self.fit_button.text()) + 22))
     self.actual_size_button = QPushButton("100%")
     self.actual_size_button.clicked.connect(lambda: self.preview.actual_size())
@@ -827,6 +835,7 @@ def build_workspace(self) -> None:
     self.actual_size_button.setToolTip("Inspect native 1:1 pixels (100% zoom).")
     self.zoom_label = QLabel("Fit")
     self.zoom_label.setProperty("secondary", True)
+    self.zoom_label.ensurePolished()
     zoom_fm = self.zoom_label.fontMetrics()
     self.zoom_label.setFixedWidth(max(zoom_fm.horizontalAdvance('Fit · 800%'), zoom_fm.horizontalAdvance('适应 · 800%')) + 6)
     self.zoom_preset_button = QToolButton()
@@ -876,14 +885,45 @@ def build_workspace(self) -> None:
     self.compare = QPushButton("Baseline")
     self.compare.setCheckable(True)
     self.compare.setAccessibleName("Show baseline")
-    self.compare.setToolTip("Camera white balance and neutral tone/color through this RAW pipeline, keeping the current crop, angle and distortion; neutral vignetting and lateral CA for aligned comparison; not the camera JPEG.")
+    self.compare.setToolTip(
+        "View the Before reference (Camera as-shot embedded JPEG by default, or RAW initial development). "
+        "Use the arrow menu to switch reference or view the full uncropped original."
+    )
     self.compare.toggled.connect(self.change_compare)
+    self.compare_ref_button = QToolButton()
+    self.compare_ref_button.setObjectName("compareRefButton")
+    self.compare_ref_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+    self.compare_ref_button.setArrowType(Qt.ArrowType.DownArrow)
+    self.compare_ref_button.setFixedWidth(20)
+    self.compare_ref_button.setAccessibleName("Comparison reference options")
+    self.compare_ref_button.setToolTip(
+        "Switch Before reference between Camera as-shot (embedded JPEG) and RAW initial development, "
+        "or view the full uncropped original."
+    )
+    compare_ref_menu = self.compare_ref_menu = QMenu(self.compare_ref_button)
+    self.compare_ref_actions = {}
+    for mode_id, title in (
+        ("camera_as_shot", "Camera as-shot (embedded JPEG)"),
+        ("raw_baseline", "RAW initial development"),
+    ):
+        act = compare_ref_menu.addAction(title)
+        act.setCheckable(True)
+        act.setChecked(mode_id == "camera_as_shot")
+        act.triggered.connect(lambda checked=False, m=mode_id: self.set_compare_reference_mode(m))
+        self.compare_ref_actions[mode_id] = act
+    compare_ref_menu.addSeparator()
+    self.compare_uncropped_action = compare_ref_menu.addAction("Full uncropped original")
+    self.compare_uncropped_action.setCheckable(True)
+    self.compare_uncropped_action.setChecked(False)
+    self.compare_uncropped_action.toggled.connect(self.set_compare_uncropped)
+    self.compare_ref_button.setMenu(compare_ref_menu)
     self.edited_button = QPushButton("Edited")
     self.edited_button.setCheckable(True)
     self.edited_button.setChecked(True)
     self.edited_button.setAccessibleName("Show edited photo")
     self.edited_button.clicked.connect(lambda: self.change_compare(False))
     compare_row.addWidget(self.compare)
+    compare_row.addWidget(self.compare_ref_button)
     compare_row.addWidget(self.edited_button)
     self.split_compare_button = QPushButton("Split wipe")
     self.split_compare_button.setCheckable(True)
@@ -1323,6 +1363,7 @@ def _configure_tab_order(self) -> None:
     chain: list[QWidget] = [
         self.open_button,
         self.save_project_button,
+        self.batch_button,
         self.undo_button,
         self.redo_button,
         self.photo_info_button,
@@ -1333,6 +1374,7 @@ def _configure_tab_order(self) -> None:
         self.actual_size_button,
         self.zoom_preset_button,
         self.compare,
+        self.compare_ref_button,
         self.edited_button,
         self.split_compare_button,
         self.hold_before_button,
@@ -1524,6 +1566,7 @@ def build_coach(self) -> QWidget:
     self.coach_response.applySubsetRequested.connect(self._apply_coach_subset_suggestion)
     self.coach_response.trialSubsetPreviewRequested.connect(self._request_trial_subset_preview)
     self.coach_response.trialSubsetPreviewCancelled.connect(self._cancel_trial_subset_preview)
+    self.coach_response.trialBeforeSourceRequested.connect(self._request_trial_before_reference)
     self.coach_response.refineRequested.connect(self._prepare_candidate_refine)
     self.coach_text.setPlainText("Open a photo to ask your coach.")
     body.addWidget(self.coach_response, 1)

@@ -171,6 +171,18 @@ def apply_workspace_language(window, lang: str) -> None:
         window.open_raw_action.setText("打开 RAW 照片…" if zh else "Open RAW…")
     if hasattr(window, "open_project_button"):
         window.open_project_button.setText("打开工程…" if zh else "Open project…")
+    if hasattr(window, "open_batch_action"):
+        window.open_batch_action.setText("批量自动修图与保存…" if zh else "Batch auto-retouch…")
+    if hasattr(window, "batch_button"):
+        window.batch_button.setText("批量修图…" if zh else "Batch…")
+        window.batch_button.setAccessibleName("批量自动修图与保存" if zh else "Batch auto-retouch and save")
+        window.batch_button.setToolTip(
+            "选择文件夹或多张照片，执行带验证闸门的批量自动修图并同时保存成品图与 .photocoach 工程（原片只读）。"
+            if zh
+            else "Select a folder or multiple photos for automated verified AI retouching and auto-saving (originals stay read-only)."
+        )
+    if getattr(window, "_batch_dialog", None) is not None:
+        window._batch_dialog.set_language(lang)
     window.undo_button.setText("撤销" if zh else "Undo")
     window.redo_button.setText("重做" if zh else "Redo")
     window.save_project_button.setText("保存" if zh else "Save")
@@ -269,6 +281,33 @@ def apply_workspace_language(window, lang: str) -> None:
         "Overlays are never exported or sent to AI."
     )
     window.compare.setText("原片基准" if zh else "Baseline")
+    window.compare.setToolTip(
+        "查看对比基准（默认显示拍照原片机内直出图，也可通过右侧下拉菜单切换为 RAW 初始显影或查看完整未裁剪原片）。"
+        if zh
+        else "View the Before reference (Camera as-shot embedded JPEG by default, or RAW initial development). "
+        "Use the arrow menu to switch reference or view the full uncropped original."
+    )
+    if hasattr(window, "compare_ref_button"):
+        window.compare_ref_button.setAccessibleName("对比基准选项" if zh else "Comparison reference options")
+        window.compare_ref_button.setToolTip(
+            "切换对比参考源（拍照原片机内直出 / RAW 初始显影），或切换查看完整未裁剪原片。"
+            if zh
+            else "Switch Before reference between Camera as-shot (embedded JPEG) and RAW initial development, "
+            "or view the full uncropped original."
+        )
+    if hasattr(window, "compare_ref_actions"):
+        if "camera_as_shot" in window.compare_ref_actions:
+            window.compare_ref_actions["camera_as_shot"].setText(
+                "拍照原片（机内直出）" if zh else "Camera as-shot (embedded JPEG)"
+            )
+        if "raw_baseline" in window.compare_ref_actions:
+            window.compare_ref_actions["raw_baseline"].setText(
+                "RAW 初始显影" if zh else "RAW initial development"
+            )
+    if hasattr(window, "compare_uncropped_action"):
+        window.compare_uncropped_action.setText(
+            "查看完整未裁剪原片" if zh else "Full uncropped original"
+        )
     window.edited_button.setText("编辑效果" if zh else "Edited")
     if hasattr(window, "split_compare_button"):
         window.split_compare_button.setText("分屏对比" if zh else "Split wipe")

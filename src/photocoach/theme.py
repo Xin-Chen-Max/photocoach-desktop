@@ -63,9 +63,9 @@ QToolButton#subsectionToggle { text-align:left; background:#2f2f2f; border:1px s
 QToolButton#subsectionToggle:hover { background:#383838; border-color:#5a5a5a; }
 QToolButton#subsectionToggle:focus { border-color:#79afff; background:#343b44; }
 QPushButton[compact="true"], QToolButton[compact="true"] { padding:3px 8px; min-height:15px; font-size:12px; }
-#photoToolbar QPushButton, #photoToolbar QToolButton { padding:5px 7px; }
-#photoToolbar QToolButton#zoomPresetButton { padding:5px 2px; min-width:16px; }
-#photoToolbar QToolButton#zoomPresetButton::menu-indicator { image:none; width:0px; }
+#photoToolbar QPushButton, #photoToolbar QToolButton { padding:5px 6px; }
+#photoToolbar QToolButton#zoomPresetButton, #photoToolbar QToolButton#compareRefButton { padding:5px 2px; min-width:16px; }
+#photoToolbar QToolButton#zoomPresetButton::menu-indicator, #photoToolbar QToolButton#compareRefButton::menu-indicator { image:none; width:0px; }
 #holdBeforeButton[holding="true"] { background:#30445e; border-color:#79afff; color:white; }
 QMenu { background:#303030; border:1px solid #555555; padding:4px; }
 QMenu::item { padding:7px 24px 7px 12px; }

@@ -1,11 +1,14 @@
 """Bounded, cancellable native Ollama requests to a loopback instance (127.0.0.1)."""
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass
 import http.client
 import json
+import math
 import re
 import socket
+import struct
 import threading
 import time
 from typing import Any
@@ -19,6 +22,10 @@ MODEL_BYTES = 19_000_000_000  # Advisory registry size, not an exact pull manife
 DEFAULT_NUM_CTX = 16384
 MAX_NUM_CTX = 65536
 _NUM_CTX_STEPS = (16384, 24576, 32768, 49152, 65536)
+OLLAMA_BASE_IMAGE_TOKENS = 2200
+OLLAMA_MAX_IMAGE_TOKENS = 4096
+_OLLAMA_OVERHEAD_TOKENS = 1024
+_CJK_CHAR_RE = re.compile(r"[\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef]")
 _LOCK = threading.Lock()
 MAX_JSON = 2 * 1024 * 1024
 
@@ -574,44 +581,215 @@ def delete_installed_model(model: str, *, cancel: threading.Event | None = None,
     return res
 
 
+def _ollama_text_tokens(text: Any) -> int:
+    if not isinstance(text, str) or not text:
+        return 0
+    cjk = len(_CJK_CHAR_RE.findall(text))
+    non_cjk = len(text) - cjk
+    return (non_cjk // 3) + cjk + ((cjk + 3) // 4)
+
+
+def _decode_png_b64_size(b64_data: Any) -> tuple[int, int] | None:
+    if not isinstance(b64_data, str) or not b64_data:
+        return None
+    cleaned = "".join(b64_data.split())
+    if cleaned.startswith("data:") and "," in cleaned:
+        cleaned = cleaned.split(",", 1)[1]
+    prefix = cleaned[:36]
+    if len(prefix) < 32:
+        return None
+    usable = prefix[: (len(prefix) // 4) * 4]
+    try:
+        header = base64.b64decode(usable, validate=True)
+    except (ValueError, TypeError):
+        return None
+    if len(header) < 24 or header[:8] != b"\x89PNG\r\n\x1a\n" or header[12:16] != b"IHDR":
+        return None
+    w, h = struct.unpack(">II", header[16:24])
+    if 1 <= w <= 65536 and 1 <= h <= 65536:
+        return int(w), int(h)
+    return None
+
+
+def _ollama_image_tokens(img_entry: Any) -> int:
+    dims = _decode_png_b64_size(img_entry)
+    if dims is None:
+        return OLLAMA_BASE_IMAGE_TOKENS
+    w, h = dims
+    area = w * h
+    if area <= 262_144:
+        return OLLAMA_BASE_IMAGE_TOKENS
+    extra = int(math.ceil((area - 262_144) / 327.68))
+    return min(OLLAMA_MAX_IMAGE_TOKENS, OLLAMA_BASE_IMAGE_TOKENS + max(0, extra))
+
+
+def estimate_ollama_context_budget(
+    messages: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None,
+    tools: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None = None,
+    *,
+    output_tokens: int = 0,
+    base_ctx: int = DEFAULT_NUM_CTX,
+    schema: dict[str, Any] | None = None,
+    explicit_num_ctx: int | None = None,
+) -> dict[str, Any]:
+    """Compute a dynamic, prompt-content-free Ollama token budget split and num_ctx headroom."""
+    system_tokens = 0
+    text_tokens = 0
+    image_tokens = 0
+    image_count = 0
+    for msg in messages or ():
+        if not isinstance(msg, dict):
+            continue
+        role = msg.get("role")
+        content = msg.get("content")
+        if isinstance(content, str) and content:
+            toks = _ollama_text_tokens(content)
+            if role == "system":
+                system_tokens += toks
+            else:
+                text_tokens += toks
+        tool_name = msg.get("tool_name")
+        if isinstance(tool_name, str) and tool_name:
+            text_tokens += _ollama_text_tokens(tool_name)
+        tool_calls = msg.get("tool_calls")
+        if tool_calls:
+            try:
+                serialized_tc = json.dumps(tool_calls, ensure_ascii=False)
+            except TypeError:
+                serialized_tc = str(tool_calls)
+            text_tokens += _ollama_text_tokens(serialized_tc)
+        images = msg.get("images")
+        if isinstance(images, (list, tuple)):
+            for img in images:
+                image_count += 1
+                image_tokens += _ollama_image_tokens(img)
+
+    tool_schema_tokens = 0
+    if tools:
+        try:
+            serialized_tools = json.dumps(tools, ensure_ascii=False)
+        except TypeError:
+            serialized_tools = str(tools)
+        tool_schema_tokens = _ollama_text_tokens(serialized_tools)
+
+    format_schema_tokens = 0
+    if schema is not None:
+        try:
+            serialized_schema = json.dumps(schema, ensure_ascii=False)
+        except TypeError:
+            serialized_schema = str(schema)
+        format_schema_tokens = _ollama_text_tokens(serialized_schema)
+
+    out_val = int(output_tokens or 0)
+    reserved_output_tokens = min(8192, max(512, out_val if out_val > 0 else 4096))
+    overhead_tokens = _OLLAMA_OVERHEAD_TOKENS
+    estimated_prompt_tokens = (
+        system_tokens
+        + text_tokens
+        + image_tokens
+        + tool_schema_tokens
+        + format_schema_tokens
+        + overhead_tokens
+    )
+    estimated_total_tokens = estimated_prompt_tokens + reserved_output_tokens
+
+    floor_ctx = max(DEFAULT_NUM_CTX, int(base_ctx or DEFAULT_NUM_CTX), estimated_total_tokens)
+    selected_num_ctx = MAX_NUM_CTX
+    ctx_step_index = len(_NUM_CTX_STEPS) - 1
+    for idx, step in enumerate(_NUM_CTX_STEPS):
+        if floor_ctx <= step:
+            selected_num_ctx = step
+            ctx_step_index = idx
+            break
+
+    if explicit_num_ctx is not None and type(explicit_num_ctx) is int and explicit_num_ctx > 0:
+        selected_num_ctx = max(selected_num_ctx, explicit_num_ctx)
+        matched_idx = None
+        for idx, step in enumerate(_NUM_CTX_STEPS):
+            if selected_num_ctx <= step:
+                matched_idx = idx
+                break
+        ctx_step_index = matched_idx if matched_idx is not None else len(_NUM_CTX_STEPS) - 1
+
+    next_step_num_ctx = (
+        _NUM_CTX_STEPS[ctx_step_index + 1]
+        if 0 <= ctx_step_index + 1 < len(_NUM_CTX_STEPS) and selected_num_ctx < MAX_NUM_CTX
+        else None
+    )
+    headroom_tokens = max(0, selected_num_ctx - estimated_total_tokens)
+    overflow_tokens = max(0, estimated_total_tokens - selected_num_ctx)
+    capped_at_max_ctx = bool(estimated_total_tokens > MAX_NUM_CTX)
+    utilization_pct = round(min(999.9, (100.0 * estimated_total_tokens) / max(1, selected_num_ctx)), 1)
+    return {
+        "system_tokens": int(system_tokens),
+        "text_tokens": int(text_tokens),
+        "image_tokens": int(image_tokens),
+        "tool_schema_tokens": int(tool_schema_tokens),
+        "format_schema_tokens": int(format_schema_tokens),
+        "reserved_output_tokens": int(reserved_output_tokens),
+        "overhead_tokens": int(overhead_tokens),
+        "estimated_prompt_tokens": int(estimated_prompt_tokens),
+        "estimated_total_tokens": int(estimated_total_tokens),
+        "image_count": int(image_count),
+        "selected_num_ctx": int(selected_num_ctx),
+        "ctx_step_index": int(ctx_step_index),
+        "next_step_num_ctx": next_step_num_ctx,
+        "headroom_tokens": int(headroom_tokens),
+        "overflow_tokens": int(overflow_tokens),
+        "utilization_pct": float(utilization_pct),
+        "capped_at_max_ctx": capped_at_max_ctx,
+    }
+
+
+def estimate_ollama_payload_budget(
+    payload: dict[str, Any],
+    *,
+    output_tokens: int = 0,
+    base_ctx: int | None = None,
+) -> dict[str, Any]:
+    """Estimate token budget splits and headroom directly from a built Ollama /api/chat payload."""
+    if not isinstance(payload, dict):
+        return estimate_ollama_context_budget((), output_tokens=output_tokens, base_ctx=base_ctx or DEFAULT_NUM_CTX)
+    options = payload.get("options") if isinstance(payload.get("options"), dict) else {}
+    raw_predict = options.get("num_predict")
+    eff_output = int(output_tokens) if int(output_tokens or 0) > 0 else (
+        int(raw_predict) if type(raw_predict) is int and raw_predict > 0 else 0
+    )
+    model_name = payload.get("model") if isinstance(payload.get("model"), str) else ""
+    curated = get_curated_model(model_name) if model_name else None
+    resolved_base_ctx = (
+        int(base_ctx)
+        if base_ctx is not None
+        else (curated.default_num_ctx if curated is not None else DEFAULT_NUM_CTX)
+    )
+    explicit_ctx = options.get("num_ctx") if type(options.get("num_ctx")) is int else None
+    raw_schema = payload.get("format") if isinstance(payload.get("format"), dict) else None
+    return estimate_ollama_context_budget(
+        payload.get("messages") if isinstance(payload.get("messages"), (list, tuple)) else (),
+        payload.get("tools") if isinstance(payload.get("tools"), (list, tuple)) else None,
+        output_tokens=eff_output,
+        base_ctx=resolved_base_ctx,
+        schema=raw_schema,
+        explicit_num_ctx=explicit_ctx,
+    )
+
+
 def _estimate_required_num_ctx(
     messages: list[dict[str, Any]],
     tools: list[dict[str, Any]] | None,
     output_tokens: int,
     base_ctx: int,
+    schema: dict[str, Any] | None = None,
 ) -> int:
-    text_chars = 0
-    image_count = 0
-    for msg in messages or ():
-        if not isinstance(msg, dict):
-            continue
-        content = msg.get("content")
-        if isinstance(content, str):
-            text_chars += len(content)
-        tool_name = msg.get("tool_name")
-        if isinstance(tool_name, str):
-            text_chars += len(tool_name)
-        tool_calls = msg.get("tool_calls")
-        if tool_calls:
-            try:
-                text_chars += len(json.dumps(tool_calls, ensure_ascii=False))
-            except TypeError:
-                text_chars += len(str(tool_calls))
-        images = msg.get("images")
-        if isinstance(images, (list, tuple)):
-            image_count += len(images)
-    if tools:
-        try:
-            text_chars += len(json.dumps(tools, ensure_ascii=False))
-        except TypeError:
-            text_chars += len(str(tools))
-    reserved_out = min(8192, max(512, int(output_tokens) if int(output_tokens) > 0 else 4096))
-    needed = (text_chars // 3) + (image_count * 2200) + reserved_out + 1024
-    floor_ctx = max(DEFAULT_NUM_CTX, int(base_ctx or DEFAULT_NUM_CTX), needed)
-    for step in _NUM_CTX_STEPS:
-        if floor_ctx <= step:
-            return step
-    return MAX_NUM_CTX
+    return int(
+        estimate_ollama_context_budget(
+            messages,
+            tools,
+            output_tokens=output_tokens,
+            base_ctx=base_ctx,
+            schema=schema,
+        )["selected_num_ctx"]
+    )
 
 
 def chat_payload(
@@ -629,7 +807,7 @@ def chat_payload(
         raise LocalError("model")
     curated = get_curated_model(model)
     base_ctx = int(num_ctx or (curated.default_num_ctx if curated else DEFAULT_NUM_CTX))
-    effective_ctx = _estimate_required_num_ctx(messages, tools, output_tokens, base_ctx)
+    effective_ctx = _estimate_required_num_ctx(messages, tools, output_tokens, base_ctx, schema=schema)
     thinking_model = model_has_thinking(model, port=port, has_thinking=has_thinking)
     thinking_active = bool(thinking_model and tools)
     num_predict = -1 if int(output_tokens) <= 0 else int(output_tokens)

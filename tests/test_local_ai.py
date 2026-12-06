@@ -1193,6 +1193,71 @@ def test_local_models_dialog_accessibility_tab_order_high_dpi_and_esc(tmp_path):
         app.processEvents()
 
 
+def test_round37_ollama_context_budget_splits_and_image_scaling():
+    import base64
+    from io import BytesIO
+    from PIL import Image
+
+    def _png_b64(w: int, h: int) -> str:
+        buf = BytesIO()
+        Image.new("RGB", (w, h), (90, 120, 140)).save(buf, format="PNG")
+        return base64.b64encode(buf.getvalue()).decode("ascii")
+
+    b64_64 = _png_b64(64, 64)
+    b64_512 = _png_b64(512, 512)
+    b64_768x512 = _png_b64(768, 512)
+    b64_768 = _png_b64(768, 768)
+
+    est_small = client.estimate_ollama_context_budget([{"role": "user", "content": "hi", "images": [b64_64]}])
+    est_512 = client.estimate_ollama_context_budget([{"role": "user", "content": "hi", "images": [b64_512]}])
+    est_hi = client.estimate_ollama_context_budget([{"role": "user", "content": "hi", "images": [b64_768x512]}])
+    est_sq = client.estimate_ollama_context_budget([{"role": "user", "content": "hi", "images": [b64_768]}])
+    assert est_small["image_tokens"] == client.OLLAMA_BASE_IMAGE_TOKENS == 2200
+    assert est_512["image_tokens"] == 2200
+    assert est_hi["image_tokens"] == 2600
+    assert est_sq["image_tokens"] == 3200
+    assert est_sq["image_count"] == 1
+    assert client.estimate_ollama_context_budget([{"role": "user", "content": "hi", "images": ["not-valid-png!"]}])["image_tokens"] == 2200
+
+    # CJK characters carry higher token density than raw len // 3 ASCII counting
+    ascii_txt = "a" * 300
+    cjk_txt = "影" * 300
+    b_ascii = client.estimate_ollama_context_budget([{"role": "user", "content": ascii_txt}])
+    b_cjk = client.estimate_ollama_context_budget([{"role": "user", "content": cjk_txt}])
+    assert b_ascii["text_tokens"] == 100
+    assert b_cjk["text_tokens"] > b_ascii["text_tokens"]
+
+    # Tool schema vs format schema split and wire alignment with chat_payload
+    sample_tools = [{"type": "function", "function": {"name": "inspect_region_100pct", "description": "Inspect crop", "parameters": {"type": "object"}}}]
+    sample_schema = {"type": "object", "properties": {"answer": {"type": "string"}}, "required": ["answer"]}
+    payload_tools = client.chat_payload(
+        client.MODEL,
+        [{"role": "system", "content": "SECRET_SYS_PROMPT"}, {"role": "user", "content": "SECRET_USER_PROMPT", "images": [b64_768x512, b64_768x512]}],
+        tools=sample_tools,
+    )
+    diag_tools = client.estimate_ollama_payload_budget(payload_tools)
+    assert diag_tools["selected_num_ctx"] == payload_tools["options"]["num_ctx"]
+    assert diag_tools["system_tokens"] > 0 and diag_tools["tool_schema_tokens"] > 0 and diag_tools["format_schema_tokens"] == 0
+    assert diag_tools["image_tokens"] == 5200
+    assert "SECRET_SYS_PROMPT" not in json.dumps(diag_tools) and "SECRET_USER_PROMPT" not in json.dumps(diag_tools)
+
+    payload_fmt = client.chat_payload(
+        client.MODEL,
+        [{"role": "system", "content": "sys"}, {"role": "user", "content": "usr", "images": [b64_768]}],
+        schema=sample_schema,
+    )
+    diag_fmt = client.estimate_ollama_payload_budget(payload_fmt)
+    assert diag_fmt["format_schema_tokens"] > 0 and diag_fmt["tool_schema_tokens"] == 0
+
+    # Overflow past MAX_NUM_CTX sets capped_at_max_ctx and overflow_tokens without raising
+    huge_b = client.estimate_ollama_context_budget([{"role": "user", "content": "x" * 240_000}])
+    assert huge_b["selected_num_ctx"] == client.MAX_NUM_CTX
+    assert huge_b["capped_at_max_ctx"] is True
+    assert huge_b["overflow_tokens"] > 0 and huge_b["headroom_tokens"] == 0
+    assert huge_b["next_step_num_ctx"] is None
+
+
+
 
 
 

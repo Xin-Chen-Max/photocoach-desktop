@@ -177,7 +177,7 @@ def test_four_protocols_tool_roundtrip_and_multimodal_crop(protocol):
 
     adapter = api.ApiCoach(cfg, "" if protocol == "ollama" else "test-api-key", transport=transport)
     session_budget = SessionBudget(call_limit=5)
-    runtime = AgentRuntime(adapter, build_default_tool_registry(), run_budget=RunBudget(max_llm_turns=3),
+    runtime = AgentRuntime(adapter, build_default_tool_registry(), run_budget=RunBudget(max_llm_turns=3, verify_before_finalize=False),
                            session_budget=session_budget)
     crop_patch = np.full((128, 128, 3), 90, dtype=np.uint8)
 
@@ -387,7 +387,7 @@ def test_transient_mid_run_api_error_recovers_verified_best_trial(error_code):
     runtime = AgentRuntime(
         api.ApiCoach(cfg, "test-key", transport=transport),
         build_default_tool_registry(),
-        run_budget=RunBudget(max_llm_turns=3),
+        run_budget=RunBudget(max_llm_turns=3, verify_before_finalize=False),
         session_budget=budget,
     )
     res = runtime.run(request, state=state, render_trial=render_trial)
@@ -513,7 +513,7 @@ def test_agent_runtime_precomputes_lighting_anchors_and_retries_turn2_rate_limit
     runtime = AgentRuntime(
         api.ApiCoach(cfg, "test-key", transport=transport),
         build_default_tool_registry(),
-        run_budget=RunBudget(max_llm_turns=3),
+        run_budget=RunBudget(max_llm_turns=3, verify_before_finalize=False),
         session_budget=budget,
     )
     res = runtime.run(request, state=state, render_trial=render_trial)
@@ -1855,3 +1855,400 @@ def test_round35_steering_fallback_prefers_in_scope_candidate_and_strict_replay(
     bad2["diagnostics"]["candidate_refinement"]["changed"] = "highlights"
     with pytest.raises(ValueError, match="candidate_refinement.changed"):
         replay_run_record(bad2)
+
+
+def test_adaptive_turn_budget_and_anti_overconfidence_verification_gate():
+    from photocoach.agent_runtime import (
+        AUTO_CLOUD_MAX_TURNS,
+        AUTO_LOCAL_MAX_TURNS,
+        MAX_HARD_TURN_LIMIT,
+        auto_turn_limit_for_protocol,
+        resolve_run_budget,
+    )
+
+    # 1. Auto tiered caps (local=8, cloud=5) and explicit user custom override precedence (clamped to 16).
+    assert auto_turn_limit_for_protocol("ollama") == AUTO_LOCAL_MAX_TURNS == 8
+    assert auto_turn_limit_for_protocol("gemini") == AUTO_CLOUD_MAX_TURNS == 5
+    b_local = resolve_run_budget("ollama", turn_policy="auto")
+    assert b_local.turn_policy == "auto" and b_local.max_llm_turns == 8 and b_local.verify_before_finalize is True
+    b_cloud = resolve_run_budget("gemini", turn_policy="auto")
+    assert b_cloud.turn_policy == "auto" and b_cloud.max_llm_turns == 5
+    b_custom = resolve_run_budget("gemini", turn_policy="custom", custom_max_turns=11, custom_max_trials=6)
+    assert b_custom.turn_policy == "custom" and b_custom.max_llm_turns == 11 and b_custom.max_trial_renders == 6
+    b_clamped = resolve_run_budget("ollama", turn_policy="custom", custom_max_turns=99)
+    assert b_clamped.max_llm_turns == MAX_HARD_TURN_LIMIT == 16
+
+    # 2. Verification Gate rejects unverified edit completion on Turn 1, forcing trial verification on Turn 2.
+    _, state, request = _make_request()
+    cfg = api.ApiConfig(api.GEMINI_ENDPOINT, "gemini-3.8-flash", "gemini")
+    calls = 0
+
+    def transport(c, key, payload_bytes, cancel):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            # Premature unverified completion claiming an edit without calling propose_and_preview_trial.
+            return 200, _final_response("gemini", _final_json(
+                actions=[{"operation": "add", "parameter": "exposure_ev", "value": 0.4}],
+            ))
+        if calls == 2:
+            # Model responds to verification_gate by actually running propose_and_preview_trial.
+            return 200, _tool_response("gemini", "propose_and_preview_trial", {
+                "actions": [{"operation": "add", "parameter": "exposure_ev", "value": 0.4}],
+                "workflow": _sample_workflow("recommend", "visual", "visual"),
+            })
+        return 200, _final_response("gemini", _final_json(
+            actions=[{"operation": "add", "parameter": "exposure_ev", "value": 0.4}],
+        ))
+
+    def render_trial(values):
+        return quantize_srgb(render_edit(np.full((64, 96, 3), 0.14, dtype=np.float32), values))
+
+    runtime = AgentRuntime(
+        api.ApiCoach(cfg, "test-key", transport=transport),
+        build_default_tool_registry(),
+        run_budget=resolve_run_budget("gemini", turn_policy="auto"),
+    )
+    res = runtime.run(request, state=state, render_trial=render_trial)
+    assert calls == 3
+    assert res.trial_renders_used == 1
+    assert res.verification_gate["gate_rejections"] == 1
+    assert res.verification_gate["gate_rejection_reasons"] == ["unverified_edit_proposal"]
+    assert res.verification_gate["turn_policy"] == "auto"
+    assert res.feedback.evidence_breakdown is not None
+    assert len(res.feedback.evidence_breakdown["verified"]) >= 1
+    assert len(res.feedback.evidence_breakdown["inferred"]) >= 1
+    rec = res.to_record(request)
+    assert replay_run_record(rec)["verification_gate"]["gate_rejections"] == 1
+
+    # 3. Verification Gate rejects premature completion right after a failed tool call without repair.
+    calls_err = 0
+
+    def transport_err(c, key, payload_bytes, cancel):
+        nonlocal calls_err
+        calls_err += 1
+        if calls_err == 1:
+            # Trigger a tool failure (invalid trial argument type).
+            return 200, _tool_response("gemini", "propose_and_preview_trial", {
+                "actions": [{"operation": "add", "parameter": "exposure_ev", "value": "bad"}],
+                "workflow": _sample_workflow("recommend", "visual", "visual"),
+            })
+        if calls_err == 2:
+            # Overconfident model tries to finalize anyway after the failed tool call.
+            return 200, _final_response("gemini", _final_json(
+                actions=[{"operation": "add", "parameter": "exposure_ev", "value": 0.35}],
+            ))
+        if calls_err == 3:
+            # Repaired trial call.
+            return 200, _tool_response("gemini", "propose_and_preview_trial", {
+                "actions": [{"operation": "add", "parameter": "exposure_ev", "value": 0.35}],
+                "workflow": _sample_workflow("recommend", "visual", "visual"),
+            })
+        return 200, _final_response("gemini", _final_json(
+            actions=[{"operation": "add", "parameter": "exposure_ev", "value": 0.35}],
+        ))
+
+    res2 = AgentRuntime(
+        api.ApiCoach(cfg, "test-key", transport=transport_err),
+        build_default_tool_registry(),
+        run_budget=resolve_run_budget("gemini", turn_policy="auto"),
+    ).run(request, state=state, render_trial=render_trial)
+    assert calls_err == 4
+    assert res2.trial_renders_used == 1
+    assert res2.verification_gate["gate_rejections"] == 1
+    assert res2.feedback.agent_report is not None and res2.feedback.agent_report.can_apply is True
+
+
+def test_round36_trajectory_guard_reflexion_backtrack_and_replay(tmp_path):
+    from photocoach.agent_memory import SessionWorkingMemory, StyleMemoryStore, TurnSummary
+    from photocoach.state import EditValues
+
+    # 1. Multi-turn trajectory over-cooking triggers reflexion, repairs cleanly, populates verified tool evidence, and validates replay
+    store = StateStore()
+    s0 = store.activate(Path(r"C:\Private\r36_traj.ARW"), "hash-r36-secret-01")
+    mem = SessionWorkingMemory()
+    mem.record(s0.photo_id, s0.session_id, TurnSummary(0, "Lift", "recommend", "Lift shadows", parameters=s0.values.to_dict()))
+    store.set_exposure(0.60)
+    store.set_exposure(1.10)
+    assert store.current is not None
+    mem.record(store.current.photo_id, store.current.session_id, TurnSummary(store.current.revision, "Brighter", "recommend", "More lift", parameters=store.current.values.to_dict()))
+    store.set_exposure(1.45)
+    assert store.current is not None
+    digest = mem.trajectory_digest(store.current.values, events=store.project_events(),
+                                   photo_id=store.current.photo_id, session_id=store.current.session_id)
+    prev = np.full((64, 64, 3), 120, dtype=np.uint8)
+    req = build_request(store.current, store.current, store.project_events(), prev, prev,
+                        question="Should I lift exposure more?", source_size=(64, 64))
+
+    def render_trial(values):
+        out = int(np.clip(110.0 + values.exposure_ev * 40.0, 10, 245))
+        return np.full((64, 64, 3), out, dtype=np.uint8)
+
+    turn = 0
+    seen_t1_ctx = {}
+    seen_t2_trial_resp = {}
+
+    def transport(cfg, key, payload_bytes, cancel):
+        nonlocal turn
+        turn += 1
+        doc = json.loads(payload_bytes.decode("utf-8"))
+        if turn == 1:
+            seen_t1_ctx.update(json.loads(doc["contents"][0]["parts"][0]["text"]))
+            return 200, _tool_response("gemini", "analyze_color_zones", {"region": "whole"})
+        if turn == 2:
+            # Propose pushing already-escalated exposure even higher -> blocked by trajectory_overcooking
+            return 200, _tool_response("gemini", "propose_and_preview_trial", {
+                "actions": [{"operation": "set", "parameter": "exposure_ev", "value": 1.95}],
+                "workflow": _sample_workflow("recommend", "visual", "visual"),
+            })
+        if turn == 3:
+            for item in doc.get("contents", []):
+                for part in item.get("parts", []):
+                    fr = part.get("functionResponse")
+                    if fr and fr.get("name") == "propose_and_preview_trial":
+                        seen_t2_trial_resp.update(fr.get("response") or {})
+            return 200, _tool_response("gemini", "propose_and_preview_trial", {
+                "actions": [{"operation": "set", "parameter": "exposure_ev", "value": 1.30}],
+                "workflow": _sample_workflow("recommend", "visual", "visual"),
+            })
+        return 200, _final_response("gemini", _final_json(
+            actions=[{"operation": "set", "parameter": "exposure_ev", "value": 1.30}],
+            workflow=_sample_workflow("recommend", "visual", "visual"),
+        ))
+
+    cfg = api.ApiConfig(api.GEMINI_ENDPOINT, "gemini-3.8-flash", "gemini")
+    res = AgentRuntime(
+        api.ApiCoach(cfg, "k", transport=transport),
+        build_default_tool_registry(),
+        run_budget=RunBudget(max_llm_turns=6, max_tool_calls=8, max_trial_renders=4, retouch_mode="full_retouch"),
+        trajectory_digest=digest,
+    ).run(req, state=store.current, render_trial=render_trial)
+
+    assert "session_edit_trajectory" in seen_t1_ctx
+    assert seen_t2_trial_resp.get("trajectory_guard", {}).get("within_guard") is False
+    assert "trajectory_overcooking" in (seen_t2_trial_resp.get("reflexion", {}).get("reasons") or ())
+    assert res.trajectory_guard is not None
+    assert res.trajectory_guard["guard_triggers"] == 1
+    assert res.trajectory_guard["final_within_guard"] is True
+    assert res.feedback.actions[0].new_value == pytest.approx(1.30)
+    # Line-1225 fix: analyze_color_zones now populates verified evidence_breakdown!
+    assert any("analyze_color_zones" in item for item in (res.feedback.evidence_breakdown or {}).get("verified", ()))
+    rec = res.to_record(req)
+    rec_blob = json.dumps(rec)
+    assert "r36_traj.ARW" not in rec_blob and "hash-r36-secret-01" not in rec_blob
+    replayed = replay_run_record(rec)
+    assert replayed["valid"] and replayed["trajectory_guard"]["final_within_guard"] is True
+
+    bad1 = json.loads(json.dumps(rec))
+    bad1["diagnostics"]["trajectory_guard"]["trajectory_risk"] = "bogus"
+    with pytest.raises(ValueError, match="trajectory_guard.trajectory_risk"):
+        replay_run_record(bad1)
+    bad2 = json.loads(json.dumps(rec))
+    bad2["diagnostics"]["trajectory_guard"]["final_within_guard"] = "yes"
+    with pytest.raises(ValueError, match="trajectory_guard.final_within_guard"):
+        replay_run_record(bad2)
+
+    # 2. Cross-photo style drift fallback prefers in-guard candidate over higher-scoring drifted trial
+    st_mem = StyleMemoryStore(tmp_path / "style.json")
+    st_mem.set_enabled(True)
+    for ev_v in (0.20, 0.24, 0.18, 0.22):
+        st_mem.record_applied_edit(EditValues(), EditValues(exposure_ev=ev_v, contrast=0.08, saturation=1.04))
+    prof = st_mem.style_profile()
+
+    store2 = StateStore()
+    s2 = store2.activate(Path(r"C:\Private\r36_style.ARW"), "hash-r36-style-02")
+    req2 = build_request(s2, s2, [], prev, prev, question="Balance this new shot.", source_size=(64, 64))
+    turn2 = 0
+
+    def transport_style(cfg, key, payload_bytes, cancel):
+        nonlocal turn2
+        turn2 += 1
+        if turn2 == 1:
+            # Drifted saturation=1.60 with mean_luminance check (higher raw score than visual check)
+            return 200, _tool_response("gemini", "propose_and_preview_trial", {
+                "actions": [
+                    {"operation": "set", "parameter": "exposure_ev", "value": 0.25},
+                    {"operation": "set", "parameter": "saturation", "value": 1.60},
+                ],
+                "workflow": _sample_workflow("recommend", "mean_luminance", "increase"),
+            })
+        if turn2 == 2:
+            return 200, _tool_response("gemini", "propose_and_preview_trial", {
+                "actions": [
+                    {"operation": "set", "parameter": "exposure_ev", "value": 0.22},
+                    {"operation": "set", "parameter": "contrast", "value": 0.09},
+                ],
+                "workflow": _sample_workflow("recommend", "visual", "visual"),
+            })
+        # Turn 3 unstructured prose -> fallback selects in-guard Trial #2 instead of drifted Trial #1
+        return 200, _final_response("gemini", "Unable to emit final JSON.")
+
+    res2_run = AgentRuntime(
+        api.ApiCoach(cfg, "k", transport=transport_style),
+        build_default_tool_registry(),
+        run_budget=RunBudget(max_llm_turns=3, max_tool_calls=4, max_trial_renders=3, retouch_mode="coach"),
+        style_profile=prof,
+    ).run(req2, state=s2, render_trial=render_trial)
+    assert res2_run.trajectory_guard is not None
+    assert res2_run.trajectory_guard["style_drift_triggers"] == 1
+    assert res2_run.trajectory_guard["final_within_guard"] is True
+    assert dict(res2_run.feedback.actions[0].changes).get("contrast") == pytest.approx(0.09)
+    assert "saturation" not in dict(res2_run.feedback.actions[0].changes)
+
+
+def test_round36_values_after_actions_applies_every_action_sequentially() -> None:
+    from types import SimpleNamespace
+
+    from photocoach.agent_memory import evaluate_trial_trajectory_guard, summarize_edit_trajectory
+    from photocoach.agent_runtime import _values_after_actions
+    from photocoach.state import EditValues
+
+    def act(name: str, val: float) -> SimpleNamespace:
+        return SimpleNamespace(changes=((name, val),), parameter=name, new_value=val)
+
+    base = EditValues(exposure_ev=1.45)
+    digest = summarize_edit_trajectory(
+        [EditValues(), EditValues(exposure_ev=0.6), EditValues(exposure_ev=1.1), base]
+    )
+    two = _values_after_actions(base, (act("contrast", 0.1), act("exposure_ev", 1.95)))
+    assert two.exposure_ev == 1.95 and two.contrast == 0.1
+    assert _values_after_actions(base, ()) is base
+    assert evaluate_trial_trajectory_guard(digest, base, two)["within_guard"] is False
+
+
+def test_round36_style_profile_ignores_untouched_axes_and_creative_goals(tmp_path: Path) -> None:
+    from photocoach.agent_memory import StyleMemoryStore
+    from photocoach.state import EditValues
+
+    store = StyleMemoryStore(tmp_path / "agent_style_memory.json")
+    store.set_enabled(True)
+    store.record_applied_edit(EditValues(), EditValues(contrast=0.2))
+    axes = store.style_profile()["axes"]
+    assert "contrast" in axes and "exposure_ev" not in axes
+
+
+def test_round37_per_turn_token_budget_replay_and_strict_allowlists() -> None:
+    from photocoach.adjustments import render_edit
+    from photocoach.imaging import quantize_srgb
+    from photocoach.state import StateStore
+    from photocoach.telemetry import format_run_diagnostics_text, summarize_trace_diagnostics
+
+    store = StateStore()
+    state = store.activate(Path(r"C:\Private\r37_budget.ARW"), "hash-r37-budget-01")
+    px = np.full((512, 768, 3), 68, dtype=np.uint8)
+    req = build_request(
+        state, state, [], px, px,
+        question="请提升阴影亮度。CANARY_PROMPT_MUST_NOT_APPEAR",
+        source_size=(768, 512),
+    )
+
+    def render_trial(values):
+        return quantize_srgb(render_edit(np.full((48, 64, 3), 0.12, np.float32), values))
+
+    turn_idx = 0
+
+    def ollama_transport(c, k, payload_bytes, cancel):
+        nonlocal turn_idx
+        turn_idx += 1
+        if turn_idx == 1:
+            return 200, _tool_response(
+                "ollama",
+                "propose_and_preview_trial",
+                {
+                    "actions": [{"operation": "add", "parameter": "exposure_ev", "value": 0.35}],
+                    "workflow": _sample_workflow("recommend", "mean_luminance", "increase"),
+                },
+            )
+        return 200, _final_response(
+            "ollama",
+            _final_json(
+                actions=[{"operation": "add", "parameter": "exposure_ev", "value": 0.35}],
+                workflow=_sample_workflow("recommend", "mean_luminance", "increase"),
+            ),
+        )
+
+    ol_cfg = api.ApiConfig("http://127.0.0.1:11435/api/chat", "qwen3.6:27b", "ollama", 300, 0)
+    res = AgentRuntime(
+        api.ApiCoach(ol_cfg, "", transport=ollama_transport),
+        build_default_tool_registry(),
+        run_budget=RunBudget(max_llm_turns=4, max_tool_calls=6, max_trial_renders=3, retouch_mode="coach"),
+    ).run(req, state=state, render_trial=render_trial)
+
+    rec = res.to_record(req)
+    assert "CANARY_PROMPT_MUST_NOT_APPEAR" not in json.dumps(rec)
+    replayed = replay_run_record(rec)
+    assert replayed["valid"] is True
+    tbs = replayed["token_budget_summary"]
+    pt_tb = replayed["per_turn_token_budgets"]
+    assert tbs is not None and tbs["turns_measured"] == 2 and len(pt_tb) == 2
+    assert pt_tb[0]["image_tokens"] == 5200
+    assert pt_tb[0]["tool_schema_tokens"] > 0 and pt_tb[0]["format_schema_tokens"] == 0
+    assert pt_tb[1]["format_schema_tokens"] > 0 and pt_tb[1]["tool_schema_tokens"] == 0
+    assert pt_tb[0]["headroom_tokens"] == rec["diagnostics"]["per_turn"][0]["ollama"]["headroom_tokens"]
+    assert rec["diagnostics"]["ollama_summary"]["ctx_step_ups"] >= 1
+
+    diag_sum = summarize_trace_diagnostics(rec)
+    assert summarize_trace_diagnostics(diag_sum) == diag_sum
+    assert "Context budget:" in format_run_diagnostics_text([diag_sum], zh=False)
+    assert "上下文预算：" in format_run_diagnostics_text([diag_sum], zh=True)
+
+    # Strict replay_run_record allowlists & caps reject injected/poisoned fields
+    bad_tg_key = json.loads(json.dumps(rec))
+    bad_tg_key["diagnostics"]["trajectory_guard"] = {
+        "trajectory_risk": "low", "final_within_guard": True, "injected": "bad"
+    }
+    with pytest.raises(ValueError, match="Invalid trajectory_guard"):
+        replay_run_record(bad_tg_key)
+
+    bad_tg_axis = json.loads(json.dumps(rec))
+    bad_tg_axis["diagnostics"]["trajectory_guard"] = {
+        "trajectory_risk": "high", "final_within_guard": False,
+        "overcooking_violations": ["not_an_axis"],
+    }
+    with pytest.raises(ValueError, match="overcooking_violations"):
+        replay_run_record(bad_tg_axis)
+
+    bad_tg_style_axis = json.loads(json.dumps(rec))
+    bad_tg_style_axis["diagnostics"]["trajectory_guard"] = {
+        "trajectory_risk": "moderate", "final_within_guard": False,
+        "style_drift_parameters": ["detail.luminance_nr"],
+    }
+    with pytest.raises(ValueError, match="style_drift_parameters"):
+        replay_run_record(bad_tg_style_axis)
+
+    bad_tb_key = json.loads(json.dumps(rec))
+    bad_tb_key["diagnostics"]["token_budget_summary"]["raw_prompt"] = "leak"
+    with pytest.raises(ValueError, match="token_budget_summary"):
+        replay_run_record(bad_tb_key)
+
+    bad_turn_tb = json.loads(json.dumps(rec))
+    bad_turn_tb["diagnostics"]["per_turn"][0]["token_budget"]["image_tokens"] = True
+    with pytest.raises(ValueError, match="token_budget.image_tokens"):
+        replay_run_record(bad_turn_tb)
+
+    bad_util = json.loads(json.dumps(rec))
+    bad_util["diagnostics"]["token_budget_summary"]["max_utilization_pct"] = 5000.0
+    with pytest.raises(ValueError, match="max_utilization_pct"):
+        replay_run_record(bad_util)
+    assert summarize_trace_diagnostics(bad_util)["token_budget"]["max_utilization_pct"] == 999.9
+
+    bad_bool_ver = json.loads(json.dumps(rec))
+    bad_bool_ver["schema_version"] = True
+    with pytest.raises(ValueError, match="Unsupported agent trace record schema"):
+        replay_run_record(bad_bool_ver)
+
+    bad_empty_tb = json.loads(json.dumps(rec))
+    bad_empty_tb["diagnostics"]["per_turn"][0]["token_budget"] = {}
+    with pytest.raises(ValueError, match="token_budget"):
+        replay_run_record(bad_empty_tb)
+
+    bad_huge_int = json.loads(json.dumps(rec))
+    bad_huge_int["diagnostics"]["token_budget_summary"]["max_utilization_pct"] = 10**400
+    with pytest.raises(ValueError, match="max_utilization_pct"):
+        replay_run_record(bad_huge_int)
+
+    bad_comp_key = json.loads(json.dumps(rec))
+    bad_comp_key["diagnostics"]["compaction_summary"]["injected"] = 1
+    with pytest.raises(ValueError, match="compaction_summary"):
+        replay_run_record(bad_comp_key)
+

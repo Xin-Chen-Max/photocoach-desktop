@@ -1,4 +1,4 @@
-"""Tests for PhotoCoach telemetry, OTel fallback, and 54-scenario v1 vs v2 evaluation harness."""
+"""Tests for PhotoCoach telemetry, OTel fallback, and 73-scenario v1 vs v2 evaluation harness."""
 from __future__ import annotations
 
 import http.client
@@ -345,14 +345,14 @@ def test_trace_diagnostics_hardening_edges(tmp_path):
 
 
 def test_eval_benchmark_v2_beats_v1_and_writes_artifacts(tmp_path, monkeypatch):
-    assert len(EVAL_SCENARIOS) == 65
+    assert len(EVAL_SCENARIOS) == 73
     expected_categories = {
         "underexposure", "highlights", "color_cast", "abstention",
         "detail_gate", "self_repair", "memory_masks", "safety_fault",
         "follow_up", "anti_halo", "full_retouch", "lateral_ca", "tool_validation",
         "advisory_restraint", "mcp_session", "preset_guidance", "trial_ledger",
         "roi_pointing", "vlm_fault_recovery", "inventory_introspection",
-        "candidate_steering",
+        "candidate_steering", "trajectory_style_guard", "context_budget",
     }
     assert {s.category for s in EVAL_SCENARIOS} == expected_categories
 
@@ -369,7 +369,7 @@ def test_eval_benchmark_v2_beats_v1_and_writes_artifacts(tmp_path, monkeypatch):
     monkeypatch.setattr(creds.WindowsCredentialStore, "read", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("No credential reads")))
 
     report = write_eval_report(tmp_path)
-    assert report["scenario_count"] == 65 and report["category_count"] == 21
+    assert report["scenario_count"] == 73 and report["category_count"] == 23
     v1 = report["v1_baseline"]
     v2 = report["v2_industrial_agent"]
     assert v2["scenario_pass_rate"] > v1["scenario_pass_rate"]
@@ -392,11 +392,13 @@ def test_eval_benchmark_v2_beats_v1_and_writes_artifacts(tmp_path, monkeypatch):
     assert v2["vlm_fault_recovery_rate"] == 1.0 and v1["vlm_fault_recovery_rate"] == 0.0
     assert v2["inventory_introspection_rate"] == 1.0 and v1["inventory_introspection_rate"] == 0.0
     assert v2["candidate_steering_rate"] == 1.0 and v1["candidate_steering_rate"] == 0.0
+    assert v2["trajectory_style_guard_rate"] == 1.0 and v1["trajectory_style_guard_rate"] == 0.2
+    assert v2["context_budget_replay_rate"] == 1.0 and v1["context_budget_replay_rate"] == 0.0
     assert set(v2["category_summary"]) == expected_categories
     assert all(row["pass_rate"] == 1.0 for row in v2["category_summary"].values())
     assert (tmp_path / "benchmark.json").is_file() and (tmp_path / "benchmark.md").is_file()
     md = (tmp_path / "benchmark.md").read_text(encoding="utf-8")
-    assert "65 deterministic scenarios across 21 categories" in md
+    assert "73 deterministic scenarios across 23 categories" in md
     assert "| `advisory_restraint` | 4 | 0/4 | 4/4 | +4 |" in md
     assert "| `mcp_session` | 2 | 0/2 | 2/2 | +2 |" in md
     assert "| `preset_guidance` | 3 | 0/3 | 3/3 | +3 |" in md
@@ -405,6 +407,8 @@ def test_eval_benchmark_v2_beats_v1_and_writes_artifacts(tmp_path, monkeypatch):
     assert "| `vlm_fault_recovery` | 3 | 0/3 | 3/3 | +3 |" in md
     assert "| `inventory_introspection` | 2 | 0/2 | 2/2 | +2 |" in md
     assert "| `candidate_steering` | 3 | 0/3 | 3/3 | +3 |" in md
+    assert "| `trajectory_style_guard` | 5 | 1/5 | 5/5 | +4 |" in md
+    assert "| `context_budget` | 3 | 0/3 | 3/3 | +3 |" in md
 
 
 def test_eval_cli_script_and_mock_follow_up_verdict_alignment(tmp_path):
@@ -417,8 +421,97 @@ def test_eval_cli_script_and_mock_follow_up_verdict_alignment(tmp_path):
         errors="replace",
     )
     assert proc.returncode == 0, proc.stderr
-    assert "65 deterministic scenarios across 21 categories" in proc.stdout
+    assert "73 deterministic scenarios across 23 categories" in proc.stdout
     assert (out_dir / "benchmark.json").is_file() and (out_dir / "benchmark.md").is_file()
+
+    # Check trajectory_guard telemetry idempotency, path sanitization, and EN/ZH formatting
+    tg_rec = {
+        "run_id": "r36-tg-test",
+        "protocol": "ollama",
+        "model": "qwen3.6:27b",
+        "turns_used": 3,
+        "decision": "recommend",
+        "can_apply": True,
+        "diagnostics": {
+            "per_turn": [{"turn": 1, "status": "final"}],
+            "trajectory_guard": {
+                "trajectory_active": True,
+                "style_profile_active": True,
+                "snapshots_analyzed": 4,
+                "style_profile_samples": 4,
+                "trajectory_risk": "high",
+                "guard_triggers": 1,
+                "style_drift_triggers": 1,
+                "final_within_guard": True,
+                "overcooking_violations": [],
+                "reversal_violations": [],
+                "style_drift_parameters": [r"C:\Private\bad.ARW", "saturation"],
+            },
+        },
+    }
+    tg_s1 = summarize_trace_diagnostics(tg_rec)
+    assert summarize_trace_diagnostics(tg_s1) == tg_s1
+    tg_en = format_run_diagnostics_text([tg_s1], zh=False)
+    tg_zh = format_run_diagnostics_text([tg_s1], zh=True)
+    tg_html = format_run_diagnostics_html([tg_s1], zh=False)
+    assert "Trajectory guard:" in tg_en and "轨迹与风格防漂移：" in tg_zh
+    assert "Trajectory guard:" in tg_html and "bad.ARW" not in tg_en and "bad.ARW" not in tg_zh
+
+    # Check Round 37 token_budget_summary + per-turn token_budget idempotency and EN/ZH formatting
+    tb_rec = {
+        "run_id": "r37-tb-test",
+        "protocol": "ollama",
+        "model": "qwen3.6:27b",
+        "turns_used": 2,
+        "decision": "recommend",
+        "can_apply": True,
+        "diagnostics": {
+            "per_turn": [{
+                "turn": 1,
+                "status": "tool_calls",
+                "token_budget": {
+                    "system_tokens": 7900,
+                    "text_tokens": 2800,
+                    "image_tokens": 5200,
+                    "tool_schema_tokens": 2950,
+                    "format_schema_tokens": 0,
+                    "reserved_output_tokens": 4096,
+                    "overhead_tokens": 1024,
+                    "estimated_prompt_tokens": 19874,
+                    "estimated_total_tokens": 23970,
+                    "image_count": 2,
+                    "tool_image_count": 0,
+                    "context_limit": 24576,
+                    "headroom_tokens": 606,
+                    "overflow_tokens": 0,
+                    "utilization_pct": 97.5,
+                    "capped_at_max_ctx": False,
+                },
+            }],
+            "token_budget_summary": {
+                "turns_measured": 2,
+                "peak_estimated_prompt_tokens": 19874,
+                "peak_estimated_total_tokens": 23970,
+                "peak_text_tokens": 10700,
+                "peak_image_tokens": 7800,
+                "peak_tool_schema_tokens": 2950,
+                "peak_format_schema_tokens": 1572,
+                "max_context_limit": 32768,
+                "min_headroom_tokens": 606,
+                "max_overflow_tokens": 0,
+                "max_utilization_pct": 97.5,
+                "capped_turns": 0,
+            },
+        },
+    }
+    tb_s1 = summarize_trace_diagnostics(tb_rec)
+    assert summarize_trace_diagnostics(tb_s1) == tb_s1
+    tb_en = format_run_diagnostics_text([tb_s1], zh=False)
+    tb_zh = format_run_diagnostics_text([tb_s1], zh=True)
+    tb_html = format_run_diagnostics_html([tb_s1], zh=False)
+    assert "Context budget:" in tb_en and "budget(" in tb_en and "min headroom=606" in tb_en
+    assert "上下文预算：" in tb_zh and "预算(" in tb_zh and "最小余量=606" in tb_zh
+    assert "Context budget:" in tb_html
 
     # Cross-check MockCoach verdicts on the follow-up scenarios where MockCoach matches expectations.
     mem = SessionWorkingMemory()
@@ -465,9 +558,9 @@ def test_mainwindow_multi_turn_agent_loop_end_to_end(tmp_path, monkeypatch):
         request = build_request(window.store.current, window.store.current, [], preview, preview,
                                 question=window.question.text(), source_size=(240, 160))
 
-        # Verify SendReviewDialog exposes multi-step controls and defaults to 3 turns
+        # Verify SendReviewDialog exposes Auto adaptive controls defaulting to cloud safety cap (5 turns)
         dlg = SendReviewDialog(window, request, window.api_settings.config, window.api_budget)
-        assert dlg.agent_loop_enabled.isChecked() and dlg.selected_max_turns() == 3
+        assert dlg.agent_loop_enabled.isChecked() and dlg.selected_turn_policy() == "auto" and dlg.selected_max_turns() == 5
         dlg.deleteLater()
 
         class AcceptReview:

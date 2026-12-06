@@ -392,6 +392,155 @@ def decode_raw(
     return DecodedPhoto(linear, metadata, options, bool(half_size), source)
 
 
+@dataclass(frozen=True)
+class CameraPreviewResult:
+    """Read-only camera-rendered preview extracted from a RAW file (never modified or exported)."""
+
+    pixels: np.ndarray | None
+    source_kind: Literal["embedded_jpeg", "embedded_bitmap", "unavailable"] = "unavailable"
+    fallback_reason: str = ""
+
+
+def _apply_libraw_flip(arr: np.ndarray, flip: int) -> np.ndarray:
+    if flip == 3:
+        return np.rot90(arr, 2)
+    if flip == 5:
+        return np.rot90(arr, 1)
+    if flip == 6:
+        return np.rot90(arr, 3)
+    return arr
+
+
+def extract_camera_preview(
+    path: str | Path,
+    *,
+    expected_size: tuple[int, int] | None = None,
+    orientation_flip: int | None = None,
+    cancel=None,
+) -> CameraPreviewResult:
+    """Extract the read-only camera embedded JPEG/bitmap preview reflecting as-shot camera settings.
+
+    Never modifies source files and never raises on missing/corrupt thumbnails; returns
+    source_kind='unavailable' with an explicit fallback_reason instead.
+    """
+    import io
+    from PIL import Image, ImageOps
+    import rawpy
+
+    if cancel is not None and cancel.is_set():
+        raise CancelledError()
+    try:
+        source = Path(path).expanduser().resolve(strict=True)
+    except OSError:
+        return CameraPreviewResult(None, "unavailable", "source_unavailable")
+    if not is_supported_raw_suffix(source) or not source.is_file():
+        return CameraPreviewResult(None, "unavailable", "unsupported_source")
+    libraw_error = getattr(rawpy, "LibRawError", ())
+    if not (isinstance(libraw_error, type) and issubclass(libraw_error, BaseException)):
+        libraw_error = ()
+    no_thumb_err = getattr(rawpy, "LibRawNoThumbnailError", ())
+    if not (isinstance(no_thumb_err, type) and issubclass(no_thumb_err, BaseException)):
+        no_thumb_err = ()
+    unsupported_thumb_err = getattr(rawpy, "LibRawUnsupportedThumbnailError", ())
+    if not (isinstance(unsupported_thumb_err, type) and issubclass(unsupported_thumb_err, BaseException)):
+        unsupported_thumb_err = ()
+    try:
+        with source.open("rb") as stream, rawpy.imread(stream) as raw:
+            flip = int(raw.sizes.flip) if orientation_flip is None else int(orientation_flip)
+            thumb = raw.extract_thumb()
+    except no_thumb_err:
+        return CameraPreviewResult(None, "unavailable", "missing_thumbnail")
+    except unsupported_thumb_err:
+        return CameraPreviewResult(None, "unavailable", "unsupported_thumbnail")
+    except (OSError, ValueError, RuntimeError, libraw_error):
+        return CameraPreviewResult(None, "unavailable", "decode_failed")
+    if cancel is not None and cancel.is_set():
+        raise CancelledError()
+    thumb_fmt = getattr(rawpy, "ThumbFormat", None)
+    jpeg_fmt = getattr(thumb_fmt, "JPEG", None)
+    bitmap_fmt = getattr(thumb_fmt, "BITMAP", None)
+    if thumb.format == jpeg_fmt:
+        try:
+            with Image.open(io.BytesIO(thumb.data)) as img:
+                exif = img.getexif() if hasattr(img, "getexif") else {}
+                exif_orient = exif.get(274) if isinstance(exif, dict) or hasattr(exif, "get") else None
+                transposed = ImageOps.exif_transpose(img)
+                if transposed.width < 16 or transposed.height < 16 or transposed.width * transposed.height > 100_000_000:
+                    return CameraPreviewResult(None, "unavailable", "invalid_dimensions")
+                arr = np.asarray(transposed.convert("RGB"), dtype=np.uint8)
+        except Exception:
+            return CameraPreviewResult(None, "unavailable", "jpeg_decode_failed")
+        # Apply RAW orientation_flip only if the embedded JPEG lacked EXIF rotation.
+        if exif_orient in (None, 1) and flip in (3, 5, 6):
+            if expected_size is not None and expected_size[0] != expected_size[1] and arr.shape[1] != arr.shape[0]:
+                if (arr.shape[1] > arr.shape[0]) != (expected_size[0] > expected_size[1]):
+                    arr = _apply_libraw_flip(arr, flip)
+                elif flip == 3:
+                    arr = _apply_libraw_flip(arr, flip)
+            elif expected_size is None:
+                arr = _apply_libraw_flip(arr, flip)
+        arr = np.ascontiguousarray(arr, dtype=np.uint8)
+        arr.setflags(write=False)
+        return CameraPreviewResult(arr, "embedded_jpeg", "")
+    if thumb.format == bitmap_fmt:
+        try:
+            arr = np.asarray(thumb.data, dtype=np.uint8)
+            if arr.ndim != 3 or arr.shape[2] != 3 or arr.shape[0] < 16 or arr.shape[1] < 16:
+                return CameraPreviewResult(None, "unavailable", "invalid_dimensions")
+            if flip in (3, 5, 6):
+                if expected_size is None or expected_size[0] == expected_size[1] or (
+                    (arr.shape[1] > arr.shape[0]) != (expected_size[0] > expected_size[1])
+                ) or flip == 3:
+                    arr = _apply_libraw_flip(arr, flip)
+            arr = np.ascontiguousarray(arr, dtype=np.uint8)
+            arr.setflags(write=False)
+            return CameraPreviewResult(arr, "embedded_bitmap", "")
+        except Exception:
+            return CameraPreviewResult(None, "unavailable", "bitmap_decode_failed")
+    return CameraPreviewResult(None, "unavailable", "unsupported_thumbnail")
+
+
+def align_preview_to_composition(
+    pixels: np.ndarray,
+    composition,
+    *,
+    source_size: tuple[int, int] | None = None,
+    rect: tuple[int, int, int, int] | None = None,
+    target_size: tuple[int, int] | None = None,
+    distortion: float = 0.0,
+) -> np.ndarray:
+    """Align a uint8 RGB preview array to the active crop/angle/distortion geometry."""
+    from .composition import Composition, sample_composition
+
+    arr = np.asarray(pixels, dtype=np.uint8)
+    if arr.ndim != 3 or arr.shape[2] != 3 or min(arr.shape[:2]) < 1:
+        raise ValueError("Preview alignment requires a nonempty H x W x 3 uint8 RGB array.")
+    if (
+        composition == Composition()
+        and not distortion
+        and rect is None
+        and (target_size is None or target_size == (arr.shape[1], arr.shape[0]))
+    ):
+        if arr.flags.writeable:
+            arr = arr.copy()
+            arr.setflags(write=False)
+        return arr
+    linear = arr.astype(np.float32)
+    linear *= np.float32(1.0 / 255.0)
+    sampled = sample_composition(
+        linear,
+        composition,
+        source_size=source_size,
+        rect=rect,
+        target_size=target_size,
+        distortion=float(distortion),
+    )
+    out = np.rint(np.clip(sampled, 0.0, 1.0) * 255.0).astype(np.uint8)
+    out = np.ascontiguousarray(out)
+    out.setflags(write=False)
+    return out
+
+
 _DEFAULT_DECODE_RAW = decode_raw
 
 

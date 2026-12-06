@@ -2455,3 +2455,91 @@ def test_round35_mainwindow_refine_candidate_end_to_end_and_send_review(window, 
         set_global_language("en")
         window.coach_response.trial.hide()
         application.processEvents()
+
+
+def test_round36_mainwindow_forwards_trajectory_digest_and_opt_in_style_profile(window, application, monkeypatch):
+    from photocoach import app as desktop
+    from photocoach.agent_runtime import AgentRuntime as RealAgentRuntime
+    from photocoach.api_coach import ApiCoach, ApiConfig, FEEDBACK_FIELDS
+    from photocoach.coach import build_request
+    from photocoach.coach_ui import ApiSettings
+    from photocoach.state import EditValues
+
+    captured_kwargs: list[dict] = []
+
+    class CapturingAgentRuntime(RealAgentRuntime):
+        def __init__(self, adapter, registry=None, **kwargs):
+            captured_kwargs.append({
+                "trajectory_digest": kwargs.get("trajectory_digest"),
+                "style_profile": kwargs.get("style_profile"),
+            })
+            super().__init__(adapter, registry, **kwargs)
+
+    class AcceptReview:
+        include_before = type("C", (), {"isChecked": lambda self: False})()
+        skip_session = type("C", (), {"isChecked": lambda self: False})()
+        def __init__(self, *args):
+            pass
+        def exec(self):
+            from PySide6.QtWidgets import QDialog
+            return QDialog.DialogCode.Accepted
+        def selected_max_turns(self):
+            return 3
+        def selected_turn_policy(self):
+            return "custom"
+        def selected_max_trials(self):
+            return 2
+        def deleteLater(self):
+            pass
+
+    px = np.full((64, 96, 3), 100, dtype=np.uint8)
+    state = window.store.activate(Path("E:/PhotoCoach/synthetic-r36.ARW"), "c" * 64)
+    window.store.mark_preview(state)
+    window._set_controls(True)
+    window.store.set_exposure(0.60)
+    window.store.set_exposure(1.10)
+    window.store.set_exposure(1.45)
+    window.style_memory.clear()
+    window.style_memory.set_enabled(True)
+    for ev_v in (0.20, 0.25, 0.22):
+        window.style_memory.record_applied_edit(EditValues(), EditValues(exposure_ev=ev_v, contrast=0.08))
+    window.api_settings = ApiSettings(
+        ApiConfig("https://generativelanguage.googleapis.com/v1beta/models", "gemini-3.8-flash", "gemini"),
+        {"call_limit": 8},
+        "dummy-key",
+    )
+    window.coach_mode.setCurrentIndex(1)
+    window.question.setText("Should I push exposure higher?")
+
+    def transport(cfg, key, payload_bytes, cancel):
+        doc = {f: "Stabilized trajectory." for f in FEEDBACK_FIELDS}
+        doc["actions"] = []
+        doc["workflow"] = {
+            "version": 1, "decision": "stop", "objective": "Avoid over-cooking exposure.",
+            "findings": [{"region": "whole", "observation": "Bright frame.", "interpretation": "Keep current lift.", "category": "technical", "confidence": "medium"}],
+            "checks": [{"region": "whole", "metric": "visual", "direction": "visual", "expectation": "Stop cleanly."}],
+            "uncertainty": "Reduced preview.",
+        }
+        return 200, json.dumps({"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": json.dumps(doc)}]}}]}).encode()
+
+    monkeypatch.setattr(desktop, "AgentRuntime", CapturingAgentRuntime)
+    monkeypatch.setattr(desktop, "SendReviewDialog", AcceptReview)
+    monkeypatch.setattr(desktop, "ApiCoach", lambda cfg, key: ApiCoach(cfg, key, transport=transport))
+
+    req = build_request(window.store.current, window.store.before_last_edit(), window.store.project_events(), px, px,
+                        question=window.question.text(), source_size=(96, 64))
+    job = desktop.Job("api_prepare", window._generation, lambda: None, window.store.current, window._coach_generation)
+    window.review_api_request(req, job)
+    spin_until(application, lambda: len(captured_kwargs) == 1 and not window._coach_busy())
+
+    assert captured_kwargs[0]["trajectory_digest"] is not None
+    assert "exposure_ev" in captured_kwargs[0]["trajectory_digest"]["overcooking_risks"]
+    assert captured_kwargs[0]["style_profile"] is not None
+    assert captured_kwargs[0]["style_profile"]["sample_count"] == 3
+
+    # Opt-out disables forwarding style_profile
+    window.style_memory.set_enabled(False)
+    job2 = desktop.Job("api_prepare", window._generation, lambda: None, window.store.current, window._coach_generation)
+    window.review_api_request(req, job2)
+    spin_until(application, lambda: len(captured_kwargs) == 2 and not window._coach_busy())
+    assert captured_kwargs[1]["style_profile"] is None

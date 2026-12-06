@@ -65,7 +65,15 @@ from photocoach.histogram import channel_clipping_stats, highlight_indicator_col
 from photocoach.preview import DetailRequest, render_region, DISPLAY_CACHE_BYTES
 from photocoach.preview_view import MAX_COMBINED_DISPLAY_BYTES
 from photocoach.detail_cache import DetailGeometryCache
-from photocoach.imaging import DecodedCache, ExportOptions, export_target_size, prepare_export_pixels, quantize_srgb
+from photocoach.imaging import (
+    CameraPreviewResult, DecodedCache, ExportOptions, align_preview_to_composition,
+    export_target_size, extract_camera_preview, prepare_export_pixels, quantize_srgb,
+)
+from photocoach.batch_retouch import (
+    BatchConfig, BatchItemInput, BatchRetouchRunner, build_batch_session_budget,
+    discover_batch_inputs, resolve_batch_output_paths,
+)
+from photocoach.batch_ui import BatchRetouchDialog
 from photocoach.scratch import Scratch
 from photocoach.composition import Composition, output_size
 from photocoach.state import EditValues as _SmokeEV
@@ -110,7 +118,10 @@ from photocoach.coach_agent import (
     score_trial_candidate,
 )
 from photocoach.agent_eval import EVAL_SCENARIOS
-from photocoach.agent_runtime import AgentRuntime, RunBudget
+from photocoach.agent_runtime import (
+    AUTO_CLOUD_MAX_TURNS, AUTO_LOCAL_MAX_TURNS, AgentRuntime, RunBudget,
+    auto_turn_limit_for_protocol, resolve_run_budget,
+)
 from photocoach.agent_tools import build_default_tool_registry, build_inventory_snapshot
 from photocoach.agent_memory import (
     PLAYBOOK_CARDS,
@@ -130,7 +141,26 @@ from photocoach.telemetry import (
 )
 from photocoach.coach_view import related_control
 assert len(build_default_tool_registry().specs()) >= 9
-assert len(EVAL_SCENARIOS) == 65
+assert len(EVAL_SCENARIOS) == 73
+from photocoach.agent_memory import (
+    _creative_override_axes,
+    estimate_prompt_context_budget,
+    evaluate_trial_trajectory_guard,
+    summarize_edit_trajectory,
+)
+from photocoach.ollama_client import estimate_ollama_context_budget
+_traj = summarize_edit_trajectory([_SmokeEV(), _SmokeEV(exposure_ev=0.6), _SmokeEV(exposure_ev=1.1), _SmokeEV(exposure_ev=1.45)])
+assert "exposure_ev" in _traj["overcooking_risks"]
+assert evaluate_trial_trajectory_guard(_traj, _SmokeEV(exposure_ev=1.45), _SmokeEV(exposure_ev=1.95))["within_guard"] is False
+assert evaluate_trial_trajectory_guard(_traj, _SmokeEV(exposure_ev=1.45), _SmokeEV(exposure_ev=1.30))["within_guard"] is True
+_pull_traj = summarize_edit_trajectory([_SmokeEV(), _SmokeEV(exposure_ev=1.60), _SmokeEV(exposure_ev=1.25)])
+assert "exposure_ev" not in _pull_traj["overcooking_risks"] and _pull_traj["reversing_parameters"] == []
+assert _creative_override_axes("", "高反差就不用了，保持自然不要太鲜艳") == set()
+_r37_tb = estimate_prompt_context_budget([{"role": "user", "text": "影" * 20}], protocol="ollama")
+_r37_ol_b = estimate_ollama_context_budget([{"role": "user", "content": "请检查高光"}], tools=[{"type": "function", "function": {"name": "probe"}}])
+assert _r37_tb["text_tokens"] > 0 and _r37_tb["context_limit"] >= 8192
+assert _r37_ol_b["selected_num_ctx"] >= 8192 and _r37_ol_b["text_tokens"] > 0 and _r37_ol_b["tool_schema_tokens"] > 0 and _r37_ol_b["headroom_tokens"] > 0
+assert {"trajectory_style_guard", "context_budget"} <= {s.category for s in EVAL_SCENARIOS}
 assert {"follow_up", "anti_halo", "full_retouch", "lateral_ca", "tool_validation", "advisory_restraint", "mcp_session", "preset_guidance", "trial_ledger", "roi_pointing", "vlm_fault_recovery", "inventory_introspection", "candidate_steering"} <= {s.category for s in EVAL_SCENARIOS}
 from photocoach.coach import validate_candidate_refinement_context as _r35_val_ref
 from photocoach.coach_actions import (
@@ -623,12 +653,22 @@ w.reset_curve_button.click()
 w.curve_section.set_expanded(False)
 app.processEvents()
 assert w.grab().save(str(Path(sys.argv[2])/"isolated-window.png"))
+assert hasattr(w, "compare_ref_button") and hasattr(w, "batch_button")
+assert auto_turn_limit_for_protocol("ollama") == AUTO_LOCAL_MAX_TURNS == 8
+assert auto_turn_limit_for_protocol("gemini") == AUTO_CLOUD_MAX_TURNS == 5
+assert resolve_run_budget("ollama", turn_policy="auto").max_llm_turns == 8
+assert SessionBudget(call_limit=None).can_authorize_turns(16) is None
+_bdlg = BatchRetouchDialog(None, connection_summary_provider=lambda: (True, False, "ollama", "qwen · 127.0.0.1"), lang="en")
+assert _bdlg.turn_policy_combo.currentData() == "auto" and _bdlg.accessibleName().strip()
+_bdlg.close()
+_bdlg.deleteLater()
+app.processEvents()
 w._close_approved=True
 w.close()
 print(json.dumps({"version":photocoach.__version__,"isolated_module":photocoach.__file__,
                  "eight_hsl_colors":True,"icon_loaded":True,"coach_reader":True,"dialog_a11y":True,"composition_ui":True,
                  "local_gradient_controls":True,"lens_controls":True,"detail_controls":True,
-                 "bilingual_toggle":True,"display_clipping":True,"rgb_channel_clipping":True,"curve_keyboard_a11y":True,"curve_tones_tiling":True,"color_grading_engine":True,"color_grading_ui":True,"snapshots":True,"presets":True,"brush_masks":True,"spots":True,"coach_followup":True,"selective_coach_actions":True,"trial_ledger_backtracking":True,"canvas_roi_diagnostics":True,"vlm_fault_recovery":True,"inventory_introspection":True,"candidate_steering":True,"api_attempts":0}))
+                 "bilingual_toggle":True,"display_clipping":True,"rgb_channel_clipping":True,"curve_keyboard_a11y":True,"curve_tones_tiling":True,"color_grading_engine":True,"color_grading_ui":True,"snapshots":True,"presets":True,"brush_masks":True,"spots":True,"coach_followup":True,"selective_coach_actions":True,"trial_ledger_backtracking":True,"canvas_roi_diagnostics":True,"vlm_fault_recovery":True,"inventory_introspection":True,"candidate_steering":True,"camera_as_shot_compare":True,"adaptive_turn_verification_gate":True,"batch_auto_retouch":True,"trajectory_style_guard":True,"context_budget_replay":True,"api_attempts":0}))
 '''
     smoke_script = output / "wheel_smoke.py"
     smoke_script.write_text(code, encoding="utf-8")
