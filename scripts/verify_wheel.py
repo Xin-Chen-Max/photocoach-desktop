@@ -141,7 +141,7 @@ from photocoach.telemetry import (
 )
 from photocoach.coach_view import related_control
 assert len(build_default_tool_registry().specs()) >= 9
-assert len(EVAL_SCENARIOS) == 73
+assert len(EVAL_SCENARIOS) == 76
 from photocoach.agent_memory import (
     _creative_override_axes,
     estimate_prompt_context_budget,
@@ -160,7 +160,18 @@ _r37_tb = estimate_prompt_context_budget([{"role": "user", "text": "影" * 20}],
 _r37_ol_b = estimate_ollama_context_budget([{"role": "user", "content": "请检查高光"}], tools=[{"type": "function", "function": {"name": "probe"}}])
 assert _r37_tb["text_tokens"] > 0 and _r37_tb["context_limit"] >= 8192
 assert _r37_ol_b["selected_num_ctx"] >= 8192 and _r37_ol_b["text_tokens"] > 0 and _r37_ol_b["tool_schema_tokens"] > 0 and _r37_ol_b["headroom_tokens"] > 0
-assert {"trajectory_style_guard", "context_budget"} <= {s.category for s in EVAL_SCENARIOS}
+import numpy as _r38_np
+from photocoach.coach_agent import (
+    histogram_clipping_telemetry as _r38_hist_clip,
+    measure_channel_clipping as _r38_chan_clip,
+)
+_r38_sunset = _r38_np.full((8, 8, 3), [255, 165, 112], dtype=_r38_np.uint8)
+_r38_cc = _r38_chan_clip(_r38_sunset)
+_r38_ht = _r38_hist_clip(_r38_sunset)
+assert _r38_cc["highlight_clip_kind"] == "single_channel" and _r38_cc["all_channels_ceiling_fraction"] == 0.0
+assert _r38_ht["white_percent"] == 100.0 and _r38_ht["all_white_percent"] == 0.0
+assert _r38_ht["surviving_texture_channels"] == ["g", "b"]
+assert {"trajectory_style_guard", "context_budget", "channel_clipping_grounding"} <= {s.category for s in EVAL_SCENARIOS}
 assert {"follow_up", "anti_halo", "full_retouch", "lateral_ca", "tool_validation", "advisory_restraint", "mcp_session", "preset_guidance", "trial_ledger", "roi_pointing", "vlm_fault_recovery", "inventory_introspection", "candidate_steering"} <= {s.category for s in EVAL_SCENARIOS}
 from photocoach.coach import validate_candidate_refinement_context as _r35_val_ref
 from photocoach.coach_actions import (
@@ -668,7 +679,7 @@ w.close()
 print(json.dumps({"version":photocoach.__version__,"isolated_module":photocoach.__file__,
                  "eight_hsl_colors":True,"icon_loaded":True,"coach_reader":True,"dialog_a11y":True,"composition_ui":True,
                  "local_gradient_controls":True,"lens_controls":True,"detail_controls":True,
-                 "bilingual_toggle":True,"display_clipping":True,"rgb_channel_clipping":True,"curve_keyboard_a11y":True,"curve_tones_tiling":True,"color_grading_engine":True,"color_grading_ui":True,"snapshots":True,"presets":True,"brush_masks":True,"spots":True,"coach_followup":True,"selective_coach_actions":True,"trial_ledger_backtracking":True,"canvas_roi_diagnostics":True,"vlm_fault_recovery":True,"inventory_introspection":True,"candidate_steering":True,"camera_as_shot_compare":True,"adaptive_turn_verification_gate":True,"batch_auto_retouch":True,"trajectory_style_guard":True,"context_budget_replay":True,"api_attempts":0}))
+                 "bilingual_toggle":True,"display_clipping":True,"rgb_channel_clipping":True,"curve_keyboard_a11y":True,"curve_tones_tiling":True,"color_grading_engine":True,"color_grading_ui":True,"snapshots":True,"presets":True,"brush_masks":True,"spots":True,"coach_followup":True,"selective_coach_actions":True,"trial_ledger_backtracking":True,"canvas_roi_diagnostics":True,"vlm_fault_recovery":True,"inventory_introspection":True,"candidate_steering":True,"camera_as_shot_compare":True,"adaptive_turn_verification_gate":True,"batch_auto_retouch":True,"trajectory_style_guard":True,"context_budget_replay":True,"channel_clipping_grounding":True,"api_attempts":0}))
 '''
     smoke_script = output / "wheel_smoke.py"
     smoke_script.write_text(code, encoding="utf-8")

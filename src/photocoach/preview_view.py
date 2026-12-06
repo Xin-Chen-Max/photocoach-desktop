@@ -1210,10 +1210,20 @@ class ImageView(QWidget):
             if img.isNull() or img.width() <= 0 or img.height() <= 0:
                 return None
             left, top, right, bottom = rect
-            if right <= left or bottom <= top or not (left <= sx < right and top <= sy < bottom):
+            span_w = right - left
+            span_h = bottom - top
+            if span_w <= 0 or span_h <= 0 or not (left <= sx < right and top <= sy < bottom):
                 return None
-            ix = min(img.width() - 1, max(0, math.floor((sx - left) / (right - left) * img.width())))
-            iy = min(img.height() - 1, max(0, math.floor((sy - top) / (bottom - top) * img.height())))
+            if img.width() == span_w:
+                raw_ix = math.floor(sx) - left
+            else:
+                raw_ix = math.floor(((sx - left) * img.width()) / span_w)
+            if img.height() == span_h:
+                raw_iy = math.floor(sy) - top
+            else:
+                raw_iy = math.floor(((sy - top) * img.height()) / span_h)
+            ix = min(img.width() - 1, max(0, raw_ix))
+            iy = min(img.height() - 1, max(0, raw_iy))
             color = img.pixelColor(ix, iy)
             return (color.red(), color.green(), color.blue())
 

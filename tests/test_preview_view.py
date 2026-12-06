@@ -1289,11 +1289,19 @@ def test_zoom_presets_menu_set_zoom_clamping_and_sync(tmp_path: Path, applicatio
             win.preview.set_zoom(bad)
         assert win.preview.fit_mode and win.preview.view_generation == gen_before
 
-        # Clamping bounds and position centering on set_zoom(zoom, position).
-        anchor_pos = QPointF(160, 140)
+        # Clamping bounds and interior position centering on set_zoom(zoom, position).
+        box = win.preview.photo_viewport_rect()
+        anchor_pos = QPointF(box.left() + box.width() * 0.35, box.top() + box.height() * 0.35)
         anchor_src = win.preview.source_at(anchor_pos)
         win.preview.set_zoom(2.0, anchor_pos)
         np.testing.assert_allclose(win.preview.center, anchor_src, atol=1.0)
+        # Near-edge zoom anchor clamps cleanly to half-viewport bounds.
+        win.preview.fit()
+        edge_pos = QPointF(box.left() + 8.0, box.top() + 8.0)
+        win.preview.set_zoom(2.0, edge_pos)
+        dpr = win.preview.devicePixelRatioF()
+        assert win.preview.center[0] == pytest.approx(win.preview.width() * dpr / 4.0)
+        assert win.preview.center[1] == pytest.approx(win.preview.height() * dpr / 4.0)
         win.preview.set_zoom(99.0)
         assert win.preview.zoom == pytest.approx(8.0)
         win.preview.set_zoom(0.0001)
@@ -1623,6 +1631,58 @@ def test_hover_loupe_readout_exact_pixels_split_hold_overlay_and_zero_workers(tm
         from photocoach.i18n import set_global_language
         set_global_language("en")
         _close_test_window(application, win)
+
+
+def test_hover_loupe_native_detail_layer_has_no_ieee754_off_by_one(application, monkeypatch):
+    # Test exact pixel sampling on IEEE-754 sensitive layer spans (e.g. 100 and 567) without style dependencies.
+    from photocoach.preview_view import ImageView
+
+    view = ImageView()
+    try:
+        view.configure_photo((4000, 3000))
+        view.display(np.full((300, 400, 3), 100, dtype=np.uint8))
+
+        # Exact 100x100 native layer at offsets 29 and 57 where ((n / 100) * 100) < n in float64.
+        view.resize(200, 200)
+        view.show()
+        application.processEvents()
+        monkeypatch.setattr(view, "devicePixelRatioF", lambda: 1.0)
+        view.set_zoom(1.0)
+        view.center = (1050.0, 1050.0)
+        req_100 = DetailRequest(view.view_generation, (4000, 3000), (1000, 1000, 1100, 1100), step=1)
+        yy, xx = np.mgrid[1000:1100, 1000:1100]
+        layer_100 = np.stack([(xx * 3) % 256, (yy * 5) % 256, np.full_like(xx, 99)], axis=2).astype(np.uint8)
+        assert view.display_detail(layer_100, req_100)
+        for off_x, off_y in ((29, 29), (57, 57), (29, 57), (58, 87)):
+            pt = QPointF(view.width() / 2.0 + (1000 + off_x - view.center[0]), view.height() / 2.0 + (1000 + off_y - view.center[1]))
+            sampled = view.sample_displayed_pixel(pt)
+            assert sampled is not None
+            assert (sampled.r, sampled.g, sampled.b) == tuple(int(c) for c in layer_100[off_y, off_x])
+
+        # Exact 984x567 preview viewport matching styled 1280x800 geometry across DPR 1.0/1.5/2.0 & zoom 1.0/2.0.
+        view.resize(984, 567)
+        application.processEvents()
+        for dpr in (1.0, 1.5, 2.0):
+            monkeypatch.setattr(view, "devicePixelRatioF", lambda d=dpr: d)
+            for target_zoom in (1.0, 2.0):
+                view.set_zoom(target_zoom)
+                req = view.detail_request()
+                l, t, r, b = req.rect
+                yy, xx = np.mgrid[t:b, l:r]
+                detail_rgb = np.stack([(xx * 3) % 256, (yy * 5) % 256, np.full_like(xx, 99)], axis=2).astype(np.uint8)
+                assert view.display_detail(detail_rgb, req)
+                for frac in (0.4, 0.25, 0.75):
+                    probe_pt = QPointF(view.width() * frac, view.height() * frac)
+                    sampled = view.sample_displayed_pixel(probe_pt)
+                    assert sampled is not None
+                    sx, sy = view.source_at(probe_pt)
+                    ex_ix = min(detail_rgb.shape[1] - 1, max(0, int(np.floor(sx)) - l))
+                    ex_iy = min(detail_rgb.shape[0] - 1, max(0, int(np.floor(sy)) - t))
+                    assert (sampled.r, sampled.g, sampled.b) == tuple(int(c) for c in detail_rgb[ex_iy, ex_ix])
+    finally:
+        view.close()
+        view.deleteLater()
+        application.processEvents()
 
 
 def test_canvas_coach_roi_marquee_lifecycle_and_loupe_isolation(tmp_path):

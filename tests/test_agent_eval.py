@@ -1,4 +1,4 @@
-"""Tests for PhotoCoach telemetry, OTel fallback, and 73-scenario v1 vs v2 evaluation harness."""
+"""Tests for PhotoCoach telemetry, OTel fallback, and 76-scenario v1 vs v2 evaluation harness."""
 from __future__ import annotations
 
 import http.client
@@ -344,8 +344,196 @@ def test_trace_diagnostics_hardening_edges(tmp_path):
     assert "无分轮次明细记录。" in rendered_zh and "旧版" not in rendered_zh and "输入 Token 120" in rendered_zh
 
 
+def test_telemetry_clipping_grounding_sanitization_formatting_and_otel(monkeypatch):
+    import sys
+    import types
+    from dataclasses import dataclass, field
+    from photocoach.telemetry import (
+        export_otel_spans,
+        format_run_diagnostics_html,
+        format_run_diagnostics_text,
+        summarize_trace_diagnostics,
+    )
+
+    hostile_record = {
+        "run_id": "run-clip-1",
+        "finished_at": 1700000100.0,
+        "protocol": "responses",
+        "model": "gpt-4.1-mini",
+        "turns": 2,
+        "tool_calls_used": 2,
+        "trial_renders_used": 1,
+        "decision": "recommend",
+        "can_apply": True,
+        "diagnostics": {
+            "clipping_grounding": {
+                "whole_clip_kind": "single_channel",
+                "whole_white_percent": 250.0,  # out of range -> clamped to 100.0
+                "whole_all_white_percent": -5.0,  # negative -> dropped
+                "roi_clip_kind": "C:\\Users\\bob\\sk-secret123.arw",  # invalid clip kind/secret -> popped
+                "roi_white_percent": float("nan"),  # non-finite -> dropped
+                "roi_all_white_percent": 0.0,
+                "chromatic_only_trials": 2,
+                "neutral_blowout_trials": -3,  # negative -> dropped
+                "roi_blowout_trials": True,  # bool rejected -> dropped
+                "final_trial_clip_kind": "single_channel",
+                "injected_secret": "sk-live-secret-999",
+            },
+            "per_turn": [],
+        },
+    }
+    summary = summarize_trace_diagnostics(hostile_record)
+    cg = summary["clipping_grounding"]
+    assert cg["whole_clip_kind"] == "single_channel"
+    assert cg["whole_white_percent"] == 100.0
+    assert "whole_all_white_percent" not in cg  # negative dropped
+    assert "roi_clip_kind" not in cg  # invalid clip kind/secret popped
+    assert "roi_white_percent" not in cg  # NaN dropped
+    assert cg["roi_all_white_percent"] == 0.0
+    assert cg["chromatic_only_trials"] == 2
+    assert "neutral_blowout_trials" not in cg  # negative int dropped
+    assert "roi_blowout_trials" not in cg  # bool dropped
+    assert cg["final_trial_clip_kind"] == "single_channel"
+    assert "injected_secret" not in cg
+    assert "sk-live-secret-999" not in str(summary)
+    assert "bob" not in str(summary)
+
+    # Idempotency when re-summarizing a sanitized summary wrapped as diagnostics
+    summary2 = summarize_trace_diagnostics({
+        **hostile_record,
+        "diagnostics": {"clipping_grounding": dict(cg), "per_turn": []},
+    })
+    assert summary2["clipping_grounding"] == cg
+
+    # EN / ZH Run Diagnostics text + darkroom HTML formatting
+    rec_for_fmt = {
+        **hostile_record,
+        "diagnostics": {
+            "clipping_grounding": {
+                "whole_clip_kind": "single_channel",
+                "whole_white_percent": 8.4,
+                "whole_all_white_percent": 0.0,
+                "roi_clip_kind": "single_channel",
+                "roi_white_percent": 31.2,
+                "roi_all_white_percent": 0.0,
+                "chromatic_only_trials": 1,
+                "neutral_blowout_trials": 0,
+                "roi_blowout_trials": 0,
+                "final_trial_clip_kind": "single_channel",
+            },
+            "per_turn": [],
+        },
+    }
+    en_text = format_run_diagnostics_text([rec_for_fmt], zh=False)
+    zh_text = format_run_diagnostics_text([rec_for_fmt], zh=True)
+    assert "Clipping grounding:" in en_text
+    assert "single_channel" in en_text
+    assert "高光溢出核验：" in zh_text
+
+    en_html = format_run_diagnostics_html([rec_for_fmt], zh=False)
+    zh_html = format_run_diagnostics_html([rec_for_fmt], zh=True)
+    assert "#9fc6ff" in en_html and "Clipping grounding:" in en_html
+    assert "#9fc6ff" in zh_html and "高光溢出核验：" in zh_html
+
+    # Zero-noise omission when whole frame, ROI, and trials have no clipping activity
+    clean_record = {
+        "run_id": "run-clean-1",
+        "finished_at": 1700000200.0,
+        "protocol": "responses",
+        "model": "gpt-4.1-mini",
+        "turns": 1,
+        "tool_calls_used": 0,
+        "trial_renders_used": 0,
+        "decision": "recommend",
+        "can_apply": True,
+        "diagnostics": {
+            "clipping_grounding": {
+                "whole_clip_kind": "none",
+                "whole_white_percent": 0.0,
+                "whole_all_white_percent": 0.0,
+                "roi_clip_kind": "",
+                "roi_white_percent": 0.0,
+                "roi_all_white_percent": 0.0,
+                "chromatic_only_trials": 0,
+                "neutral_blowout_trials": 0,
+                "roi_blowout_trials": 0,
+                "final_trial_clip_kind": "",
+            },
+            "per_turn": [],
+        },
+    }
+    assert "Clipping grounding:" not in format_run_diagnostics_text([clean_record], zh=False)
+    assert "高光溢出核验：" not in format_run_diagnostics_text([clean_record], zh=True)
+
+    # OTel span attribute export (clipping.* namespace)
+    recorded_spans = []
+
+    class _FakeSpanCtx:
+        def __init__(self, name, attributes=None):
+            recorded_spans.append((name, dict(attributes or {})))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+    class _FakeTracer:
+        def start_as_current_span(self, name, attributes=None):
+            return _FakeSpanCtx(name, attributes)
+
+    fake_trace_mod = types.SimpleNamespace(get_tracer=lambda _name: _FakeTracer())
+    fake_otel_pkg = types.SimpleNamespace(trace=fake_trace_mod)
+    monkeypatch.setitem(sys.modules, "opentelemetry", fake_otel_pkg)
+    monkeypatch.setitem(sys.modules, "opentelemetry.trace", fake_trace_mod)
+
+    @dataclass
+    class _Span:
+        node: str
+        name: str
+        status: str = "ok"
+        duration_ms: float = 12.5
+        input_tokens: int | None = 100
+        output_tokens: int | None = 40
+        detail: dict = field(default_factory=dict)
+
+    exported = export_otel_spans(
+        "run-otel-1",
+        (
+            _Span(
+                node="reflect",
+                name="trial_1",
+                detail={
+                    "highlight_clip_kind": "single_channel",
+                    "roi_highlight_clip_kind": "single_channel",
+                    "white_percent": 8.4,
+                    "all_white_percent": 0.0,
+                    "roi_all_white_percent": 0.0,
+                    "chromatic_ceiling_only": True,
+                    "all_channels_ceiling_delta": 0.0,
+                    "chromatic_only_trials": 1,
+                    "neutral_blowout_trials": 0,
+                },
+            ),
+        ),
+        attributes={"session_secret": "sk-forbidden-xyz"},
+        forbidden_literals=("sk-forbidden-xyz",),
+    )
+    assert exported is True
+    span_names = [n for n, _ in recorded_spans]
+    assert "photocoach.agent.reflect.trial_1" in span_names
+    trial_attrs = dict(recorded_spans)[ "photocoach.agent.reflect.trial_1" ]
+    assert trial_attrs["clipping.highlight_clip_kind"] == "single_channel"
+    assert trial_attrs["clipping.roi_highlight_clip_kind"] == "single_channel"
+    assert trial_attrs["clipping.white_percent"] == 8.4
+    assert trial_attrs["clipping.all_white_percent"] == 0.0
+    assert trial_attrs["clipping.chromatic_ceiling_only"] is True
+    assert trial_attrs["clipping.chromatic_only_trials"] == 1
+    assert trial_attrs["clipping.neutral_blowout_trials"] == 0
+
+
 def test_eval_benchmark_v2_beats_v1_and_writes_artifacts(tmp_path, monkeypatch):
-    assert len(EVAL_SCENARIOS) == 73
+    assert len(EVAL_SCENARIOS) == 76
     expected_categories = {
         "underexposure", "highlights", "color_cast", "abstention",
         "detail_gate", "self_repair", "memory_masks", "safety_fault",
@@ -353,6 +541,7 @@ def test_eval_benchmark_v2_beats_v1_and_writes_artifacts(tmp_path, monkeypatch):
         "advisory_restraint", "mcp_session", "preset_guidance", "trial_ledger",
         "roi_pointing", "vlm_fault_recovery", "inventory_introspection",
         "candidate_steering", "trajectory_style_guard", "context_budget",
+        "channel_clipping_grounding",
     }
     assert {s.category for s in EVAL_SCENARIOS} == expected_categories
 
@@ -369,7 +558,7 @@ def test_eval_benchmark_v2_beats_v1_and_writes_artifacts(tmp_path, monkeypatch):
     monkeypatch.setattr(creds.WindowsCredentialStore, "read", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("No credential reads")))
 
     report = write_eval_report(tmp_path)
-    assert report["scenario_count"] == 73 and report["category_count"] == 23
+    assert report["scenario_count"] == 76 and report["category_count"] == 24
     v1 = report["v1_baseline"]
     v2 = report["v2_industrial_agent"]
     assert v2["scenario_pass_rate"] > v1["scenario_pass_rate"]
@@ -394,11 +583,12 @@ def test_eval_benchmark_v2_beats_v1_and_writes_artifacts(tmp_path, monkeypatch):
     assert v2["candidate_steering_rate"] == 1.0 and v1["candidate_steering_rate"] == 0.0
     assert v2["trajectory_style_guard_rate"] == 1.0 and v1["trajectory_style_guard_rate"] == 0.2
     assert v2["context_budget_replay_rate"] == 1.0 and v1["context_budget_replay_rate"] == 0.0
+    assert v2["channel_clipping_grounding_rate"] == 1.0 and v1["channel_clipping_grounding_rate"] == 0.0
     assert set(v2["category_summary"]) == expected_categories
     assert all(row["pass_rate"] == 1.0 for row in v2["category_summary"].values())
     assert (tmp_path / "benchmark.json").is_file() and (tmp_path / "benchmark.md").is_file()
     md = (tmp_path / "benchmark.md").read_text(encoding="utf-8")
-    assert "73 deterministic scenarios across 23 categories" in md
+    assert "76 deterministic scenarios across 24 categories" in md
     assert "| `advisory_restraint` | 4 | 0/4 | 4/4 | +4 |" in md
     assert "| `mcp_session` | 2 | 0/2 | 2/2 | +2 |" in md
     assert "| `preset_guidance` | 3 | 0/3 | 3/3 | +3 |" in md
@@ -409,6 +599,7 @@ def test_eval_benchmark_v2_beats_v1_and_writes_artifacts(tmp_path, monkeypatch):
     assert "| `candidate_steering` | 3 | 0/3 | 3/3 | +3 |" in md
     assert "| `trajectory_style_guard` | 5 | 1/5 | 5/5 | +4 |" in md
     assert "| `context_budget` | 3 | 0/3 | 3/3 | +3 |" in md
+    assert "| `channel_clipping_grounding` | 3 | 0/3 | 3/3 | +3 |" in md
 
 
 def test_eval_cli_script_and_mock_follow_up_verdict_alignment(tmp_path):
@@ -421,7 +612,7 @@ def test_eval_cli_script_and_mock_follow_up_verdict_alignment(tmp_path):
         errors="replace",
     )
     assert proc.returncode == 0, proc.stderr
-    assert "73 deterministic scenarios across 23 categories" in proc.stdout
+    assert "76 deterministic scenarios across 24 categories" in proc.stdout
     assert (out_dir / "benchmark.json").is_file() and (out_dir / "benchmark.md").is_file()
 
     # Check trajectory_guard telemetry idempotency, path sanitization, and EN/ZH formatting

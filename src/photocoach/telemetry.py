@@ -166,6 +166,23 @@ def _sanitize_value(value: Any) -> Any:
     return sanitize_trace_value(value)
 
 
+_VALID_CLIP_KINDS = frozenset(("none", "single_channel", "dual_channel", "neutral_blowout"))
+_CLIPPING_GROUNDING_INT_KEYS = (
+    "chromatic_only_trials",
+    "neutral_blowout_trials",
+    "roi_blowout_trials",
+)
+_CLIPPING_GROUNDING_FLOAT_KEYS = (
+    "whole_white_percent",
+    "whole_all_white_percent",
+    "roi_white_percent",
+    "roi_all_white_percent",
+)
+_CLIPPING_GROUNDING_STR_KEYS = (
+    "whole_clip_kind",
+    "roi_clip_kind",
+    "final_trial_clip_kind",
+)
 _COMPACTION_SUMMARY_INT_KEYS = (
     "turns_compacted",
     "total_tokens_saved",
@@ -429,6 +446,7 @@ def summarize_trace_diagnostics(record: dict[str, Any]) -> dict[str, Any]:
         raw_ollama = diag.get("ollama_summary")
         raw_fault = diag.get("fault_recovery")
         raw_tg = diag.get("trajectory_guard")
+        raw_cg = diag.get("clipping_grounding")
     else:
         raw_per_turn = record.get("per_turn")
         raw_compaction = record.get("compaction")
@@ -436,6 +454,7 @@ def summarize_trace_diagnostics(record: dict[str, Any]) -> dict[str, Any]:
         raw_ollama = record.get("ollama")
         raw_fault = record.get("fault_recovery")
         raw_tg = record.get("trajectory_guard")
+        raw_cg = record.get("clipping_grounding")
 
     per_turn = _sanitize_per_turn_diagnostics(raw_per_turn)
     compaction = _allowlist_dict(raw_compaction, int_keys=_COMPACTION_SUMMARY_INT_KEYS)
@@ -481,6 +500,25 @@ def summarize_trace_diagnostics(record: dict[str, Any]) -> dict[str, Any]:
                     for item in raw_list[:8]
                     if isinstance(item, str) and item.strip()
                 ]
+    clipping_grounding = _allowlist_dict(
+        raw_cg,
+        int_keys=_CLIPPING_GROUNDING_INT_KEYS,
+        float_keys=_CLIPPING_GROUNDING_FLOAT_KEYS,
+        str_keys=_CLIPPING_GROUNDING_STR_KEYS,
+    )
+    if clipping_grounding is not None:
+        for fkey in _CLIPPING_GROUNDING_FLOAT_KEYS:
+            if fkey in clipping_grounding:
+                clipping_grounding[fkey] = min(100.0, clipping_grounding[fkey])
+        wk = str(clipping_grounding.get("whole_clip_kind") or "")
+        clipping_grounding["whole_clip_kind"] = wk if wk in _VALID_CLIP_KINDS else "none"
+        for opt_kind in ("roi_clip_kind", "final_trial_clip_kind"):
+            if opt_kind in clipping_grounding:
+                val = str(clipping_grounding[opt_kind] or "")
+                if val in _VALID_CLIP_KINDS:
+                    clipping_grounding[opt_kind] = val
+                else:
+                    clipping_grounding.pop(opt_kind, None)
     summary = {
         "run_id": _clean_bounded_str(record.get("run_id"), 64),
         "protocol": _clean_bounded_str(record.get("protocol"), 32),
@@ -499,6 +537,7 @@ def summarize_trace_diagnostics(record: dict[str, Any]) -> dict[str, Any]:
         "ollama": ollama,
         "fault_recovery": fault_recovery,
         "trajectory_guard": trajectory_guard,
+        "clipping_grounding": clipping_grounding,
         "per_turn": per_turn,
     }
     sanitized = sanitize_trace_value(summary)
@@ -851,6 +890,68 @@ def _format_run_lines(summary: dict[str, Any], index: int, *, zh: bool) -> tuple
         if tg_parts:
             lines.append(("轨迹与风格防漂移：" if zh else "Trajectory guard: ") + " · ".join(tg_parts))
 
+    cg = summary.get("clipping_grounding")
+    if isinstance(cg, dict) and cg:
+        wk = str(cg.get("whole_clip_kind") or "none")
+        rk = str(cg.get("roi_clip_kind") or "")
+        fk = str(cg.get("final_trial_clip_kind") or "")
+        c_only = int(cg.get("chromatic_only_trials") or 0)
+        n_blow = int(cg.get("neutral_blowout_trials") or 0)
+        r_blow = int(cg.get("roi_blowout_trials") or 0)
+        if (
+            wk != "none"
+            or (rk and rk != "none")
+            or (fk and fk != "none")
+            or c_only > 0
+            or n_blow > 0
+            or r_blow > 0
+        ):
+            kind_zh = {
+                "none": "无明显溢出",
+                "single_channel": "单通道饱和",
+                "dual_channel": "双通道溢出",
+                "neutral_blowout": "三通道纯白死白",
+            }
+            cg_parts: list[str] = []
+            w_any = cg.get("whole_white_percent")
+            w_all = cg.get("whole_all_white_percent")
+            if zh:
+                pct_bit = (
+                    f" (任一 {w_any:.1f}%, 全通道 {w_all:.1f}%)"
+                    if w_any is not None and w_all is not None
+                    else ""
+                )
+                cg_parts.append(f"全图={kind_zh.get(wk, wk)}{pct_bit}")
+                if rk:
+                    cg_parts.append(f"选区={kind_zh.get(rk, rk)}")
+                if c_only > 0:
+                    cg_parts.append(f"单通道试调={c_only}")
+                if n_blow > 0:
+                    cg_parts.append(f"全通道死白试调={n_blow}")
+                if r_blow > 0:
+                    cg_parts.append(f"选区死白试调={r_blow}")
+                if fk:
+                    cg_parts.append(f"终版={kind_zh.get(fk, fk)}")
+                lines.append("高光溢出核验：" + " · ".join(cg_parts))
+            else:
+                pct_bit = (
+                    f" (any {w_any:.1f}%, all {w_all:.1f}%)"
+                    if w_any is not None and w_all is not None
+                    else ""
+                )
+                cg_parts.append(f"whole={wk}{pct_bit}")
+                if rk:
+                    cg_parts.append(f"ROI={rk}")
+                if c_only > 0:
+                    cg_parts.append(f"chromatic-only trials={c_only}")
+                if n_blow > 0:
+                    cg_parts.append(f"neutral-blowout trials={n_blow}")
+                if r_blow > 0:
+                    cg_parts.append(f"ROI-blowout trials={r_blow}")
+                if fk:
+                    cg_parts.append(f"final={fk}")
+                lines.append("Clipping grounding: " + " · ".join(cg_parts))
+
     per_turn = summary.get("per_turn") or []
     if not per_turn:
         if turns_used == 0 or aborted:
@@ -1009,7 +1110,7 @@ def format_run_diagnostics_html(records: Iterable[dict[str, Any]], *, zh: bool =
                 )
             elif line.startswith(("Aborted:", "中止原因：")):
                 row_html.append(f'<p style="margin:2px 0; color:#f08b8b;">{escape(line, quote=True)}</p>')
-            elif line.startswith(("Compaction:", "上下文压缩：", "Context budget:", "上下文预算：", "Ollama summary:", "Ollama 汇总：", "Trajectory guard:", "轨迹与风格防漂移：")):
+            elif line.startswith(("Compaction:", "上下文压缩：", "Context budget:", "上下文预算：", "Ollama summary:", "Ollama 汇总：", "Trajectory guard:", "轨迹与风格防漂移：", "Clipping grounding:", "高光溢出核验：")):
                 row_html.append(f'<p style="margin:2px 0; color:#9fc6ff;">{escape(line, quote=True)}</p>')
             else:
                 row_html.append(f'<p style="margin:2px 0; color:#dcdcdc;">{escape(line, quote=True)}</p>')
@@ -1082,6 +1183,22 @@ def export_otel_spans(
                         val = tb.get(key)
                         if isinstance(val, (int, float)) and not isinstance(val, bool):
                             span_attrs[f"budget.{key}"] = val
+                for c_key in (
+                    "highlight_clip_kind",
+                    "roi_highlight_clip_kind",
+                    "final_trial_clip_kind",
+                    "white_percent",
+                    "all_white_percent",
+                    "roi_all_white_percent",
+                    "chromatic_ceiling_only",
+                    "all_channels_ceiling_delta",
+                    "chromatic_only_trials",
+                    "neutral_blowout_trials",
+                    "roi_blowout_trials",
+                ):
+                    c_val = detail.get(c_key)
+                    if isinstance(c_val, (str, int, float, bool)):
+                        span_attrs[f"clipping.{c_key}"] = c_val
             with tracer.start_as_current_span(
                 f"photocoach.agent.{safe_node or 'step'}.{safe_name or 'op'}",
                 attributes=span_attrs,

@@ -690,3 +690,294 @@ def test_trial_ledger_capacity_eviction_tie_preference_and_comparison():
     assert 0.0 <= rep_early_blocked.score.total <= 45.0
 
 
+def test_histogram_clipping_telemetry_matches_histogram_from_pixels_exact():
+    from photocoach.coach_agent import (
+        HIGHLIGHT_CLIP_KINDS,
+        histogram_clipping_telemetry,
+        measure_channel_clipping,
+    )
+    from photocoach.histogram import histogram_from_pixels
+
+    assert HIGHLIGHT_CLIP_KINDS == ("none", "single_channel", "dual_channel", "neutral_blowout")
+
+    # Build a synthetic frame containing every 255/0 bitmask, near-white (250..254),
+    # near-black (1..5), and neutral midtones.
+    rows = [
+        [255, 255, 255],  # all 3 clipped white
+        [255, 255, 100],  # dual R+G
+        [255, 110, 255],  # dual R+B
+        [90, 255, 255],   # dual G+B
+        [255, 140, 80],   # single R (sunset)
+        [70, 255, 120],   # single G
+        [60, 90, 255],    # single B (neon)
+        [0, 0, 0],        # all 3 crushed black
+        [0, 12, 18],      # single R floor
+        [252, 250, 120],  # near white R & G, not 255
+        [3, 5, 110],      # near black R & G, not 0
+        [128, 128, 128],  # clean midtone
+    ]
+    px = np.array(rows, dtype=np.uint8).reshape(3, 4, 3)
+    hist = histogram_from_pixels(px)
+    tele = histogram_clipping_telemetry(px, round_digits=None)
+
+    assert abs(tele["white_percent"] - hist["white_percent"]) < 1e-12
+    assert abs(tele["all_white_percent"] - hist["all_white_percent"]) < 1e-12
+    assert abs(tele["black_percent"] - hist["black_percent"]) < 1e-12
+    for ch in ("r", "g", "b"):
+        assert abs(tele["channel_white_percent"][ch] - hist["channel_white_percent"][ch]) < 1e-12
+        assert abs(tele["channel_near_white_percent"][ch] - hist["channel_near_white_percent"][ch]) < 1e-12
+        assert abs(tele["channel_black_percent"][ch] - hist["channel_black_percent"][ch]) < 1e-12
+        assert abs(tele["channel_near_black_percent"][ch] - hist["channel_near_black_percent"][ch]) < 1e-12
+
+    # 1x1 edge cases for every clip kind
+    single_1x1 = np.array([[[255, 80, 20]]], dtype=np.uint8)
+    s1 = measure_channel_clipping(single_1x1)
+    assert s1["highlight_clip_kind"] == "single_channel"
+    assert s1["clipped_channels"] == ["r"]
+    assert s1["surviving_texture_channels"] == ["g", "b"]
+    assert s1["single_channel_ceiling_fraction"] == 1.0
+    assert s1["all_channels_ceiling_fraction"] == 0.0
+
+    dual_px = np.full((2, 2, 3), [255, 255, 40], dtype=np.uint8)
+    d2 = measure_channel_clipping(dual_px)
+    assert d2["highlight_clip_kind"] == "dual_channel"
+    assert d2["clipped_channels"] == ["r", "g"]
+    assert d2["surviving_texture_channels"] == ["b"]
+    assert d2["dual_channel_ceiling_fraction"] == 1.0
+    assert d2["all_channels_ceiling_fraction"] == 0.0
+
+    neutral_px = np.full((2, 2, 3), 255, dtype=np.uint8)
+    n2 = measure_channel_clipping(neutral_px)
+    assert n2["highlight_clip_kind"] == "neutral_blowout"
+    assert n2["clipped_channels"] == ["r", "g", "b"]
+    assert n2["surviving_texture_channels"] == []
+    assert n2["all_channels_ceiling_fraction"] == 1.0
+
+
+def test_measure_preview_and_evidence_context_channel_clipping():
+    from photocoach.coach import build_request
+    from photocoach.coach_agent import evidence_context, measure_preview
+
+    before = np.full((40, 40, 3), [70, 55, 45], dtype=np.uint8)
+    before[0:10, 12:28] = [220, 130, 85]
+
+    after = np.full((40, 40, 3), [85, 68, 55], dtype=np.uint8)
+    after[0:10, 12:28] = [255, 160, 110]  # 160/1600 = 10% single-channel R clipping
+
+    m = measure_preview(after)
+    assert m["whole"]["all_channels_ceiling_fraction"] == 0.0
+    assert abs(m["whole"]["single_channel_ceiling_fraction"] - 0.10) < 1e-6
+
+    store = StateStore()
+    store.activate(Path("sunset.arw"), "b" * 64)
+    st = store.current
+    roi = (0.30, 0.0, 0.70, 0.25)
+    req = build_request(
+        st,
+        st,
+        store.events,
+        before,
+        after,
+        question="Lift shadows without blowing out sunset clouds.",
+        source_size=(40, 40),
+        roi=roi,
+    )
+
+    ctx_with_before = evidence_context(req, include_before=True)
+    assert "histogram_clipping" in ctx_with_before
+    assert ctx_with_before["histogram_clipping"]["highlight_clip_kind"] == "single_channel"
+    assert ctx_with_before["histogram_clipping"]["all_white_percent"] == 0.0
+    assert "before_histogram_clipping" in ctx_with_before
+    assert "roi_histogram_clipping" in ctx_with_before
+    assert ctx_with_before["roi_histogram_clipping"]["highlight_clip_kind"] == "single_channel"
+    assert ctx_with_before["roi_histogram_clipping"]["clipped_channels"] == ["r"]
+
+    req_no_roi = build_request(
+        st,
+        st,
+        store.events,
+        before,
+        after,
+        question="Check exposure.",
+        source_size=(40, 40),
+    )
+    ctx_no_before = evidence_context(req_no_roi, include_before=False)
+    assert "before_histogram_clipping" not in ctx_no_before
+    assert "roi_histogram_clipping" not in ctx_no_before
+
+
+def test_trial_scoring_single_channel_chromatic_vs_neutral_and_roi_blowout():
+    from photocoach.coach import build_request
+    from photocoach.coach_agent import (
+        AgentPlan,
+        AgentReport,
+        CheckResult,
+        Finding,
+        VerificationCheck,
+        build_reflexion_prompt_summary,
+        evaluate_trial_candidate,
+        score_trial_candidate,
+    )
+    from photocoach.state import EditValues
+
+    store = StateStore()
+    store.activate(Path("grounding.arw"), "c" * 64)
+    st = store.current
+    size = (100, 100)
+
+    # Case A: Single-channel sunset red saturation after shadow/exposure lift
+    before_sunset = np.full((100, 100, 3), [45, 32, 22], dtype=np.uint8)
+    before_sunset[0:20, 0:40] = [232, 148, 92]
+    after_sunset = np.full((100, 100, 3), [72, 54, 40], dtype=np.uint8)
+    after_sunset[0:20, 0:40] = [255, 174, 118]  # 8% single-channel red
+
+    req_sunset = build_request(
+        st,
+        st,
+        store.events,
+        before_sunset,
+        before_sunset,
+        question="Lift shadows and protect highlights in this sunset.",
+        source_size=size,
+    )
+    plan_sunset = AgentPlan(
+        decision="recommend",
+        objective="Lift dark shadows and protect highlights while preserving warm sky color",
+        findings=(
+            Finding(
+                region="top_center",
+                observation="Warm sunset horizon sky.",
+                interpretation="Protect luminance detail.",
+                category="technical",
+                confidence="high",
+            ),
+        ),
+        checks=(
+            VerificationCheck("whole", "mean_luminance", "increase", "Shadows lift"),
+            VerificationCheck("whole", "display_floor_fraction", "preserve", "Keep shadow detail"),
+        ),
+        uncertainty="None",
+    )
+    acts = resolve_actions(
+        [{"operation": "set", "parameter": "shadows", "value": 0.35}],
+        EditValues(),
+        size,
+    )
+    rep_sunset, md_sunset = evaluate_trial_candidate(
+        req_sunset,
+        plan_sunset,
+        acts,
+        lambda vals: before_sunset if vals.shadows == 0.0 else after_sunset,
+    )
+    assert md_sunset["chromatic_ceiling_only"] is True
+    assert md_sunset["highlight_clip_kind"] == "single_channel"
+    assert md_sunset["all_channels_ceiling_delta"] == 0.0
+    assert md_sunset["single_channel_ceiling_delta"] > 0.05
+    assert md_sunset["warnings"] == []
+    assert rep_sunset.can_apply
+    assert rep_sunset.score is not None and rep_sunset.score.total >= 80.0
+
+    refl = build_reflexion_prompt_summary(rep_sunset, md_sunset)
+    assert refl["needs_repair"] is False
+    assert refl["clipping_grounding"] == "chromatic_ceiling_only"
+
+    # Highlight-goal parity: single-channel should score higher than neutral blowout
+    after_neutral = after_sunset.copy()
+    after_neutral[0:20, 0:40] = [255, 255, 255]  # 8% true all-channel blowout
+    rep_neutral, md_neutral = evaluate_trial_candidate(
+        req_sunset,
+        plan_sunset,
+        acts,
+        lambda vals: before_sunset if vals.shadows == 0.0 else after_neutral,
+    )
+    assert md_neutral["chromatic_ceiling_only"] is False
+    assert md_neutral["highlight_clip_kind"] == "neutral_blowout"
+    assert md_neutral["all_channels_ceiling_delta"] > 0.05
+    assert md_neutral["warnings"]
+    assert build_reflexion_prompt_summary(rep_neutral, md_neutral)["needs_repair"] is True
+    assert rep_sunset.score.total > rep_neutral.score.total + 15.0
+
+    # Case B: Dual-channel clipping (R+G at 255, B surviving) — treated gently vs neutral blowout
+    after_dual = after_sunset.copy()
+    after_dual[0:20, 0:40] = [255, 255, 110]
+    rep_dual, md_dual = evaluate_trial_candidate(
+        req_sunset,
+        plan_sunset,
+        acts,
+        lambda vals: before_sunset if vals.shadows == 0.0 else after_dual,
+    )
+    assert md_dual["highlight_clip_kind"] == "dual_channel"
+    assert md_dual["chromatic_ceiling_only"] is False
+    assert md_dual["all_channels_ceiling_delta"] == 0.0
+    assert rep_dual.score is not None
+    assert rep_sunset.score.total >= rep_dual.score.total > rep_neutral.score.total
+
+    # Case C: Localized ROI neutral blowout (80/10000 = 0.008 whole-frame <= 0.01,
+    # while inside 30x30 ROI = 80/900 = 0.0889 > 0.02)
+    after_roi_blowout = np.full((100, 100, 3), [72, 54, 40], dtype=np.uint8)
+    after_roi_blowout[10:20, 40:48] = [255, 255, 255]  # 80 px inside ROI
+    req_roi = build_request(
+        st,
+        st,
+        store.events,
+        before_sunset,
+        before_sunset,
+        question="Lift shadows without blowing out the window ROI.",
+        source_size=size,
+        roi=(0.35, 0.05, 0.65, 0.35),
+    )
+    rep_roi, md_roi = evaluate_trial_candidate(
+        req_roi,
+        plan_sunset,
+        acts,
+        lambda vals: before_sunset if vals.shadows == 0.0 else after_roi_blowout,
+    )
+    assert md_roi["all_channels_ceiling_delta"] < 0.01
+    assert md_roi["roi_clipping"]["all_channels_ceiling_delta"] > 0.02
+    assert md_roi["roi_clipping"]["before_kind"] == "none"
+    assert md_roi["roi_clipping"]["after_kind"] == "neutral_blowout"
+    assert build_reflexion_prompt_summary(rep_roi, md_roi)["needs_repair"] is True
+    assert any("ROI" in w and "all R/G/B channels clipped to 255" in w for w in md_roi["warnings"])
+
+    # Case D: Legacy caller fallback when all_channels_ceiling_delta is omitted
+    rep_legacy = AgentReport(
+        status="ok",
+        can_apply=True,
+        checks=(
+            CheckResult(plan_sunset.checks[0], 0.25, 0.30, "observed"),
+            CheckResult(plan_sunset.checks[1], 0.0, 0.0, "observed"),
+        ),
+    )
+    legacy_score = score_trial_candidate(
+        rep_legacy,
+        {
+            "whole_luminance_delta": 0.05,
+            "ceiling_delta": 0.04,
+            "floor_delta": 0.0,
+            "warnings": ["More pixels reach the display ceiling."],
+        },
+        plan=plan_sunset,
+    )
+    assert legacy_score.clipping_penalty > 5.0
+    assert legacy_score.goal_alignment < 0.0
+    assert legacy_score.total < rep_sunset.score.total
+
+    # Case E: Whole-frame all+dual > 0.02 + ROI single-channel must NOT contradict warnings
+    after_mixed_roi = before_sunset.copy()
+    after_mixed_roi[:] = [72, 54, 40]
+    # Whole frame: 100 all-white (0.01) + 150 dual-white (0.015) outside ROI -> all+dual = 0.025 > 0.02
+    after_mixed_roi[80:90, 0:10] = [255, 255, 255]
+    after_mixed_roi[80:95, 10:20] = [255, 255, 100]
+    # Inside ROI: +300 single-channel red pixels (300/900 = 33.3% > 0.02)
+    after_mixed_roi[5:25, 35:50] = [255, 174, 118]
+    rep_mixed, md_mixed = evaluate_trial_candidate(
+        req_roi,
+        plan_sunset,
+        acts,
+        lambda vals: before_sunset if vals.shadows == 0.0 else after_mixed_roi,
+    )
+    assert md_mixed["warnings"]
+    assert md_mixed["chromatic_ceiling_only"] is False
+
+
+

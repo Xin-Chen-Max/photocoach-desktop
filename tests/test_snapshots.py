@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from PySide6.QtGui import QIcon, QPalette
 from PySide6.QtWidgets import QApplication
 
 from photocoach.adjustments import render_edit, render_photo
@@ -55,6 +56,12 @@ def _make_store(tmp_path: Path, name: str = "sample.ARW") -> StateStore:
 @pytest.fixture
 def window(tmp_path: Path, monkeypatch):
     app = QApplication.instance() or QApplication([])
+    previous = (
+        app.styleSheet(),
+        app.style().objectName(),
+        QPalette(app.palette()),
+        QIcon(app.windowIcon()),
+    )
     configure_appearance(app)
     win = MainWindow(settings_store=SettingsStore(tmp_path / "unused-settings.json"))
     monkeypatch.setattr(win, "request_preview", lambda **kw: None)
@@ -82,6 +89,10 @@ def window(tmp_path: Path, monkeypatch):
     win._close_approved = True
     win.close()
     win.deleteLater()
+    app.setStyleSheet(previous[0])
+    app.setStyle(previous[1])
+    app.setPalette(previous[2])
+    app.setWindowIcon(previous[3])
     app.processEvents()
 
 

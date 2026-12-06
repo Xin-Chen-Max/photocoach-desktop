@@ -812,3 +812,78 @@ def test_round35_candidate_refinement_context_and_mock_coach():
     fb = mock.analyze(req)
     assert any("Candidate refinement context (Trial #2, uncommitted)" in line for line in fb.evidence)
     assert store.current.values == EditValues()
+
+
+def test_api_coach_and_mock_surface_channel_clipping_grounding():
+    import numpy as np
+    from pathlib import Path
+    from photocoach.api_coach import (
+        AGENT_INSTRUCTIONS,
+        COACH_INSTRUCTIONS,
+        _COACH_SCOPE_LIMITS,
+        _V1_TRIAL_RULES,
+        request_context,
+    )
+    from photocoach.coach import MockCoach, build_request
+    from photocoach.state import StateStore
+
+    assert "histogram_clipping" in COACH_INSTRUCTIONS
+    assert "roi_histogram_clipping" in COACH_INSTRUCTIONS
+    assert "inspect_region_diagnostics" in AGENT_INSTRUCTIONS
+    assert "all_channels_ceiling_fraction" in AGENT_INSTRUCTIONS
+    assert "single_channel_ceiling_fraction" in AGENT_INSTRUCTIONS
+    assert "surviving_texture_channels" in AGENT_INSTRUCTIONS
+    assert _V1_TRIAL_RULES and _COACH_SCOPE_LIMITS
+
+    store = StateStore()
+    store.activate(Path("secret_clip_777.arw"), "e" * 64)
+    state = store.current
+    roi = (0.25, 0.0, 0.75, 0.25)
+
+    before = np.full((64, 64, 3), [65, 50, 40], dtype=np.uint8)
+    before[0:16, 16:48] = [222, 130, 82]
+
+    after_sunset = np.full((64, 64, 3), [78, 60, 48], dtype=np.uint8)
+    after_sunset[0:16, 16:48] = [255, 165, 112]  # single-channel R
+
+    req_sunset = build_request(
+        state, state, store.events, before, after_sunset,
+        question="Analyze this sunset horizon ROI.",
+        source_size=(64, 64),
+        roi=roi,
+    )
+    ctx_full = request_context(req_sunset, include_before=True)
+    ev_full = ctx_full["application_evidence"]
+    assert ev_full["histogram_clipping"]["highlight_clip_kind"] == "single_channel"
+    assert ev_full["roi_histogram_clipping"]["highlight_clip_kind"] == "single_channel"
+    assert "before_histogram_clipping" in ev_full
+
+    ctx_curr = request_context(req_sunset, include_before=False)
+    ev_curr = ctx_curr["application_evidence"]
+    assert "before_histogram_clipping" not in ev_curr
+    assert "histogram_clipping" in ev_curr
+
+    mock = MockCoach()
+    fb_sunset = mock.analyze(req_sunset)
+    roi_lines_sunset = [line for line in fb_sunset.evidence if "Observed (selected region" in line]
+    assert roi_lines_sunset
+    assert any(
+        "single channel R" in line
+        and "texture left in G/B" in line
+        and "all-channel neutral 0.0%" in line
+        for line in roi_lines_sunset
+    )
+
+    after_neutral = after_sunset.copy()
+    after_neutral[0:16, 16:48] = [255, 255, 255]
+    req_neutral = build_request(
+        state, state, store.events, before, after_neutral,
+        question="Analyze this blown window ROI.",
+        source_size=(64, 64),
+        roi=roi,
+    )
+    fb_neutral = mock.analyze(req_neutral)
+    roi_lines_neutral = [line for line in fb_neutral.evidence if "Observed (selected region" in line]
+    assert roi_lines_neutral
+    assert any("all-channel neutral 100.0%" in line for line in roi_lines_neutral)
+

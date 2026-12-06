@@ -47,6 +47,48 @@ def qt_application_session():
 
 
 @pytest.fixture(autouse=True)
+def _cleanup_orphaned_qt_widgets(qt_application_session):
+    """Ensure orphaned top-level Qt widgets from each test do not accumulate and slow down stylesheet repolishing."""
+    from PySide6.QtCore import QCoreApplication, QEvent
+    from shiboken6 import delete, isValid
+
+    app = qt_application_session
+    before_ids = {id(w) for w in app.topLevelWidgets()}
+    yield
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    app.processEvents()
+    orphans = [w for w in app.topLevelWidgets() if id(w) not in before_ids and isValid(w)]
+    for widget in orphans:
+        if not isValid(widget):
+            continue
+        if hasattr(widget, "_close_approved"):
+            widget._close_approved = True
+        for timer_name in (
+            "_render_timer",
+            "_settle_timer",
+            "_detail_timer",
+            "_notice_timer",
+            "_highlight_timer",
+            "_keyboard_commit_timer",
+        ):
+            timer = getattr(widget, timer_name, None)
+            if timer is not None and timer.isActive():
+                timer.stop()
+        widget.close()
+        for pool_name in ("pool", "network_pool"):
+            pool = getattr(widget, pool_name, None)
+            if pool is not None:
+                pool.waitForDone(5000)
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    app.processEvents()
+    for widget in orphans:
+        if isValid(widget):
+            delete(widget)
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    app.processEvents()
+
+
+@pytest.fixture(autouse=True)
 def isolated_user_settings(tmp_path, monkeypatch):
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local-app-data"))
     monkeypatch.delenv("PHOTOCOACH_API_KEY", raising=False)

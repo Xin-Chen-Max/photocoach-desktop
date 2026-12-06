@@ -716,3 +716,93 @@ def test_inspect_presets_and_snapshots_read_only_redaction_and_filtering():
     assert len(limited.payload["presets"]["user"]) == 1
     assert store.current is state and store.current.revision == rev_before
     assert store.snapshots == [snap1, snap2]
+
+
+def test_inspect_region_diagnostics_channel_clipping_and_before_deltas():
+    import json
+    import numpy as np
+    from pathlib import Path
+    from photocoach.agent_tools import (
+        ToolCall,
+        ToolContext,
+        analyze_region_diagnostics,
+        build_default_tool_registry,
+    )
+    from photocoach.coach import build_request
+    from photocoach.state import StateStore
+
+    before = np.full((64, 64, 3), [60, 50, 40], dtype=np.uint8)
+    before[4:20, 22:42] = [225, 130, 85]
+
+    after_sunset = np.full((64, 64, 3), [75, 62, 50], dtype=np.uint8)
+    after_sunset[4:20, 22:42] = [255, 165, 115]  # single-channel R clipping inside ROI
+
+    box = [0.35, 0.07, 0.65, 0.31]
+    direct = analyze_region_diagnostics(after_sunset, box, before_pixels=before)
+    cc = direct["channel_clipping"]
+    assert cc["all_channels_ceiling_fraction"] == 0.0
+    assert cc["single_channel_ceiling_fraction"] > 0.9
+    assert cc["dual_channel_ceiling_fraction"] == 0.0
+    assert cc["any_channel_floor_fraction"] == 0.0
+    assert all(cc[ch]["near_floor_fraction"] == 0.0 for ch in ("r", "g", "b"))
+    assert cc["highlight_clip_kind"] == "single_channel"
+    assert cc["clipped_channels"] == ["r"]
+    assert cc["surviving_texture_channels"] == ["g", "b"]
+    assert cc["histogram_percent"]["all_white_percent"] == 0.0
+    assert cc["histogram_percent"]["white_percent"] > 90.0
+    assert cc["histogram_percent"]["channel_white_percent"]["r"] > 90.0
+
+    bd = direct["before_delta"]
+    assert bd["all_channels_ceiling_delta"] == 0.0
+    assert bd["single_channel_ceiling_delta"] > 0.9
+    assert bd["dual_channel_ceiling_delta"] == 0.0
+    assert bd["display_ceiling_delta"] > 0.9
+
+    reg = build_default_tool_registry()
+    roi_spec = next(s for s in reg.specs() if s.name == "inspect_region_diagnostics")
+    assert "single-channel" in roi_spec.description.lower()
+    assert "all-channel" in roi_spec.description.lower()
+
+    store = StateStore()
+    store.activate(Path("secret_sunset_7C20.arw"), "d" * 64)
+    state = store.current
+    rev_before = state.revision
+
+    req_sunset = build_request(
+        state, state, store.events, before, after_sunset,
+        question="Check the sunset cloud highlights.",
+        source_size=(64, 64),
+        roi=box,
+    )
+    ctx_sunset = ToolContext(request=req_sunset, state=state)
+    res_sunset = reg.execute(
+        ToolCall("roi_clip_1", "inspect_region_diagnostics", {"box": box}),
+        ctx_sunset,
+    )
+    assert res_sunset.ok
+    assert res_sunset.payload["channel_clipping"]["highlight_clip_kind"] == "single_channel"
+    assert res_sunset.payload["channel_clipping"]["surviving_texture_channels"] == ["g", "b"]
+    blob = json.dumps(res_sunset.payload)
+    assert "secret_sunset_7C20" not in blob and ("d" * 32) not in blob
+
+    # True neutral blowout ROI
+    after_neutral = after_sunset.copy()
+    after_neutral[4:20, 22:42] = [255, 255, 255]
+    req_neutral = build_request(
+        state, state, store.events, before, after_neutral,
+        question="Check the blown cloud ROI.",
+        source_size=(64, 64),
+        roi=box,
+    )
+    res_neutral = reg.execute(
+        ToolCall("roi_clip_2", "inspect_region_diagnostics", {"box": box}),
+        ToolContext(request=req_neutral, state=state),
+    )
+    assert res_neutral.ok
+    nc = res_neutral.payload["channel_clipping"]
+    assert nc["highlight_clip_kind"] == "neutral_blowout"
+    assert nc["clipped_channels"] == ["r", "g", "b"]
+    assert nc["surviving_texture_channels"] == []
+    assert res_neutral.payload["before_delta"]["all_channels_ceiling_delta"] > 0.9
+    assert store.current is state and store.current.revision == rev_before
+

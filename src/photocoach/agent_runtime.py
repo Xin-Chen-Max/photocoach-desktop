@@ -41,6 +41,7 @@ from .coach import CoachFeedback, CoachRequest, validate_candidate_refinement_co
 from .coach_actions import CANDIDATE_STEER_ORDER, analyze_scene_lighting, candidate_style_drift, values_after_action
 from .coach_agent import (
     _BACKTRACK_SCORE_MARGIN,
+    HIGHLIGHT_CLIP_KINDS,
     MAX_TRIAL_CANDIDATES,
     AgentReport,
     TrialCandidate,
@@ -138,6 +139,19 @@ _CANDIDATE_REFINEMENT_KEYS = frozenset({
 _VERIFICATION_GATE_KEYS = frozenset({
     "turn_policy", "max_llm_turns", "turns_used", "gate_rejections",
     "gate_rejection_reasons", "verified_count", "inferred_count", "unverified_count",
+})
+_VALID_CLIP_KINDS = frozenset(HIGHLIGHT_CLIP_KINDS)
+_CLIPPING_GROUNDING_KEYS = frozenset({
+    "whole_clip_kind",
+    "whole_white_percent",
+    "whole_all_white_percent",
+    "roi_clip_kind",
+    "roi_white_percent",
+    "roi_all_white_percent",
+    "chromatic_only_trials",
+    "neutral_blowout_trials",
+    "roi_blowout_trials",
+    "final_trial_clip_kind",
 })
 
 
@@ -303,6 +317,7 @@ class AgentRunResult:
     candidate_refinement: dict[str, Any] | None = None
     verification_gate: dict[str, Any] = field(default_factory=dict)
     trajectory_guard: dict[str, Any] | None = None
+    clipping_grounding: dict[str, Any] | None = None
     forbidden_literals: tuple[str, ...] = field(default=(), repr=False, compare=False)
 
     def to_record(self, request: CoachRequest | None = None) -> dict[str, Any]:
@@ -402,6 +417,7 @@ class AgentRunResult:
                 "candidate_refinement": dict(self.candidate_refinement) if self.candidate_refinement else None,
                 "verification_gate": dict(self.verification_gate) if self.verification_gate else None,
                 "trajectory_guard": dict(self.trajectory_guard) if self.trajectory_guard else None,
+                "clipping_grounding": dict(self.clipping_grounding) if self.clipping_grounding else None,
             },
         }
         lits = self.forbidden_literals or forbidden_trace_literals(None, request)
@@ -441,6 +457,7 @@ def replay_run_record(record: dict[str, Any]) -> dict[str, Any]:
     candidate_refinement: dict[str, Any] | None = None
     verification_gate: dict[str, Any] | None = None
     trajectory_guard: dict[str, Any] | None = None
+    clipping_grounding: dict[str, Any] | None = None
     if "diagnostics" in record:
         diag = record["diagnostics"]
         if not isinstance(diag, dict):
@@ -600,6 +617,25 @@ def replay_run_record(record: dict[str, Any]) -> dict[str, Any]:
                     ):
                         raise ValueError(f"Invalid trajectory_guard.{lkey} in trace record.")
             trajectory_guard = raw_tg
+        if "clipping_grounding" in diag and diag["clipping_grounding"] is not None:
+            raw_cg = diag["clipping_grounding"]
+            if not isinstance(raw_cg, dict) or not (set(raw_cg) <= _CLIPPING_GROUNDING_KEYS):
+                raise ValueError("Invalid clipping_grounding in trace record.")
+            if raw_cg.get("whole_clip_kind") not in _VALID_CLIP_KINDS:
+                raise ValueError("Invalid clipping_grounding.whole_clip_kind in trace record.")
+            for opt_kind in ("roi_clip_kind", "final_trial_clip_kind"):
+                if raw_cg.get(opt_kind) is not None and raw_cg.get(opt_kind) not in _VALID_CLIP_KINDS:
+                    raise ValueError(f"Invalid clipping_grounding.{opt_kind} in trace record.")
+            for pct_key in ("whole_white_percent", "whole_all_white_percent"):
+                _replay_bounded_float(raw_cg.get(pct_key), lo=0.0, hi=100.0, label=f"clipping_grounding.{pct_key}")
+            for opt_pct in ("roi_white_percent", "roi_all_white_percent"):
+                if raw_cg.get(opt_pct) is not None:
+                    _replay_bounded_float(raw_cg.get(opt_pct), lo=0.0, hi=100.0, label=f"clipping_grounding.{opt_pct}")
+            for cnt_key in ("chromatic_only_trials", "neutral_blowout_trials", "roi_blowout_trials"):
+                val = raw_cg.get(cnt_key)
+                if type(val) is not int or not 0 <= val <= 10_000:
+                    raise ValueError(f"Invalid clipping_grounding.{cnt_key} in trace record.")
+            clipping_grounding = raw_cg
     return {
         "valid": True,
         "nodes": [s["node"] for s in spans],
@@ -619,6 +655,7 @@ def replay_run_record(record: dict[str, Any]) -> dict[str, Any]:
         "candidate_refinement": candidate_refinement,
         "verification_gate": verification_gate,
         "trajectory_guard": trajectory_guard,
+        "clipping_grounding": clipping_grounding,
     }
 
 
@@ -1073,6 +1110,23 @@ class AgentRuntime:
                 EditValues.from_dict(request.parameters),
             )
         live_ev = EditValues.from_dict(request.parameters)
+        app_ev = ctx_dict.get("application_evidence") or {}
+        hist_clip_obs = app_ev.get("histogram_clipping") or {}
+        roi_clip_obs = app_ev.get("roi_histogram_clipping")
+        whole_clip_kind = str(hist_clip_obs.get("highlight_clip_kind") or "none")
+        if whole_clip_kind not in _VALID_CLIP_KINDS:
+            whole_clip_kind = "none"
+        whole_white_pct = round(float(hist_clip_obs.get("white_percent") or 0.0), 2)
+        whole_all_white_pct = round(float(hist_clip_obs.get("all_white_percent") or 0.0), 2)
+        roi_clip_kind: str | None = None
+        roi_white_pct: float | None = None
+        roi_all_white_pct: float | None = None
+        if isinstance(roi_clip_obs, dict):
+            rk = str(roi_clip_obs.get("highlight_clip_kind") or "none")
+            roi_clip_kind = rk if rk in _VALID_CLIP_KINDS else "none"
+            roi_white_pct = round(float(roi_clip_obs.get("white_percent") or 0.0), 2)
+            roi_all_white_pct = round(float(roi_clip_obs.get("all_white_percent") or 0.0), 2)
+
         obs_detail: dict[str, Any] = {
             "include_before": include_before,
             "tools": len(self.registry.specs()),
@@ -1083,7 +1137,13 @@ class AgentRuntime:
             "has_style_profile": active_style_profile is not None,
             "user_presets_count": len(ctx.user_presets),
             "snapshots_count": len(ctx.snapshots),
+            "highlight_clip_kind": whole_clip_kind,
+            "white_percent": whole_white_pct,
+            "all_white_percent": whole_all_white_pct,
         }
+        if roi_clip_kind is not None:
+            obs_detail["roi_highlight_clip_kind"] = roi_clip_kind
+            obs_detail["roi_all_white_percent"] = roi_all_white_pct
         if traj_digest is not None:
             obs_detail["trajectory_risk"] = traj_digest["risk_level"]
             obs_detail["trajectory_warnings"] = len(traj_digest.get("warnings") or ())
@@ -1132,6 +1192,9 @@ class AgentRuntime:
         gate_rejection_reasons: list[str] = []
         trajectory_guard_triggers = 0
         style_drift_triggers = 0
+        chromatic_only_trials = 0
+        neutral_blowout_trials = 0
+        roi_blowout_trials = 0
         schema_chars_cache: dict[bool, int] = {}
 
         def _schema_chars(is_final: bool) -> int:
@@ -1500,6 +1563,28 @@ class AgentRuntime:
                         score_doc = result.payload.get("score")
                         if isinstance(score_doc, dict) and "total" in score_doc:
                             ref_detail["score"] = score_doc["total"]
+                        m_delta = result.payload.get("metrics_delta")
+                        if isinstance(m_delta, dict) and result.payload.get("rendered"):
+                            if m_delta.get("chromatic_ceiling_only") is True:
+                                chromatic_only_trials += 1
+                            all_d = m_delta.get("all_channels_ceiling_delta")
+                            if isinstance(all_d, (int, float)) and not isinstance(all_d, bool) and all_d > 0.01:
+                                neutral_blowout_trials += 1
+                            roi_d = m_delta.get("roi_clipping")
+                            if (
+                                isinstance(roi_d, dict)
+                                and isinstance(roi_d.get("all_channels_ceiling_delta"), (int, float))
+                                and not isinstance(roi_d.get("all_channels_ceiling_delta"), bool)
+                                and roi_d["all_channels_ceiling_delta"] > 0.02
+                            ):
+                                roi_blowout_trials += 1
+                            hk = m_delta.get("highlight_clip_kind")
+                            if isinstance(hk, str) and hk in _VALID_CLIP_KINDS:
+                                ref_detail["highlight_clip_kind"] = hk
+                            if "chromatic_ceiling_only" in m_delta:
+                                ref_detail["chromatic_ceiling_only"] = bool(m_delta["chromatic_ceiling_only"])
+                            if isinstance(all_d, (int, float)) and not isinstance(all_d, bool):
+                                ref_detail["all_channels_ceiling_delta"] = round(float(all_d), 5)
                         comp_doc = result.payload.get("comparison")
                         if isinstance(comp_doc, dict):
                             ref_detail["comparison_label"] = comp_doc.get("comparison_label", "")
@@ -2193,6 +2278,39 @@ class AgentRuntime:
                 "style_drift_parameters": list(fin_guard["style_drift_parameters"])[:8],
             }
 
+        final_trial_clip_kind: str | None = None
+        if final_feedback.actions:
+            if synthesized_fallback or backtracked_info is not None:
+                if best_cand is not None:
+                    hk = best_cand.metrics_delta.get("highlight_clip_kind")
+                    if isinstance(hk, str) and hk in _VALID_CLIP_KINDS:
+                        final_trial_clip_kind = hk
+            else:
+                active_sig = sig_fn(final_feedback.actions)
+                cand_match = next(
+                    (c for c in reversed(ctx.trial_ledger.candidates) if sig_fn(c.actions) == active_sig),
+                    None,
+                )
+                if cand_match is None and extra_rendered:
+                    cand_match = extra_rendered[-1]
+                if cand_match is not None:
+                    hk = cand_match.metrics_delta.get("highlight_clip_kind")
+                    if isinstance(hk, str) and hk in _VALID_CLIP_KINDS:
+                        final_trial_clip_kind = hk
+
+        clipping_grounding_diag: dict[str, Any] = {
+            "whole_clip_kind": whole_clip_kind,
+            "whole_white_percent": whole_white_pct,
+            "whole_all_white_percent": whole_all_white_pct,
+            "roi_clip_kind": roi_clip_kind,
+            "roi_white_percent": roi_white_pct,
+            "roi_all_white_percent": roi_all_white_pct,
+            "chromatic_only_trials": int(chromatic_only_trials),
+            "neutral_blowout_trials": int(neutral_blowout_trials),
+            "roi_blowout_trials": int(roi_blowout_trials),
+            "final_trial_clip_kind": final_trial_clip_kind,
+        }
+
         finalize_detail: dict[str, Any] = {
             "can_apply": bool(final_feedback.agent_report and final_feedback.agent_report.can_apply),
             "trial_candidates": len(final_feedback.trial_candidates),
@@ -2206,6 +2324,20 @@ class AgentRuntime:
         if trajectory_guard_diag is not None:
             finalize_detail["trajectory_within_guard"] = trajectory_guard_diag["final_within_guard"]
             finalize_detail["trajectory_guard_triggers"] = trajectory_guard_diag["guard_triggers"]
+        if (
+            whole_clip_kind != "none"
+            or (roi_clip_kind not in (None, "none"))
+            or chromatic_only_trials > 0
+            or neutral_blowout_trials > 0
+            or roi_blowout_trials > 0
+        ):
+            finalize_detail["highlight_clip_kind"] = whole_clip_kind
+            finalize_detail["all_white_percent"] = whole_all_white_pct
+            finalize_detail["chromatic_only_trials"] = int(chromatic_only_trials)
+            finalize_detail["neutral_blowout_trials"] = int(neutral_blowout_trials)
+            finalize_detail["roi_blowout_trials"] = int(roi_blowout_trials)
+            if final_trial_clip_kind:
+                finalize_detail["final_trial_clip_kind"] = final_trial_clip_kind
         add_span("finalize", "ready_for_user", fin_start, "ok", detail=finalize_detail)
         final_feedback = replace(
             final_feedback,
@@ -2242,5 +2374,6 @@ class AgentRuntime:
             candidate_refinement=cand_ref_diag,
             verification_gate=verification_gate_summary,
             trajectory_guard=trajectory_guard_diag,
+            clipping_grounding=clipping_grounding_diag,
             forbidden_literals=forbidden_trace_literals(state, request),
         )

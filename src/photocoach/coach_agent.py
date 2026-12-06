@@ -22,6 +22,10 @@ from .state import EditValues
 REGIONS = ("whole", "top_left", "top_center", "top_right", "middle_left",
            "center", "middle_right", "bottom_left", "bottom_center", "bottom_right")
 METRICS = ("mean_luminance", "display_ceiling_fraction", "display_floor_fraction", "visual")
+NEAR_WHITE_THRESHOLD = 250
+NEAR_BLACK_THRESHOLD = 5
+_CLIP_KIND_THRESHOLD = 0.005
+HIGHLIGHT_CLIP_KINDS = ("none", "single_channel", "dual_channel", "neutral_blowout")
 MAX_TRIAL_CANDIDATES = 8
 _BACKTRACK_SCORE_MARGIN = 2.0
 _HARD_BLOCK_REASONS = frozenset({
@@ -159,6 +163,152 @@ def _region(pixels, name):
                   min(w-1, x*w//3):max(min(w, (x+1)*w//3), min(w-1, x*w//3)+1)]
 
 
+def _roi_pixel_bounds(shape: tuple[int, ...], roi: tuple[float, float, float, float]) -> tuple[int, int, int, int]:
+    """Map normalized [left, top, right, bottom] ROI into non-empty integer pixel slice bounds."""
+    h, w = int(shape[0]), int(shape[1])
+    left, top, right, bottom = roi
+    x0 = max(0, min(w - 1, int(math.floor(left * w))))
+    y0 = max(0, min(h - 1, int(math.floor(top * h))))
+    x1 = max(x0 + 1, min(w, int(math.ceil(right * w))))
+    y1 = max(y0 + 1, min(h, int(math.ceil(bottom * h))))
+    return x0, y0, x1, y1
+
+
+def _classify_highlight_clipping(
+    display_ceiling: float,
+    all_channels_ceiling: float,
+    dual_channel_ceiling: float,
+    single_channel_ceiling: float,
+) -> str:
+    if display_ceiling < _CLIP_KIND_THRESHOLD:
+        return "none"
+    if all_channels_ceiling >= _CLIP_KIND_THRESHOLD:
+        return "neutral_blowout"
+    if dual_channel_ceiling >= _CLIP_KIND_THRESHOLD:
+        return "dual_channel"
+    if single_channel_ceiling >= _CLIP_KIND_THRESHOLD:
+        return "single_channel"
+    # Mixed sub-threshold hits that sum past _CLIP_KIND_THRESHOLD: break ties toward higher severity.
+    if all_channels_ceiling >= dual_channel_ceiling and all_channels_ceiling >= single_channel_ceiling:
+        return "neutral_blowout"
+    if dual_channel_ceiling >= single_channel_ceiling:
+        return "dual_channel"
+    return "single_channel"
+
+
+def measure_channel_clipping(pixels: np.ndarray) -> dict[str, Any]:
+    """Pure-NumPy per-channel vs all-channel SDR ceiling/floor statistics for any HxWx3 uint8 array."""
+    if (
+        not isinstance(pixels, np.ndarray)
+        or pixels.dtype != np.uint8
+        or pixels.ndim != 3
+        or pixels.shape[2] != 3
+        or min(pixels.shape[:2]) < 1
+    ):
+        raise ValueError("Channel clipping inspection requires a non-empty H x W x 3 uint8 RGB array.")
+
+    r, g, b = pixels[..., 0], pixels[..., 1], pixels[..., 2]
+    count = int(pixels.shape[0] * pixels.shape[1])
+    hi_r = r == 255
+    hi_g = g == 255
+    hi_b = b == 255
+    hi_count = hi_r.astype(np.uint8) + hi_g.astype(np.uint8) + hi_b.astype(np.uint8)
+
+    white_cnt = int(np.count_nonzero(hi_count >= 1))
+    all_white_cnt = int(np.count_nonzero(hi_count == 3))
+    dual_white_cnt = int(np.count_nonzero(hi_count == 2))
+    single_white_cnt = int(np.count_nonzero(hi_count == 1))
+    black_cnt = int(np.count_nonzero((r | g | b) == 0))
+    any_floor_cnt = int(np.count_nonzero((r == 0) | (g == 0) | (b == 0)))
+
+    display_ceiling = float(white_cnt / count)
+    all_channels_ceiling = float(all_white_cnt / count)
+    dual_channel_ceiling = float(dual_white_cnt / count)
+    single_channel_ceiling = float(single_white_cnt / count)
+    display_floor = float(black_cnt / count)
+    any_channel_floor = float(any_floor_cnt / count)
+
+    per_channel: dict[str, dict[str, Any]] = {}
+    raw_counts: dict[str, dict[str, int]] = {}
+    for name, ch, hi_mask in (("r", r, hi_r), ("g", g, hi_g), ("b", b, hi_b)):
+        ceil_c = int(np.count_nonzero(hi_mask))
+        near_ceil_c = int(np.count_nonzero(ch >= NEAR_WHITE_THRESHOLD))
+        floor_c = int(np.count_nonzero(ch == 0))
+        near_floor_c = int(np.count_nonzero(ch <= NEAR_BLACK_THRESHOLD))
+        raw_counts[name] = {
+            "ceil": ceil_c,
+            "near_ceil": near_ceil_c,
+            "floor": floor_c,
+            "near_floor": near_floor_c,
+        }
+        per_channel[name] = {
+            "ceiling_fraction": float(ceil_c / count),
+            "near_ceiling_fraction": float(near_ceil_c / count),
+            "floor_fraction": float(floor_c / count),
+            "near_floor_fraction": float(near_floor_c / count),
+        }
+
+    clip_kind = _classify_highlight_clipping(
+        display_ceiling, all_channels_ceiling, dual_channel_ceiling, single_channel_ceiling
+    )
+    clipped_channels = [c for c in ("r", "g", "b") if per_channel[c]["ceiling_fraction"] >= _CLIP_KIND_THRESHOLD]
+    if (not clipped_channels and clip_kind != "none") or (
+        clip_kind == "neutral_blowout" and len(clipped_channels) < 3
+    ):
+        clipped_channels = [c for c in ("r", "g", "b") if per_channel[c]["ceiling_fraction"] > 0.0]
+    surviving_texture_channels = [c for c in ("r", "g", "b") if c not in clipped_channels]
+
+    return {
+        **per_channel,
+        "pixels": count,
+        "display_ceiling_fraction": display_ceiling,
+        "all_channels_ceiling_fraction": all_channels_ceiling,
+        "dual_channel_ceiling_fraction": dual_channel_ceiling,
+        "single_channel_ceiling_fraction": single_channel_ceiling,
+        "display_floor_fraction": display_floor,
+        "any_channel_floor_fraction": any_channel_floor,
+        "highlight_clip_kind": clip_kind,
+        "clipped_channels": clipped_channels,
+        "surviving_texture_channels": surviving_texture_channels,
+        "_counts": {
+            "total": count,
+            "white": white_cnt,
+            "all_white": all_white_cnt,
+            "dual_white": dual_white_cnt,
+            "single_white": single_white_cnt,
+            "black": black_cnt,
+            "channels": raw_counts,
+        },
+    }
+
+
+def histogram_clipping_telemetry(pixels: np.ndarray, *, round_digits: int | None = 2) -> dict[str, Any]:
+    """Return histogram_from_pixels-aligned SDR clipping percentages without importing PySide6."""
+    stats = measure_channel_clipping(pixels)
+    counts = stats["_counts"]
+    total = counts["total"]
+
+    def _pct(cnt: int) -> float:
+        val = float(cnt * 100 / total)
+        return round(val, round_digits) if round_digits is not None else val
+
+    ch_counts = counts["channels"]
+    return {
+        "white_percent": _pct(counts["white"]),
+        "all_white_percent": _pct(counts["all_white"]),
+        "single_channel_white_percent": _pct(counts["single_white"]),
+        "dual_channel_white_percent": _pct(counts["dual_white"]),
+        "black_percent": _pct(counts["black"]),
+        "channel_white_percent": {c: _pct(ch_counts[c]["ceil"]) for c in ("r", "g", "b")},
+        "channel_near_white_percent": {c: _pct(ch_counts[c]["near_ceil"]) for c in ("r", "g", "b")},
+        "channel_black_percent": {c: _pct(ch_counts[c]["floor"]) for c in ("r", "g", "b")},
+        "channel_near_black_percent": {c: _pct(ch_counts[c]["near_floor"]) for c in ("r", "g", "b")},
+        "highlight_clip_kind": stats["highlight_clip_kind"],
+        "clipped_channels": list(stats["clipped_channels"]),
+        "surviving_texture_channels": list(stats["surviving_texture_channels"]),
+    }
+
+
 def measure_preview(pixels) -> dict:
     """Measurements, not diagnoses: a bright pixel is not necessarily a defect."""
     _pixels(pixels)
@@ -168,10 +318,17 @@ def measure_preview(pixels) -> dict:
         rgb = patch.astype(np.float32) / 255
         linear = np.where(rgb <= .04045, rgb / 12.92, ((rgb + .055) / 1.055) ** 2.4)
         luminance = linear @ np.array([.2126, .7152, .0722], dtype=np.float32)
+        hi_count = (
+            (patch[..., 0] == 255).astype(np.uint8)
+            + (patch[..., 1] == 255).astype(np.uint8)
+            + (patch[..., 2] == 255).astype(np.uint8)
+        )
         result[name] = {
             "mean_luminance": float(luminance.mean()),
             "luminance_p05_p50_p95": [float(v) for v in np.percentile(luminance, [5, 50, 95])],
-            "display_ceiling_fraction": float(np.any(patch == 255, axis=2).mean()),
+            "display_ceiling_fraction": float((hi_count >= 1).mean()),
+            "all_channels_ceiling_fraction": float((hi_count == 3).mean()),
+            "single_channel_ceiling_fraction": float((hi_count == 1).mean()),
             "display_floor_fraction": float(np.all(patch == 0, axis=2).mean()),
             "pixels": int(luminance.size),
         }
@@ -180,16 +337,29 @@ def measure_preview(pixels) -> dict:
 
 def evidence_context(request, include_before=True) -> dict:
     current = measure_preview(request.current_preview)
-    context = {
+    context: dict[str, Any] = {
         "version": 1, "source": "application measurements of supplied reduced SDR sRGB previews",
         "region_coordinates": "whole or a fixed 3x3 grid, top to bottom, left to right; not subject masks",
         "current": current,
-        "limitations": ["Display endpoints do not establish sensor saturation or RAW recoverability.",
-                        "Brightness statistics do not determine correct exposure or aesthetic quality.",
-                        "A reduced preview cannot verify noise, sharpening, focus or fine texture."],
+        "histogram_clipping": histogram_clipping_telemetry(request.current_preview),
+        "limitations": [
+            "Display endpoints do not establish sensor saturation or RAW recoverability.",
+            "Single-channel ceiling hits (e.g. vivid sunset or neon) still retain texture in unclipped channels; only all-channel 255 clipping loses all SDR highlight texture.",
+            "Brightness statistics do not determine correct exposure or aesthetic quality.",
+            "A reduced preview cannot verify noise, sharpening, focus or fine texture.",
+        ],
     }
+    raw_roi = getattr(request, "roi", None)
+    if raw_roi is not None:
+        from .coach import validate_coach_roi
+
+        roi = validate_coach_roi(raw_roi)
+        assert roi is not None
+        x0, y0, x1, y1 = _roi_pixel_bounds(request.current_preview.shape, roi)
+        context["roi_histogram_clipping"] = histogram_clipping_telemetry(request.current_preview[y0:y1, x0:x1])
     if include_before:
         context["before"] = measure_preview(request.before_preview)
+        context["before_histogram_clipping"] = histogram_clipping_telemetry(request.before_preview)
         context["geometry_aligned"] = _aligned(EditValues.from_dict(request.before_parameters),
                                                 EditValues.from_dict(request.parameters))
     return context
@@ -335,15 +505,34 @@ def score_trial_candidate(
             checks_score = min(checks_score, 10.0)
 
     ceiling_delta = _finite_float(delta.get("ceiling_delta"))
+    all_ceil_delta = _finite_float(delta.get("all_channels_ceiling_delta"))
+    dual_ceil_delta = _finite_float(delta.get("dual_channel_ceiling_delta"))
+    single_ceil_delta = _finite_float(delta.get("single_channel_ceiling_delta"))
+    roi_clip = delta.get("roi_clipping") if isinstance(delta.get("roi_clipping"), dict) else None
+    roi_all_delta = _finite_float(roi_clip.get("all_channels_ceiling_delta")) if roi_clip is not None else None
     floor_delta = _finite_float(delta.get("floor_delta"))
     whole_luma_delta = _finite_float(delta.get("whole_luminance_delta"))
 
-    ceil_inc = max(0.0, ceiling_delta) if ceiling_delta is not None else 0.0
+    if all_ceil_delta is not None:
+        all_inc = max(0.0, all_ceil_delta)
+        dual_inc = max(0.0, dual_ceil_delta) if dual_ceil_delta is not None else 0.0
+        single_inc = max(0.0, single_ceil_delta) if single_ceil_delta is not None else 0.0
+        effective_ceil_inc = all_inc + 0.50 * dual_inc + 0.08 * max(0.0, single_inc - 0.05)
+        if roi_all_delta is not None and roi_all_delta > 0.02:
+            effective_ceil_inc = max(effective_ceil_inc, 0.50 * roi_all_delta)
+    else:
+        effective_ceil_inc = max(0.0, ceiling_delta) if ceiling_delta is not None else 0.0
     floor_inc = max(0.0, floor_delta) if floor_delta is not None else 0.0
-    clip_warns = sum(
-        1 for w in warnings if "display ceiling" in w.lower() or "display black" in w.lower()
+    neutral_clip_warns = sum(
+        1
+        for w in warnings
+        if ("display ceiling" in w.lower() and "dual-channel" not in w.lower()) or "display black" in w.lower()
     )
-    clipping_penalty = min(25.0, (ceil_inc + floor_inc) * 180.0 + 4.0 * clip_warns)
+    dual_clip_warns = sum(1 for w in warnings if "dual-channel display ceiling" in w.lower())
+    clipping_penalty = min(
+        25.0,
+        (effective_ceil_inc + floor_inc) * 180.0 + 4.0 * neutral_clip_warns + 2.0 * dual_clip_warns,
+    )
 
     has_halo_bleed = any("halo_bleed" in w for w in warnings)
     halo_penalty = 18.0 if has_halo_bleed else 0.0
@@ -359,13 +548,27 @@ def score_trial_candidate(
     goal_alignment = 4.0 if (report.can_apply and not warnings) else 0.0
     intent = f"{goal or ''} {question or ''} {getattr(plan, 'objective', '') or ''}".strip()
     if intent:
-        if _HIGHLIGHT_GOAL_RE.search(intent) and ceiling_delta is not None:
-            if ceiling_delta < -0.002:
-                goal_alignment += 5.0
-            elif ceiling_delta <= 0.005:
-                goal_alignment += 2.5
-            elif ceiling_delta > 0.01:
-                goal_alignment -= 5.0
+        if _HIGHLIGHT_GOAL_RE.search(intent) and (all_ceil_delta is not None or ceiling_delta is not None):
+            if all_ceil_delta is not None:
+                roi_blowout = roi_all_delta is not None and roi_all_delta > 0.02
+                if all_ceil_delta < -0.002 or (
+                    all_ceil_delta <= 0.002
+                    and not roi_blowout
+                    and ceiling_delta is not None
+                    and ceiling_delta < -0.002
+                ):
+                    goal_alignment += 5.0
+                elif all_ceil_delta > 0.01 or (dual_ceil_delta is not None and dual_ceil_delta > 0.02) or roi_blowout:
+                    goal_alignment -= 5.0
+                elif all_ceil_delta <= 0.005 and (dual_ceil_delta is None or dual_ceil_delta <= 0.01):
+                    goal_alignment += 2.5
+            elif ceiling_delta is not None:
+                if ceiling_delta < -0.002:
+                    goal_alignment += 5.0
+                elif ceiling_delta <= 0.005:
+                    goal_alignment += 2.5
+                elif ceiling_delta > 0.01:
+                    goal_alignment -= 5.0
         if _LIFT_GOAL_RE.search(intent) and whole_luma_delta is not None:
             if whole_luma_delta > 0.005 and (floor_delta is None or floor_delta <= 0.005):
                 goal_alignment += 4.0
@@ -720,13 +923,120 @@ def evaluate_trial_candidate(request, plan: AgentPlan, actions, render: Callable
         msg_en = "The trial has no visible pixel change at this preview resolution."
         notices.append((msg_en, "试调在当前预览分辨率没有像素变化。"))
         failed_checks.append("no_visible_change")
-    for metric, en, zh in (("display_ceiling_fraction", "More pixels reach the display ceiling; inspect bright texture.",
-                            "更多像素达到显示上限，请检查亮部纹理。"),
-                           ("display_floor_fraction", "More pixels reach display black; inspect shadow texture.",
-                            "更多像素达到显示黑位，请检查暗部纹理。")):
-        if same_geometry and right["whole"][metric] > left["whole"][metric] + .01:
+    left_clip = measure_channel_clipping(before)
+    right_clip = measure_channel_clipping(after)
+    all_ceil_delta = (
+        right_clip["all_channels_ceiling_fraction"] - left_clip["all_channels_ceiling_fraction"]
+        if same_geometry
+        else None
+    )
+    dual_ceil_delta = (
+        right_clip["dual_channel_ceiling_fraction"] - left_clip["dual_channel_ceiling_fraction"]
+        if same_geometry
+        else None
+    )
+    single_ceil_delta = (
+        right_clip["single_channel_ceiling_fraction"] - left_clip["single_channel_ceiling_fraction"]
+        if same_geometry
+        else None
+    )
+    chromatic_ceiling_only = False
+    if same_geometry:
+        assert all_ceil_delta is not None and dual_ceil_delta is not None and single_ceil_delta is not None
+        if all_ceil_delta > 0.01:
+            en = "More pixels reach the display ceiling (all R/G/B channels clipped to 255); inspect bright texture."
+            zh = "更多像素三通道同时达到显示上限（255 纯白溢出），请检查高光纹理。"
             notices.append((en, zh))
             warnings.append(en)
+        elif dual_ceil_delta > 0.015 or (all_ceil_delta + dual_ceil_delta) > 0.02:
+            en = "Dual-channel display ceiling increased; two channels clipped while one channel still retains texture."
+            zh = "双通道达到显示上限的比例增加；仍有单通道保留纹理，请确认亮部色彩过渡。"
+            notices.append((en, zh))
+            warnings.append(en)
+        elif single_ceil_delta > 0.01:
+            chromatic_ceiling_only = True
+            risen = [
+                c.upper()
+                for c in ("r", "g", "b")
+                if right_clip[c]["ceiling_fraction"] > left_clip[c]["ceiling_fraction"] + 0.005
+            ] or [c.upper() for c in right_clip["clipped_channels"]] or ["RGB"]
+            risen_txt = "/".join(risen)
+            surv_txt = "/".join(c.upper() for c in right_clip["surviving_texture_channels"]) or "other channels"
+            en = (
+                f"Single-channel chromatic ceiling ({risen_txt}) increased while {surv_txt} retain texture "
+                "and neutral white did not blow out."
+            )
+            zh = (
+                f"仅单通道（{risen_txt}）到达显示上限，其余通道（{surv_txt}）仍保留纹理，未发生中性高光纯白死白。"
+            )
+            notices.append((en, zh))
+        if right["whole"]["display_floor_fraction"] > left["whole"]["display_floor_fraction"] + .01:
+            en = "More pixels reach display black; inspect shadow texture."
+            zh = "更多像素达到显示黑位，请检查暗部纹理。"
+            notices.append((en, zh))
+            warnings.append(en)
+
+    roi_clipping_doc: dict[str, Any] | None = None
+    raw_roi = getattr(request, "roi", None)
+    if same_geometry and raw_roi is not None:
+        from .coach import validate_coach_roi
+
+        roi = validate_coach_roi(raw_roi)
+        if roi is not None:
+            x0, y0, x1, y1 = _roi_pixel_bounds(before.shape, roi)
+            roi_left = measure_channel_clipping(before[y0:y1, x0:x1])
+            roi_right = measure_channel_clipping(after[y0:y1, x0:x1])
+            roi_all_delta = roi_right["all_channels_ceiling_fraction"] - roi_left["all_channels_ceiling_fraction"]
+            roi_dual_delta = roi_right["dual_channel_ceiling_fraction"] - roi_left["dual_channel_ceiling_fraction"]
+            roi_single_delta = roi_right["single_channel_ceiling_fraction"] - roi_left["single_channel_ceiling_fraction"]
+            roi_any_delta = roi_right["display_ceiling_fraction"] - roi_left["display_ceiling_fraction"]
+            if roi_all_delta > 0.02 and (all_ceil_delta is None or all_ceil_delta <= 0.01):
+                en = "Selected ROI pixels reach the display ceiling (all R/G/B channels clipped to 255); inspect local bright texture."
+                zh = "所选区域（ROI）内更多像素三通道同时到达显示上限（255 死白），请检查局部亮部纹理。"
+                notices.append((en, zh))
+                warnings.append(en)
+                chromatic_ceiling_only = False
+            elif (
+                roi_all_delta <= 0.01
+                and roi_dual_delta <= 0.015
+                and (roi_all_delta + roi_dual_delta) <= 0.015
+                and roi_single_delta > 0.02
+                and not chromatic_ceiling_only
+                and (all_ceil_delta is None or all_ceil_delta <= 0.01)
+                and (dual_ceil_delta is None or dual_ceil_delta <= 0.015)
+                and (
+                    all_ceil_delta is None
+                    or dual_ceil_delta is None
+                    or (all_ceil_delta + dual_ceil_delta) <= 0.02
+                )
+            ):
+                chromatic_ceiling_only = True
+                risen_roi = [
+                    c.upper()
+                    for c in ("r", "g", "b")
+                    if roi_right[c]["ceiling_fraction"] > roi_left[c]["ceiling_fraction"] + 0.005
+                ] or [c.upper() for c in roi_right["clipped_channels"]] or ["RGB"]
+                risen_txt = "/".join(risen_roi)
+                en = (
+                    f"Selected ROI has single-channel chromatic ceiling ({risen_txt}) with unclipped channels "
+                    "retaining texture and no neutral white blowout."
+                )
+                zh = (
+                    f"所选区域（ROI）仅单通道（{risen_txt}）到达显示上限，其余通道保留纹理且未发生中性死白。"
+                )
+                notices.append((en, zh))
+            roi_clipping_doc = {
+                "before_kind": roi_left["highlight_clip_kind"],
+                "after_kind": roi_right["highlight_clip_kind"],
+                "display_ceiling_delta": round(roi_any_delta, 5),
+                "all_channels_ceiling_delta": round(roi_all_delta, 5),
+                "dual_channel_ceiling_delta": round(roi_dual_delta, 5),
+                "single_channel_ceiling_delta": round(roi_single_delta, 5),
+                "after_white_percent": round(roi_right["display_ceiling_fraction"] * 100.0, 2),
+                "after_all_white_percent": round(roi_right["all_channels_ceiling_fraction"] * 100.0, 2),
+                "clipped_channels": list(roi_right["clipped_channels"]),
+                "surviving_texture_channels": list(roi_right["surviving_texture_channels"]),
+            }
     existing_ids = {g.id for g in baseline.local_gradients}
     new_masks = tuple(g for g in candidate.local_gradients if g.id not in existing_ids)
     key_radials = [g for g in new_masks if isinstance(g, RadialGradient) and not g.inverted and g.exposure_ev >= 0.25]
@@ -783,10 +1093,29 @@ def evaluate_trial_candidate(request, plan: AgentPlan, actions, render: Callable
         "same_geometry": same_geometry,
         "whole_luminance_delta": round(whole_luma_delta, 5) if whole_luma_delta is not None else None,
         "ceiling_delta": round(ceiling_delta, 5) if ceiling_delta is not None else None,
+        "all_channels_ceiling_delta": round(all_ceil_delta, 5) if all_ceil_delta is not None else None,
+        "dual_channel_ceiling_delta": round(dual_ceil_delta, 5) if dual_ceil_delta is not None else None,
+        "single_channel_ceiling_delta": round(single_ceil_delta, 5) if single_ceil_delta is not None else None,
         "floor_delta": round(floor_delta, 5) if floor_delta is not None else None,
+        "highlight_clip_kind": right_clip["highlight_clip_kind"],
+        "before_highlight_clip_kind": left_clip["highlight_clip_kind"],
+        "chromatic_ceiling_only": bool(chromatic_ceiling_only),
+        "channel_clipping": {
+            "before_all_white_percent": round(left_clip["all_channels_ceiling_fraction"] * 100.0, 2),
+            "after_all_white_percent": round(right_clip["all_channels_ceiling_fraction"] * 100.0, 2),
+            "before_white_percent": round(left_clip["display_ceiling_fraction"] * 100.0, 2),
+            "after_white_percent": round(right_clip["display_ceiling_fraction"] * 100.0, 2),
+            "after_channel_white_percent": {
+                c: round(right_clip[c]["ceiling_fraction"] * 100.0, 2) for c in ("r", "g", "b")
+            },
+            "clipped_channels": list(right_clip["clipped_channels"]),
+            "surviving_texture_channels": list(right_clip["surviving_texture_channels"]),
+        },
         "failed_checks": failed_checks,
         "warnings": warnings,
     }
+    if roi_clipping_doc is not None:
+        metrics_delta["roi_clipping"] = roi_clipping_doc
     prelim_report = AgentReport("blocked" if failed else "review", not failed,
                                 tuple(results), tuple(notices), trace, before, after)
     trial_score = score_trial_candidate(
@@ -875,9 +1204,17 @@ def build_reflexion_prompt_summary(
             'workflow.decision="recommend" and copy the EXACT verified actions array into top-level "actions" '
             '(leaving "actions" empty or setting decision="inspect" disables the user\'s Apply button).'
         )
+        if metrics_delta.get("chromatic_ceiling_only"):
+            instruction += (
+                " Note: only a single chromatic channel reached 255 while unclipped channels retain texture and "
+                "all-channel neutral white did not blow out; do not needlessly darken vivid sunset/neon highlights "
+                "unless visual color quality suffers."
+            )
     if comparison and comparison.get("summary"):
         instruction = f"{comparison['summary']} {instruction}"
     out: dict[str, Any] = {"needs_repair": needs_repair, "reasons": reasons, "instruction": instruction}
+    if report.can_apply and not metrics_delta.get("warnings") and metrics_delta.get("chromatic_ceiling_only"):
+        out["clipping_grounding"] = "chromatic_ceiling_only"
     eff_score = score or report.score
     if eff_score is not None:
         out["score"] = eff_score.to_dict()

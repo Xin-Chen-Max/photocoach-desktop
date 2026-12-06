@@ -472,10 +472,26 @@ def _roi_evidence_line(request: CoachRequest) -> str | None:
         if ring.get("available")
         else ""
     )
+    clip_kind = clip.get("highlight_clip_kind", "none")
+    if clip_kind == "neutral_blowout":
+        clip_txt = (
+            f"display ceiling {clip['display_ceiling_fraction']:.1%} "
+            f"(all-channel neutral {clip['all_channels_ceiling_fraction']:.1%})"
+        )
+    elif clip_kind in ("single_channel", "dual_channel"):
+        clipped_chs = "/".join(c.upper() for c in clip.get("clipped_channels", ())) or "RGB"
+        surv_chs = "/".join(c.upper() for c in clip.get("surviving_texture_channels", ())) or "none"
+        clip_txt = (
+            f"display ceiling {clip['display_ceiling_fraction']:.1%} "
+            f"({clip_kind.replace('_', ' ')} {clipped_chs}; texture left in {surv_chs}; "
+            f"all-channel neutral {clip['all_channels_ceiling_fraction']:.1%})"
+        )
+    else:
+        clip_txt = f"display ceiling {clip['display_ceiling_fraction']:.1%}"
     return (
         f"Observed (selected region [{roi[0]:.2f}, {roi[1]:.2f}, {roi[2]:.2f}, {roi[3]:.2f}]): "
         f"perceptual luma p50 {perc['p50']:.2f} (p05 {perc['p05']:.2f}, p95 {perc['p95']:.2f}), "
-        f"display ceiling {clip['display_ceiling_fraction']:.1%}, floor {clip['display_floor_fraction']:.1%}, "
+        f"{clip_txt}, floor {clip['display_floor_fraction']:.1%}, "
         f"halo risk {diag['halo_risk']}{delta_txt}."
     )
 

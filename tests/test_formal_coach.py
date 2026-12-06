@@ -2,6 +2,7 @@
 import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PySide6.QtGui import QIcon, QPalette
 from PySide6.QtWidgets import QApplication, QWidget, QLabel, QPushButton, QCheckBox, QComboBox
 import pytest
 
@@ -72,10 +73,24 @@ def test_command_line_dev_flag(application, monkeypatch, argv, expected):
         def show(self):
             pass
 
+    previous = (
+        application.styleSheet(),
+        application.style().objectName(),
+        QPalette(application.palette()),
+        QIcon(application.windowIcon()),
+    )
     monkeypatch.setattr(desktop, "MainWindow", FakeWindow)
     monkeypatch.setattr(QApplication, "exec", lambda *a: 0)
-    assert desktop.main(argv) == 0
-    assert seen["dev_mode"] is expected
+    try:
+        assert desktop.main(argv) == 0
+        assert seen["dev_mode"] is expected
+    finally:
+        application.setStyleSheet(previous[0])
+        if previous[1]:
+            application.setStyle(previous[1])
+        application.setPalette(previous[2])
+        application.setWindowIcon(previous[3])
+        application.processEvents()
 
 
 def test_normal_ui_has_no_mock_and_first_run_shows_setup(application, tmp_path):

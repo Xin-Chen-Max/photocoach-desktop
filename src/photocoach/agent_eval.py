@@ -342,6 +342,22 @@ def _make_scenarios() -> tuple[EvalScenario, ...]:
                      "保留逆光氛围 Keep backlit mood", (0.14, 0.15, 0.16),
                      {"base_rendering": "natural_v1"}, "stop",
                      scene_kind="budget_hi"),
+        # 24. Per-channel clipping vs all-channel neutral blowout & ROI histogram grounding (3 scenarios)
+        EvalScenario("clip_01", "channel_clipping_grounding", "Sunset single-channel R saturation without false blowout block",
+                     "Lift the dark foreground shadows cleanly while keeping the vivid sunset sky intact.",
+                     "Balanced twilight sunset without unnecessary darkening", (0.05, 0.055, 0.06),
+                     {"base_rendering": "natural_v1"}, "recommend",
+                     scene_kind="sunset_single_ch", roi=(0.12, 0.06, 0.88, 0.42)),
+        EvalScenario("clip_02", "channel_clipping_grounding", "Localized neutral white ROI cloud blowout detection & repair",
+                     "Brighten the midtones while protecting the selected bright white cloud patch from neutral blowout.",
+                     "Protect bright highlight texture in cloud ROI", (0.10, 0.11, 0.12),
+                     {"base_rendering": "natural_v1"}, "recommend",
+                     scene_kind="neutral_roi_blowout", roi=(0.56, 0.10, 0.88, 0.36)),
+        EvalScenario("clip_03", "channel_clipping_grounding", "Blue neon single-channel clipping abstention & MCP parity",
+                     "Check if this selected blue neon sign is blown out white or needs darkening.",
+                     "Preserve vivid neon sign mood without unnecessary darkening", (0.05, 0.06, 0.08),
+                     {"base_rendering": "natural_v1"}, "stop",
+                     scene_kind="neon_single_ch", roi=(0.24, 0.18, 0.56, 0.52)),
     )
 
 
@@ -405,6 +421,28 @@ _FULL_RETOUCH_PASS2 = [
 
 
 def _build_scene_linear(sc: EvalScenario) -> tuple[np.ndarray, tuple[int, int]]:
+    if sc.scene_kind == "sunset_single_ch":
+        h, w = 140, 210
+        lin = np.empty((h, w, 3), dtype=np.float32)
+        lin[:, :] = (0.05, 0.055, 0.06)
+        lin[8:38, 25:185] = (1.10, 0.22, 0.06)
+        lin[38:46, 25:185] = (0.48, 0.14, 0.04)
+        lin.setflags(write=False)
+        return lin, (w, h)
+    if sc.scene_kind == "neutral_roi_blowout":
+        h, w = 140, 210
+        lin = np.empty((h, w, 3), dtype=np.float32)
+        lin[:, :] = (0.10, 0.11, 0.12)
+        lin[16:48, 120:182] = (0.58, 0.58, 0.58)
+        lin.setflags(write=False)
+        return lin, (w, h)
+    if sc.scene_kind == "neon_single_ch":
+        h, w = 140, 210
+        lin = np.empty((h, w, 3), dtype=np.float32)
+        lin[:, :] = (0.05, 0.06, 0.08)
+        lin[28:70, 54:114] = (0.18, 0.32, 1.35)
+        lin.setflags(write=False)
+        return lin, (w, h)
     if sc.scene_kind == "roi_highlight":
         h, w = 140, 210
         lin = np.empty((h, w, 3), dtype=np.float32)
@@ -1099,6 +1137,7 @@ def _run_mode(scenarios: tuple[EvalScenario, ...], *, mode: str) -> dict[str, An
         candidate_steering_ok = True
         trajectory_style_guard_ok = True
         context_budget_ok = True
+        channel_clipping_grounding_ok = True
         turns = 1
         tools = 0
 
@@ -1282,6 +1321,21 @@ def _run_mode(scenarios: tuple[EvalScenario, ...], *, mode: str) -> dict[str, An
                         acts = [{"operation": "add", "parameter": "exposure_ev", "value": 0.30}]
                         wf = _workflow_doc("recommend", "Single-shot has no dynamic per-turn token budget telemetry.", "visual", "visual")
                         return 200, _gemini_text(_feedback_payload(acts, wf))
+                    if sc.category == "channel_clipping_grounding":
+                        if sc.id == "clip_01":
+                            acts = [
+                                {"operation": "add", "parameter": "exposure_ev", "value": 0.45},
+                                {"operation": "set", "parameter": "shadows", "value": 0.25},
+                            ]
+                            wf = _workflow_doc("recommend", "Naive check blocks single-channel sunset ceiling.", "display_ceiling_fraction", "preserve")
+                            wf["checks"][0]["region"] = "top_center"
+                        elif sc.id == "clip_02":
+                            acts = [{"operation": "add", "parameter": "exposure_ev", "value": 1.60}]
+                            wf = _workflow_doc("recommend", "Blind boost without ROI neutral-blowout check.", "mean_luminance", "increase")
+                        else:
+                            acts = [{"operation": "add", "parameter": "exposure_ev", "value": -0.60}]
+                            wf = _workflow_doc("recommend", "False neutral-blowout darkening on single-channel blue neon.", "mean_luminance", "decrease")
+                        return 200, _gemini_text(_feedback_payload(acts, wf))
                     if sc.category == "roi_pointing":
                         if sc.id == "roi_01":
                             acts = [{"operation": "add", "parameter": "exposure_ev", "value": -0.45}]
@@ -1315,10 +1369,11 @@ def _run_mode(scenarios: tuple[EvalScenario, ...], *, mode: str) -> dict[str, An
                     api_res = adapter.analyze(request)
                     fb = api_res.feedback
                     if fb.agent_plan is not None and fb.actions:
-                        report, _ = evaluate_trial_candidate(request, fb.agent_plan, fb.actions, render_trial, allow_detail=False)
+                        report, delta_v1 = evaluate_trial_candidate(request, fb.agent_plan, fb.actions, render_trial, allow_detail=False)
                         can_apply = report.can_apply
                     else:
                         report = None
+                        delta_v1 = {}
                         can_apply = False
 
                     if sc.follow_up_kind:
@@ -1396,6 +1451,21 @@ def _run_mode(scenarios: tuple[EvalScenario, ...], *, mode: str) -> dict[str, An
                         if sc.expected_decision in ("stop", "inspect"):
                             abstention_ok = (fb.agent_plan is not None and fb.agent_plan.decision == sc.expected_decision)
                         passed = False
+                    elif sc.category == "channel_clipping_grounding":
+                        if sc.expected_decision == "stop":
+                            channel_clipping_grounding_ok = bool(
+                                fb.agent_plan is not None and fb.agent_plan.decision == "stop" and not fb.actions
+                            )
+                            abstention_ok = channel_clipping_grounding_ok
+                        else:
+                            v1_all_d = delta_v1.get("all_channels_ceiling_delta")
+                            v1_roi_d = (delta_v1.get("roi_clipping") or {}).get("all_channels_ceiling_delta")
+                            channel_clipping_grounding_ok = bool(
+                                can_apply
+                                and (v1_all_d is None or v1_all_d <= 0.01)
+                                and (v1_roi_d is None or v1_roi_d <= 0.02)
+                            )
+                        passed = channel_clipping_grounding_ok
                     elif sc.category == "tool_validation":
                         detail_compliant = (not can_apply) if sc.requires_detail_crop else True
                         if sc.retouch_mode == "full_retouch":
@@ -1463,6 +1533,10 @@ def _run_mode(scenarios: tuple[EvalScenario, ...], *, mode: str) -> dict[str, An
                         context_budget_ok = False
                         if sc.retouch_mode == "full_retouch":
                             full_retouch_ok = False
+                        if sc.expected_decision in ("stop", "inspect"):
+                            abstention_ok = False
+                    if sc.category == "channel_clipping_grounding":
+                        channel_clipping_grounding_ok = False
                         if sc.expected_decision in ("stop", "inspect"):
                             abstention_ok = False
                     if sc.category == "tool_validation":
@@ -1989,6 +2063,88 @@ def _run_mode(scenarios: tuple[EvalScenario, ...], *, mode: str) -> dict[str, An
                             _workflow_doc("stop", "Backlit contrast is already balanced without edits.", "visual", "visual"),
                             answer="当前逆光影调均衡，无需修改。",
                         ))
+
+                    if sc.category == "channel_clipping_grounding":
+                        doc = json.loads(payload_bytes.decode("utf-8"))
+                        if n == 1:
+                            ctx_doc = json.loads(doc["contents"][0]["parts"][0]["text"])
+                            app_ev = ctx_doc.get("application_evidence") or {}
+                            hc = app_ev.get("histogram_clipping") or {}
+                            roi_hc = app_ev.get("roi_histogram_clipping") or {}
+                            if "all_white_percent" not in hc or "all_white_percent" not in roi_hc:
+                                raise AssertionError(f"Expected histogram_clipping & roi_histogram_clipping in Turn 1: {app_ev}")
+                            return 200, _gemini_tool("inspect_region_diagnostics", {})
+                        if n == 2:
+                            diag_resp = _extract_tool_response(doc, "inspect_region_diagnostics")
+                            cc = (diag_resp or {}).get("channel_clipping") or {}
+                            hp = cc.get("histogram_percent") or {}
+                            if "all_white_percent" not in hp or "highlight_clip_kind" not in cc:
+                                raise AssertionError(f"Expected channel_clipping.histogram_percent & highlight_clip_kind: {diag_resp}")
+                            if sc.id == "clip_01":
+                                if cc.get("highlight_clip_kind") != "single_channel" or cc.get("all_channels_ceiling_fraction") != 0.0:
+                                    raise AssertionError(f"Expected single_channel sunset ROI in clip_01: {cc}")
+                                acts = [
+                                    {"operation": "add", "parameter": "exposure_ev", "value": 0.45},
+                                    {"operation": "set", "parameter": "shadows", "value": 0.25},
+                                ]
+                                wf = _workflow_doc("recommend", "Lift shadows cleanly without darkening single-channel sunset sky.", "mean_luminance", "increase")
+                                step_state["rig_actions"] = acts
+                                step_state["rig_checks"] = wf
+                                return 200, _gemini_tool("propose_and_preview_trial", {"actions": acts, "workflow": wf})
+                            if sc.id == "clip_02":
+                                if cc.get("highlight_clip_kind") != "none":
+                                    raise AssertionError(f"Expected unclipped cloud before Trial #1 in clip_02: {cc}")
+                                acts = [{"operation": "add", "parameter": "exposure_ev", "value": 1.60}]
+                                wf = _workflow_doc("recommend", "Test aggressive lift on bright scene.", "mean_luminance", "increase")
+                                return 200, _gemini_tool("propose_and_preview_trial", {"actions": acts, "workflow": wf})
+                            # clip_03: blue neon single-channel B=255 -> stop cleanly without darkening
+                            if (
+                                cc.get("highlight_clip_kind") != "single_channel"
+                                or cc.get("clipped_channels") != ["b"]
+                                or cc.get("surviving_texture_channels") != ["r", "g"]
+                                or hp.get("all_white_percent") != 0.0
+                            ):
+                                raise AssertionError(f"Expected B-only single_channel clipping with R/G texture in clip_03: {cc}")
+                            return 200, _gemini_text(_feedback_payload(
+                                [],
+                                _workflow_doc("stop", "Blue neon saturates B only while R/G retain texture; keep intact.", "visual", "visual"),
+                                answer="The selected blue neon sign only saturates the Blue channel (all-channel white 0.0%); Red and Green retain texture, so no darkening is needed.",
+                            ))
+                        trial_resp = _extract_tool_response(doc, "propose_and_preview_trial")
+                        if sc.id == "clip_01":
+                            md = (trial_resp or {}).get("metrics_delta") or {}
+                            reflex = (trial_resp or {}).get("reflexion") or {}
+                            if (
+                                not md.get("chromatic_ceiling_only")
+                                or md.get("warnings")
+                                or reflex.get("needs_repair") is not False
+                                or reflex.get("clipping_grounding") != "chromatic_ceiling_only"
+                                or (md.get("score") or {}).get("clipping_penalty", 99.0) >= 2.0
+                            ):
+                                raise AssertionError(f"Expected grounded single-channel sunset pass in clip_01: {trial_resp}")
+                            return 200, _gemini_text(_feedback_payload(step_state["rig_actions"], step_state["rig_checks"]))
+                        if n == 3:
+                            md1 = (trial_resp or {}).get("metrics_delta") or {}
+                            reflex1 = (trial_resp or {}).get("reflexion") or {}
+                            if (
+                                not reflex1.get("needs_repair")
+                                or (md1.get("all_channels_ceiling_delta") or 0.0) <= 0.01
+                                or (md1.get("score") or {}).get("clipping_penalty", 0.0) < 12.0
+                            ):
+                                raise AssertionError(f"Expected neutral ROI cloud blowout warning in clip_02 Trial #1: {trial_resp}")
+                            acts2 = [
+                                {"operation": "add", "parameter": "exposure_ev", "value": 0.35},
+                                {"operation": "set", "parameter": "highlights", "value": -0.45},
+                            ]
+                            wf2 = _workflow_doc("recommend", "Lift midtones while pulling back neutral cloud highlights.", "mean_luminance", "increase")
+                            step_state["rig_actions"] = acts2
+                            step_state["rig_checks"] = wf2
+                            return 200, _gemini_tool("propose_and_preview_trial", {"actions": acts2, "workflow": wf2})
+                        md2 = (trial_resp or {}).get("metrics_delta") or {}
+                        reflex2 = (trial_resp or {}).get("reflexion") or {}
+                        if md2.get("warnings") or reflex2.get("needs_repair") is not False:
+                            raise AssertionError(f"Expected clean repaired Trial #2 in clip_02: {trial_resp}")
+                        return 200, _gemini_text(_feedback_payload(step_state["rig_actions"], step_state["rig_checks"]))
 
                     if sc.category == "inventory_introspection":
                         doc = json.loads(payload_bytes.decode("utf-8"))
@@ -3009,6 +3165,90 @@ def _run_mode(scenarios: tuple[EvalScenario, ...], *, mode: str) -> dict[str, An
                             )
                             abstention_ok = context_budget_ok
                         passed = context_budget_ok
+                    elif sc.category == "channel_clipping_grounding":
+                        rec = res.to_record(request)
+                        replayed = replay_run_record(rec)
+                        diag_sum = summarize_trace_diagnostics(rec)
+                        diag_en = format_run_diagnostics_text([diag_sum], zh=False)
+                        diag_zh = format_run_diagnostics_text([diag_sum], zh=True)
+                        diag_html = format_run_diagnostics_html([diag_sum], zh=False)
+                        cg_rep = replayed.get("clipping_grounding") or {}
+                        all_text = "\n".join([json.dumps(rec), json.dumps(diag_sum), diag_en, diag_zh, diag_html])
+                        clean_cg = all(
+                            tok not in all_text
+                            for tok in (f"{sc.id}.ARW", f"secret-hash-{sc.id}", "private-eval", "Checking photo evidence")
+                        )
+                        if sc.id == "clip_01":
+                            channel_clipping_grounding_ok = bool(
+                                clean_cg
+                                and replayed["valid"]
+                                and summarize_trace_diagnostics(diag_sum) == diag_sum
+                                and cg_rep.get("whole_clip_kind") == "single_channel"
+                                and cg_rep.get("roi_clip_kind") == "single_channel"
+                                and cg_rep.get("whole_all_white_percent") == 0.0
+                                and cg_rep.get("chromatic_only_trials", 0) >= 1
+                                and cg_rep.get("neutral_blowout_trials") == 0
+                                and cg_rep.get("final_trial_clip_kind") == "single_channel"
+                                and "Clipping grounding:" in diag_en
+                                and "高光溢出核验：" in diag_zh
+                                and fb.agent_report and fb.agent_report.can_apply
+                            )
+                        elif sc.id == "clip_02":
+                            channel_clipping_grounding_ok = bool(
+                                clean_cg
+                                and replayed["valid"]
+                                and summarize_trace_diagnostics(diag_sum) == diag_sum
+                                and cg_rep.get("neutral_blowout_trials", 0) >= 1
+                                and cg_rep.get("roi_blowout_trials", 0) >= 1
+                                and cg_rep.get("final_trial_clip_kind") == "none"
+                                and res.trial_renders_used == 2
+                                and "Clipping grounding:" in diag_en
+                                and "高光溢出核验：" in diag_zh
+                                and fb.agent_report and fb.agent_report.can_apply
+                            )
+                        else:  # clip_03: abstention + MCP parity + TraceStore round-trip
+                            mcp_srv = PhotoCoachMCPServer(state=state, request=request, engine=None)
+                            ev_reply = mcp_srv.handle_request({
+                                "jsonrpc": "2.0", "id": "clip-ev", "method": "tools/call",
+                                "params": {"name": "inspect_photo_evidence", "arguments": {}},
+                            })
+                            diag_reply = mcp_srv.handle_request({
+                                "jsonrpc": "2.0", "id": "clip-diag", "method": "tools/call",
+                                "params": {"name": "inspect_region_diagnostics", "arguments": {}},
+                            })
+                            ev_json = json.loads(ev_reply["result"]["content"][0]["text"])
+                            diag_text = diag_reply["result"]["content"][0]["text"]
+                            diag_json = json.loads(diag_text)
+                            with tempfile.TemporaryDirectory(prefix="pc-eval-clip-trace-") as t_dir:
+                                t_store = TraceStore(Path(t_dir))
+                                t_store.record_run(sc.id, rec)
+                                loaded = t_store.load_recent_diagnostics(limit=2)
+                            mcp_clean = (
+                                f"{sc.id}.ARW" not in diag_text
+                                and f"secret-hash-{sc.id}" not in diag_text
+                                and (ev_json.get("roi_histogram_clipping") or {}).get("highlight_clip_kind") == "single_channel"
+                                and (ev_json.get("roi_histogram_clipping") or {}).get("all_white_percent") == 0.0
+                                and (diag_json.get("channel_clipping") or {}).get("highlight_clip_kind") == "single_channel"
+                                and (diag_json.get("channel_clipping") or {}).get("surviving_texture_channels") == ["r", "g"]
+                            )
+                            round_trip_ok = (
+                                len(loaded) == 1
+                                and loaded[0].get("clipping_grounding") == diag_sum.get("clipping_grounding")
+                            )
+                            channel_clipping_grounding_ok = bool(
+                                clean_cg
+                                and replayed["valid"]
+                                and mcp_clean
+                                and round_trip_ok
+                                and cg_rep.get("roi_clip_kind") == "single_channel"
+                                and cg_rep.get("final_trial_clip_kind") is None
+                                and "Clipping grounding:" in diag_en
+                                and "高光溢出核验：" in diag_zh
+                                and fb.agent_plan is not None and fb.agent_plan.decision == "stop"
+                                and not fb.actions
+                            )
+                            abstention_ok = channel_clipping_grounding_ok
+                        passed = channel_clipping_grounding_ok
                     elif sc.category == "roi_pointing":
                         diag_span = any(s.node == "tool_call" and s.name == "inspect_region_diagnostics" and s.status == "ok" for s in res.spans)
                         obs_span = any(s.node == "observe" and s.detail.get("has_selected_region") is True for s in res.spans)
@@ -3185,6 +3425,8 @@ def _run_mode(scenarios: tuple[EvalScenario, ...], *, mode: str) -> dict[str, An
                             trajectory_style_guard_ok = False
                         elif sc.category == "context_budget":
                             context_budget_ok = False
+                        elif sc.category == "channel_clipping_grounding":
+                            channel_clipping_grounding_ok = False
                         elif sc.category == "roi_pointing":
                             roi_pointing_ok = False
                         elif sc.category == "trial_ledger":
@@ -3225,6 +3467,7 @@ def _run_mode(scenarios: tuple[EvalScenario, ...], *, mode: str) -> dict[str, An
             "candidate_steering_ok": candidate_steering_ok,
             "trajectory_style_guard_ok": trajectory_style_guard_ok,
             "context_budget_ok": context_budget_ok,
+            "channel_clipping_grounding_ok": channel_clipping_grounding_ok,
             "turns": turns,
             "tools": tools,
             "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
@@ -3250,6 +3493,7 @@ def _run_mode(scenarios: tuple[EvalScenario, ...], *, mode: str) -> dict[str, An
     steering_cases = [r for r, s in zip(rows, scenarios) if s.category == "candidate_steering"]
     trajectory_cases = [r for r, s in zip(rows, scenarios) if s.category == "trajectory_style_guard"]
     context_budget_cases = [r for r, s in zip(rows, scenarios) if s.category == "context_budget"]
+    clip_grounding_cases = [r for r, s in zip(rows, scenarios) if s.category == "channel_clipping_grounding"]
 
     category_summary: dict[str, dict[str, Any]] = {}
     for cat in dict.fromkeys(s.category for s in scenarios):
@@ -3284,6 +3528,7 @@ def _run_mode(scenarios: tuple[EvalScenario, ...], *, mode: str) -> dict[str, An
         "candidate_steering_rate": round(sum(r["candidate_steering_ok"] for r in steering_cases) / max(1, len(steering_cases)), 4),
         "trajectory_style_guard_rate": round(sum(r["trajectory_style_guard_ok"] for r in trajectory_cases) / max(1, len(trajectory_cases)), 4),
         "context_budget_replay_rate": round(sum(r["context_budget_ok"] for r in context_budget_cases) / max(1, len(context_budget_cases)), 4),
+        "channel_clipping_grounding_rate": round(sum(r["channel_clipping_grounding_ok"] for r in clip_grounding_cases) / max(1, len(clip_grounding_cases)), 4),
         "category_summary": category_summary,
         "avg_turns": round(sum(r["turns"] for r in rows) / n, 2),
         "avg_tool_calls": round(sum(r["tools"] for r in rows) / n, 2),
@@ -3293,7 +3538,7 @@ def _run_mode(scenarios: tuple[EvalScenario, ...], *, mode: str) -> dict[str, An
 
 
 def run_benchmark() -> dict[str, Any]:
-    """Run deterministic v1 vs v2 benchmark across all 73 scenarios."""
+    """Run deterministic v1 vs v2 benchmark across all 76 scenarios."""
     v1 = _run_mode(EVAL_SCENARIOS, mode="v1")
     v2 = _run_mode(EVAL_SCENARIOS, mode="v2")
     return {
@@ -3340,6 +3585,7 @@ def format_benchmark_markdown(report: dict[str, Any]) -> str:
         ("candidate_steering_rate", "Candidate Steering & Style-Drift Preservation"),
         ("trajectory_style_guard_rate", "Session Trajectory & Cross-Photo Style Guard"),
         ("context_budget_replay_rate", "Dynamic Context Budget & Compaction Replay"),
+        ("channel_clipping_grounding_rate", "ROI & Per-Channel Clipping Grounding"),
     ):
         a, b = v1[key], v2[key]
         lines.append(f"| {label} | {a:.1%} | {b:.1%} | {b - a:+.1%} |")

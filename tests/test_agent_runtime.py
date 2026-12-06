@@ -2252,3 +2252,188 @@ def test_round37_per_turn_token_budget_replay_and_strict_allowlists() -> None:
     with pytest.raises(ValueError, match="compaction_summary"):
         replay_run_record(bad_comp_key)
 
+
+def test_agent_runtime_channel_clipping_grounding_replay_and_validation():
+    import json
+    from pathlib import Path
+    import numpy as np
+    import pytest
+    from photocoach.agent_runtime import AgentRuntime, RunBudget, replay_run_record
+    from photocoach.api_coach import ApiCoach, ApiConfig
+    from photocoach.coach import build_request
+    from photocoach.state import EditValues, StateStore
+
+    size = (100, 100)
+    before = np.full((100, 100, 3), [45, 32, 22], dtype=np.uint8)
+    before[5:25, 30:70] = [228, 146, 90]
+
+    roi = (0.30, 0.05, 0.70, 0.25)
+    store = StateStore()
+    store.activate(Path("runtime_clip_secret.arw"), "a" * 64)
+    state = store.current
+    req = build_request(
+        state,
+        state,
+        store.events,
+        before,
+        before,
+        question="Lift dark shadows without blowing out sunset highlights.",
+        source_size=size,
+        roi=roi,
+    )
+
+    def _render_trial(vals: EditValues) -> np.ndarray:
+        if vals.shadows == 0.0:
+            return before
+        out = np.full((100, 100, 3), [72, 54, 40], dtype=np.uint8)
+        if vals.shadows >= 0.45:
+            # Aggressive push -> true ROI neutral blowout
+            out[5:25, 30:70] = [255, 255, 255]
+        else:
+            # Gentle push -> single-channel sunset orange saturation
+            out[5:25, 30:70] = [255, 174, 118]
+        return out
+
+    workflow_base = {
+        "version": 1,
+        "decision": "recommend",
+        "objective": "Lift shadows while protecting cloud highlight texture.",
+        "findings": [
+            {
+                "region": "top_center",
+                "observation": "Warm orange sunset cloud gradient.",
+                "interpretation": "Protect luminance detail without crushing hue.",
+                "category": "technical",
+                "confidence": "high",
+            }
+        ],
+        "checks": [
+            {
+                "region": "whole",
+                "metric": "mean_luminance",
+                "direction": "increase",
+                "expectation": "Shadows lift visibly.",
+            },
+            {
+                "region": "whole",
+                "metric": "display_floor_fraction",
+                "direction": "preserve",
+                "expectation": "Shadow detail stays preserved.",
+            },
+        ],
+        "uncertainty": "None",
+    }
+
+    turns = [
+        # Turn 1: excessive shadow lift triggers neutral blowout in ROI -> needs repair
+        {
+            "status": "completed",
+            "output": [
+                {
+                    "type": "function_call",
+                    "call_id": "call_1",
+                    "name": "propose_and_preview_trial",
+                    "arguments": json.dumps({
+                        "actions": [{"operation": "set", "parameter": "shadows", "value": 0.60}],
+                        "workflow": workflow_base,
+                    }),
+                }
+            ],
+            "usage": {"input_tokens": 110, "output_tokens": 45},
+        },
+        # Turn 2: backtrack to gentler +0.30 -> chromatic single-channel only, clean pass
+        {
+            "status": "completed",
+            "output": [
+                {
+                    "type": "function_call",
+                    "call_id": "call_2",
+                    "name": "propose_and_preview_trial",
+                    "arguments": json.dumps({
+                        "actions": [{"operation": "set", "parameter": "shadows", "value": 0.30}],
+                        "workflow": workflow_base,
+                    }),
+                }
+            ],
+            "usage": {"input_tokens": 135, "output_tokens": 48},
+        },
+        # Turn 3: final coach answer
+        {
+            "status": "completed",
+            "output": [
+                {
+                    "type": "message",
+                    "status": "completed",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": json.dumps({
+                                "answer": "Lift Shadows +0.30 to open the foreground cleanly while keeping green and blue highlight texture intact in the sunset clouds.",
+                                "main_change": "Set Shadows to +0.30 (rolled back from +0.60 after neutral ROI blowout check).",
+                                "reason": "At +0.60 all RGB channels clipped to 255 in the cloud ROI, whereas +0.30 limits clipping to the red channel only with G/B texture surviving.",
+                                "next_step_or_stop": "Apply Shadows +0.30 and stop here unless more foreground contrast is desired.",
+                                "observe_and_stop_when": "Inspect cloud luminance detail and all-channel white readout stays at 0.0%.",
+                                "observed": "Red hits 255 in warm sky while G and B remain well below 255 (0.0% all-channel blowout).",
+                                "inferred": "Single-channel warm sunset saturation carries no true neutral blowout risk.",
+                                "preference": "Keeps natural warm sunset saturation without dulling the sky.",
+                                "actions": [{"operation": "set", "parameter": "shadows", "value": 0.30}],
+                                "workflow": workflow_base,
+                            }),
+                        }
+                    ],
+                }
+            ],
+            "usage": {"input_tokens": 150, "output_tokens": 80},
+        },
+    ]
+    turn_idx = {"i": 0}
+
+    def _transport(_cfg, _key, _payload, _cancel):
+        doc = turns[min(turn_idx["i"], len(turns) - 1)]
+        turn_idx["i"] += 1
+        return 200, json.dumps(doc).encode()
+
+    coach = ApiCoach(ApiConfig(model="gpt-4.1-mini"), "sk-test", transport=_transport)
+    rt = AgentRuntime(coach, run_budget=RunBudget(max_llm_turns=5, max_tool_calls=6, max_trial_renders=3))
+    res = rt.run(req, state=state, render_trial=_render_trial)
+
+    cg = res.clipping_grounding
+    assert cg["whole_clip_kind"] == "none"
+    assert cg["roi_clip_kind"] == "none"
+    assert cg["neutral_blowout_trials"] == 1
+    assert cg["roi_blowout_trials"] == 1
+    assert cg["chromatic_only_trials"] == 1
+    assert cg["final_trial_clip_kind"] == "single_channel"
+
+    rec = res.to_record()
+    assert rec["diagnostics"]["clipping_grounding"] == cg
+    replayed = replay_run_record(rec)
+    assert replayed["clipping_grounding"] == cg
+
+    # Strict replay validation rejects unknown keys, invalid clip kinds, bools, out-of-range floats, and huge ints
+    bad_extra = json.loads(json.dumps(rec))
+    bad_extra["diagnostics"]["clipping_grounding"]["injected"] = 1
+    with pytest.raises(ValueError, match="clipping_grounding"):
+        replay_run_record(bad_extra)
+
+    bad_kind = json.loads(json.dumps(rec))
+    bad_kind["diagnostics"]["clipping_grounding"]["final_trial_clip_kind"] = "bogus"
+    with pytest.raises(ValueError, match="final_trial_clip_kind"):
+        replay_run_record(bad_kind)
+
+    bad_bool = json.loads(json.dumps(rec))
+    bad_bool["diagnostics"]["clipping_grounding"]["chromatic_only_trials"] = True
+    with pytest.raises(ValueError, match="chromatic_only_trials"):
+        replay_run_record(bad_bool)
+
+    bad_pct = json.loads(json.dumps(rec))
+    bad_pct["diagnostics"]["clipping_grounding"]["whole_white_percent"] = 101.5
+    with pytest.raises(ValueError, match="whole_white_percent"):
+        replay_run_record(bad_pct)
+
+    bad_huge = json.loads(json.dumps(rec))
+    bad_huge["diagnostics"]["clipping_grounding"]["neutral_blowout_trials"] = 10**400
+    with pytest.raises(ValueError, match="neutral_blowout_trials"):
+        replay_run_record(bad_huge)
+
+

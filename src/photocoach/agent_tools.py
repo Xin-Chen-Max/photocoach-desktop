@@ -15,8 +15,10 @@ from .coach_actions import (ACTION_SCHEMA, CoachActionValueError, MaskCapacityEr
                             build_overhead_spotlight_actions, resolve_actions)
 from .coach_agent import (PLAN_SCHEMA, REGIONS, AgentPlan, AgentReport,
                           TrialCandidate, TrialLedger,
-                          _aligned, _pixels, _region, build_reflexion_prompt_summary,
-                          evaluate_trial_candidate, parse_plan,
+                          _aligned, _pixels, _region, _roi_pixel_bounds,
+                          build_reflexion_prompt_summary,
+                          evaluate_trial_candidate, histogram_clipping_telemetry,
+                          measure_channel_clipping, parse_plan,
                           score_trial_candidate)
 from .color_mixer import COLOR_KEYS
 from .gradients import BrushMask, LinearGradient, RadialGradient
@@ -312,10 +314,7 @@ def analyze_region_diagnostics(
 
     h, w = pixels.shape[:2]
     left, top, right, bottom = roi
-    x0 = max(0, min(w - 1, int(math.floor(left * w))))
-    y0 = max(0, min(h - 1, int(math.floor(top * h))))
-    x1 = max(x0 + 1, min(w, int(math.ceil(right * w))))
-    y1 = max(y0 + 1, min(h, int(math.ceil(bottom * h))))
+    x0, y0, x1, y1 = _roi_pixel_bounds(pixels.shape, roi)
 
     roi_w = x1 - x0
     roi_h = y1 - y0
@@ -345,18 +344,37 @@ def analyze_region_diagnostics(
     roi_lin_mean = float(roi_lin_y.mean())
     roi_perc_mean = float(roi_perc_y.mean())
 
+    clip_stats = measure_channel_clipping(patch_u8)
+    hist_pct = histogram_clipping_telemetry(patch_u8, round_digits=2)
     channel_clipping: dict[str, Any] = {}
-    for ch_idx, ch_name in enumerate(("r", "g", "b")):
-        ch = patch_u8[..., ch_idx]
+    for ch_name in ("r", "g", "b"):
+        ch_data = clip_stats[ch_name]
         channel_clipping[ch_name] = {
-            "ceiling_fraction": round(float((ch == 255).mean()), 4),
-            "near_ceiling_fraction": round(float((ch >= 250).mean()), 4),
-            "floor_fraction": round(float((ch == 0).mean()), 4),
+            "ceiling_fraction": round(ch_data["ceiling_fraction"], 4),
+            "near_ceiling_fraction": round(ch_data["near_ceiling_fraction"], 4),
+            "floor_fraction": round(ch_data["floor_fraction"], 4),
+            "near_floor_fraction": round(ch_data["near_floor_fraction"], 4),
         }
-    display_ceiling = float(np.any(patch_u8 == 255, axis=2).mean())
-    display_floor = float(np.all(patch_u8 == 0, axis=2).mean())
+    display_ceiling = clip_stats["display_ceiling_fraction"]
+    display_floor = clip_stats["display_floor_fraction"]
     channel_clipping["display_ceiling_fraction"] = round(display_ceiling, 4)
+    channel_clipping["all_channels_ceiling_fraction"] = round(clip_stats["all_channels_ceiling_fraction"], 4)
+    channel_clipping["single_channel_ceiling_fraction"] = round(clip_stats["single_channel_ceiling_fraction"], 4)
+    channel_clipping["dual_channel_ceiling_fraction"] = round(clip_stats["dual_channel_ceiling_fraction"], 4)
     channel_clipping["display_floor_fraction"] = round(display_floor, 4)
+    channel_clipping["any_channel_floor_fraction"] = round(clip_stats["any_channel_floor_fraction"], 4)
+    channel_clipping["highlight_clip_kind"] = clip_stats["highlight_clip_kind"]
+    channel_clipping["clipped_channels"] = list(clip_stats["clipped_channels"])
+    channel_clipping["surviving_texture_channels"] = list(clip_stats["surviving_texture_channels"])
+    channel_clipping["histogram_percent"] = {
+        "white_percent": hist_pct["white_percent"],
+        "all_white_percent": hist_pct["all_white_percent"],
+        "black_percent": hist_pct["black_percent"],
+        "channel_white_percent": hist_pct["channel_white_percent"],
+        "channel_near_white_percent": hist_pct["channel_near_white_percent"],
+        "channel_black_percent": hist_pct["channel_black_percent"],
+        "channel_near_black_percent": hist_pct["channel_near_black_percent"],
+    }
 
     diffs = []
     if roi_w > 1:
@@ -519,12 +537,16 @@ def analyze_region_diagnostics(
         b_lin = np.where(b_srgb <= 0.04045, b_srgb / 12.92, ((b_srgb + 0.055) / 1.055) ** 2.4)
         b_lin_y = 0.2126 * b_lin[..., 0] + 0.7152 * b_lin[..., 1] + 0.0722 * b_lin[..., 2]
         b_perc_y = np.power(np.clip(b_lin_y, 0.0, 1.0), np.float32(1.0 / 2.2))
-        b_ceil = float(np.any(b_patch == 255, axis=2).mean())
-        b_floor = float(np.all(b_patch == 0, axis=2).mean())
+        b_clip = measure_channel_clipping(b_patch)
+        b_ceil = b_clip["display_ceiling_fraction"]
+        b_floor = b_clip["display_floor_fraction"]
         result["before_delta"] = {
             "mean_luma_linear_delta": round(roi_lin_mean - float(b_lin_y.mean()), 4),
             "mean_luma_perceptual_delta": round(roi_perc_mean - float(b_perc_y.mean()), 4),
             "display_ceiling_delta": round(display_ceiling - b_ceil, 4),
+            "all_channels_ceiling_delta": round(clip_stats["all_channels_ceiling_fraction"] - b_clip["all_channels_ceiling_fraction"], 4),
+            "dual_channel_ceiling_delta": round(clip_stats["dual_channel_ceiling_fraction"] - b_clip["dual_channel_ceiling_fraction"], 4),
+            "single_channel_ceiling_delta": round(clip_stats["single_channel_ceiling_fraction"] - b_clip["single_channel_ceiling_fraction"], 4),
             "display_floor_delta": round(display_floor - b_floor, 4),
         }
     return result
@@ -1563,9 +1585,10 @@ def build_default_tool_registry(*, include_trial: bool = True) -> ToolRegistry:
         description=(
             "Measure quantitative local metrics on a normalized [left, top, right, bottom] ROI "
             "(defaults to the user's canvas selected_region when box is omitted): linear & perceptual "
-            "luminance quantiles (p05/p50/p95), per-channel R/G/B clipping, edge contrast, surrounding "
-            "backdrop contrast delta & halo risk, dominant hue bands, and recommended local mask "
-            "luma_min/luma_max/edge_aware anchors."
+            "luminance quantiles (p05/p50/p95), per-channel R/G/B vs all-channel neutral clipping "
+            "(distinguishing single-channel saturation with surviving texture from neutral blowout), "
+            "edge contrast, surrounding backdrop contrast delta & halo risk, dominant hue bands, and "
+            "recommended local mask luma_min/luma_max/edge_aware anchors."
         ),
         parameters={
             "type": "object",

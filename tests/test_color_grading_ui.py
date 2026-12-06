@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 from PySide6.QtCore import QEvent
-from PySide6.QtGui import QFocusEvent
+from PySide6.QtGui import QFocusEvent, QIcon, QPalette
 from PySide6.QtWidgets import QApplication
 
 from photocoach import api_coach
@@ -31,6 +31,12 @@ from photocoach.theme import configure_appearance
 @pytest.fixture
 def window(tmp_path: Path, monkeypatch):
     app = QApplication.instance() or QApplication([])
+    previous = (
+        app.styleSheet(),
+        app.style().objectName(),
+        QPalette(app.palette()),
+        QIcon(app.windowIcon()),
+    )
     configure_appearance(app)
     win = MainWindow(settings_store=SettingsStore(tmp_path / "unused-settings.json"))
     monkeypatch.setattr(win, "request_preview", lambda **kw: None)
@@ -58,6 +64,10 @@ def window(tmp_path: Path, monkeypatch):
     win._close_approved = True
     win.close()
     win.deleteLater()
+    app.setStyleSheet(previous[0])
+    app.setStyle(previous[1])
+    app.setPalette(previous[2])
+    app.setWindowIcon(previous[3])
     app.processEvents()
 
 

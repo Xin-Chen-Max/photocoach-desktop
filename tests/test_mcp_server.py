@@ -819,3 +819,69 @@ def test_mcp_inventory_introspection_and_session_status_contract():
         "compare_snapshot_active": False,
     }
     assert store.current is state and store.snapshots == [snap1]
+
+
+def test_mcp_server_evidence_and_roi_channel_clipping_grounding():
+    import json
+    from pathlib import Path
+    import numpy as np
+    from photocoach.coach import build_request
+    from photocoach.mcp_server import PhotoCoachMCPServer
+    from photocoach.state import StateStore
+
+    store = StateStore()
+    store.activate(Path(r"C:\Users\alice\PrivateSunset.arw"), "f" * 64)
+    state = store.current
+    rev_before = state.revision
+
+    before = np.full((64, 64, 3), [55, 42, 32], dtype=np.uint8)
+    before[4:20, 16:48] = [225, 132, 85]
+
+    after = np.full((64, 64, 3), [70, 54, 42], dtype=np.uint8)
+    after[4:20, 16:48] = [255, 168, 114]  # single-channel red in sunset ROI
+
+    roi = [0.25, 0.07, 0.75, 0.31]
+    req = build_request(
+        state, state, store.events, before, after,
+        question="Inspect sunset highlights in ROI.",
+        source_size=(64, 64),
+        roi=roi,
+    )
+
+    server = PhotoCoachMCPServer()
+    server.bind_session(state, req)
+
+    ev_resp = server.handle_request({
+        "jsonrpc": "2.0",
+        "id": 101,
+        "method": "tools/call",
+        "params": {"name": "inspect_photo_evidence", "arguments": {}},
+    })
+    ev_payload = json.loads(ev_resp["result"]["content"][0]["text"])
+    assert ev_payload["histogram_clipping"]["highlight_clip_kind"] == "single_channel"
+    assert ev_payload["histogram_clipping"]["all_white_percent"] == 0.0
+    assert ev_payload["roi_histogram_clipping"]["highlight_clip_kind"] == "single_channel"
+    assert ev_payload["roi_histogram_clipping"]["clipped_channels"] == ["r"]
+
+    roi_resp = server.handle_request({
+        "jsonrpc": "2.0",
+        "id": 102,
+        "method": "tools/call",
+        "params": {"name": "inspect_region_diagnostics", "arguments": {"box": roi}},
+    })
+    roi_payload = json.loads(roi_resp["result"]["content"][0]["text"])
+    cc = roi_payload["channel_clipping"]
+    assert cc["all_channels_ceiling_fraction"] == 0.0
+    assert cc["single_channel_ceiling_fraction"] > 0.9
+    assert cc["surviving_texture_channels"] == ["g", "b"]
+    assert cc["histogram_percent"]["white_percent"] > 90.0
+    assert cc["histogram_percent"]["all_white_percent"] == 0.0
+    assert cc["histogram_percent"]["channel_white_percent"]["r"] > 90.0
+    assert roi_payload["before_delta"]["all_channels_ceiling_delta"] == 0.0
+    assert roi_payload["before_delta"]["single_channel_ceiling_delta"] > 0.9
+
+    combined_blob = json.dumps({"ev": ev_payload, "roi": roi_payload})
+    for secret in ("alice", "PrivateSunset", "f" * 32):
+        assert secret not in combined_blob
+    assert store.current is state and store.current.revision == rev_before
+
