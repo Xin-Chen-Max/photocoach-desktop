@@ -37,11 +37,11 @@ All edits below run through PhotoCoach's non-destructive linear/sRGB RAW pipelin
 
 ## Download for Windows
 
-[Download PhotoCoach 0.12.1 for Windows 64-bit](https://github.com/Xin-Chen-Max/photocoach-desktop/releases/tag/v0.12.1) ([0.12.0 archive](https://github.com/Xin-Chen-Max/photocoach-desktop/releases/tag/v0.12.0)).
+[Download PhotoCoach 0.12.0 for Windows 64-bit (Latest Release)](https://github.com/Xin-Chen-Max/photocoach-desktop/releases/tag/v0.12.0).
 
 Extract the entire ZIP and run **PhotoCoach/PhotoCoach.exe** (keep `_internal` beside it). Python is bundled; Ollama and AI model weights are separate. The executable is unsigned and targets Windows AMD64. Verify the ZIP against the release's `SHA256SUMS.txt` if needed.
 
-> **Note**: Current source includes post-0.12.1 darkroom UI ergonomics, modular Agent grounding, and batch retouch updates described below.
+> **Note**: The portable Windows release ZIP is currently **v0.12.0**. Current source is at **0.12.1** plus post-0.12.1 darkroom UI ergonomics, modular Agent grounding, and batch retouch updates described below — run from source to try the latest UI until a newer release ZIP is published.
 
 ## Key Features
 
