@@ -35,13 +35,14 @@ All edits below run through PhotoCoach's non-destructive linear/sRGB RAW pipelin
 
 ![Edge-aware luminance-range local masking before and after anti-halo comparison](docs/images/showcase/local-mask-antihalo-before-after.png)
 
-## Download for Windows
+## Download (Windows & macOS)
 
-[Download PhotoCoach 0.12.0 for Windows 64-bit (Latest Release)](https://github.com/Xin-Chen-Max/photocoach-desktop/releases/tag/v0.12.0).
+- **Windows 64-bit (Latest Published Release)**: [PhotoCoach 0.12.0 portable ZIP](https://github.com/Xin-Chen-Max/photocoach-desktop/releases/tag/v0.12.0) — extract the entire ZIP and run **PhotoCoach/PhotoCoach.exe** (keep `_internal` beside it).
+- **Windows x64 & macOS Apple Silicon (Automated Release Pipeline)**: [`.github/workflows/release-desktop.yml`](.github/workflows/release-desktop.yml) builds and verifies both **`PhotoCoach-<version>-win64.zip`** (Windows AMD64) and **`PhotoCoach-<version>-macos-arm64.dmg`** (macOS Apple Silicon `arm64`, ad-hoc signed) whenever a `v*` tag is pushed or triggered via **Actions → Run workflow**.
+  - *macOS first launch (unsigned)*: right-click `PhotoCoach.app` → Open, or run `xattr -cr /Applications/PhotoCoach.app`. On macOS, API keys remain session-only in memory.
+- Python and required image/UI libraries are bundled; Ollama and AI model weights are separate. Verify downloads against `SHA256SUMS.txt`.
 
-Extract the entire ZIP and run **PhotoCoach/PhotoCoach.exe** (keep `_internal` beside it). Python is bundled; Ollama and AI model weights are separate. The executable is unsigned and targets Windows AMD64. Verify the ZIP against the release's `SHA256SUMS.txt` if needed.
-
-> **Note**: The portable Windows release ZIP is currently **v0.12.0**. Current source is at **0.12.1** plus post-0.12.1 darkroom UI ergonomics, modular Agent grounding, and batch retouch updates described below — run from source to try the latest UI until a newer release ZIP is published.
+> **Note**: Current source is at **0.12.1** plus post-0.12.1 darkroom UI ergonomics, modular Agent grounding, and batch retouch updates. Publish a new `v*` tag (or run the Release workflow manually) to generate updated Windows + macOS downloads.
 
 ## Key Features
 

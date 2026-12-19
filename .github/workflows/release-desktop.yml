@@ -1,0 +1,166 @@
+name: Build and publish desktop releases (Windows + macOS)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag to publish (e.g. v0.12.1). Leave empty to build artifacts only.'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: photocoach-desktop-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      archive_name: ${{ steps.meta.outputs.archive_name }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          architecture: x64
+          cache: pip
+          cache-dependency-path: requirements-lock.txt
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-lock.txt -r requirements-build.txt
+          python -m pip install --no-deps --no-build-isolation -e .
+      - name: Read package version
+        id: meta
+        run: |
+          $version = python -c "import tomllib, pathlib; print(tomllib.loads(pathlib.Path('pyproject.toml').read_text(encoding='utf-8'))['project']['version'])"
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "archive_name=PhotoCoach-$version-win64.zip" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+      - name: Run offline tests & wheel check
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          python -m pytest -q -rs --tb=short
+          python scripts/verify_wheel.py --output verification-runs/wheel
+      - name: Build and verify Windows AMD64 portable ZIP
+        run: |
+          python scripts/build_windows.py --output dist/win64
+          python scripts/verify_windows_bundle.py "dist/win64/${{ steps.meta.outputs.archive_name }}" dist/win64-check
+      - uses: actions/upload-artifact@v4
+        with:
+          name: photocoach-win64
+          path: dist/win64/${{ steps.meta.outputs.archive_name }}
+          if-no-files-found: error
+          retention-days: 14
+
+  build-macos:
+    runs-on: macos-14
+    timeout-minutes: 35
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      archive_name: ${{ steps.meta.outputs.archive_name }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements-lock.txt
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-lock.txt pyinstaller==6.22.3 pyinstaller-hooks-contrib==2026.10
+          python -m pip install --no-deps --no-build-isolation -e .
+      - name: Read package version
+        id: meta
+        run: |
+          VERSION=$(python -c "import tomllib, pathlib; print(tomllib.loads(pathlib.Path('pyproject.toml').read_text(encoding='utf-8'))['project']['version'])")
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "archive_name=PhotoCoach-$VERSION-macos-arm64.dmg" >> "$GITHUB_OUTPUT"
+      - name: Run offline tests & wheel check
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          python -m pytest -q -rs --tb=short
+          python scripts/verify_wheel.py --output verification-runs/wheel
+      - name: Build and verify macOS Apple Silicon DMG
+        run: |
+          python scripts/build_macos.py --output dist/macos --verify
+      - uses: actions/upload-artifact@v4
+        with:
+          name: photocoach-macos-arm64
+          path: dist/macos/${{ steps.meta.outputs.archive_name }}
+          if-no-files-found: error
+          retention-days: 14
+
+  publish-release:
+    needs: [build-windows, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
+      VERSION: ${{ needs.build-windows.outputs.version }}
+      WIN_ARCHIVE: ${{ needs.build-windows.outputs.archive_name }}
+      MAC_ARCHIVE: ${{ needs.build-macos.outputs.archive_name }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Compute SHA256SUMS.txt and publish GitHub Release
+        run: |
+          set -euo pipefail
+          cd release-assets
+          ls -lh
+          sha256sum "$WIN_ARCHIVE" "$MAC_ARCHIVE" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          cat > RELEASE_NOTES.md <<EOF
+          # PhotoCoach ${VERSION}
+
+          Standalone desktop downloads for **Windows (AMD64 portable ZIP)** and **macOS (Apple Silicon arm64 DMG)**, built and smoke-tested on clean GitHub Actions runners.
+
+          ## Downloads
+          - **Windows 64-bit**: \`${WIN_ARCHIVE}\` — extract the full ZIP and run \`PhotoCoach/PhotoCoach.exe\` (keep \`_internal\` beside it).
+          - **macOS (Apple Silicon)**: \`${MAC_ARCHIVE}\` — open the DMG and drag \`PhotoCoach.app\` to \`Applications\`.
+            - *Unsigned / ad-hoc signed build*: if Gatekeeper blocks the first launch, right-click the app -> Open, or run \`xattr -cr /Applications/PhotoCoach.app\`.
+          - **Checksums**: \`SHA256SUMS.txt\`
+
+          ## Notes
+          - Source RAW files (\`.ARW\` / \`.NEF\`) stay strictly read-only.
+          - Python and image/UI libraries are bundled; Ollama and model weights are separate.
+          - On macOS, API keys remain session-only in memory (Windows uses Credential Manager).
+          - Commit: \`${GITHUB_SHA}\`
+          EOF
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "Release $RELEASE_TAG already exists; refusing to overwrite."
+            exit 1
+          fi
+          gh release create "$RELEASE_TAG" \
+            "$WIN_ARCHIVE" "$MAC_ARCHIVE" SHA256SUMS.txt \
+            --target "$GITHUB_SHA" \
+            --title "PhotoCoach ${VERSION} — Windows & macOS Desktop" \
+            --notes-file RELEASE_NOTES.md \
+            --latest
+          gh release download "$RELEASE_TAG" --dir verify-download --pattern "$WIN_ARCHIVE" --pattern "$MAC_ARCHIVE" --pattern SHA256SUMS.txt
+          cd verify-download
+          sha256sum -c SHA256SUMS.txt

@@ -31,7 +31,7 @@ def configure_appearance(app):
 
 
 STYLE = """
-QWidget { color:#f2f2f2; font-family:'Segoe UI','Microsoft YaHei'; font-size:13px; }
+QWidget { color:#f2f2f2; font-family:'Segoe UI','Microsoft YaHei','PingFang SC','SF Pro Text','Helvetica Neue',sans-serif; font-size:13px; }
 QMainWindow, #appBody { background:#242424; }
 QLabel { background:transparent; border:0; color:#f2f2f2; }
 QLabel#paramName { color:#f2f2f2; font-weight:500; }
