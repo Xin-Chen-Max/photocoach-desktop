@@ -441,7 +441,7 @@ def test_mcp_adversarial_jsonrpc_and_stdio_fuzzing(monkeypatch):
 
 
 def test_mcp_sanitizes_paths_hashes_secrets_and_nonfinite_values():
-    secret_path = Path(r"C:\Users\Sample User\Private Shoot\7C204108.ARW")
+    secret_path = Path(r"C:\Users\ExampleUser\Private Shoot\7C204108.ARW")
     secret_hash = "0123456789abcdef" * 4
     store = StateStore()
     state = store.activate(secret_path, secret_hash)
@@ -484,7 +484,7 @@ def test_mcp_sanitizes_paths_hashes_secrets_and_nonfinite_values():
     raw_out = out.getvalue()
 
     for forbidden in (
-        "Sample User",
+        "ExampleUser",
         "Private Shoot",
         "7C204108.ARW",
         "DSC_0001.NEF",
@@ -884,4 +884,205 @@ def test_mcp_server_evidence_and_roi_channel_clipping_grounding():
     for secret in ("alice", "PrivateSunset", "f" * 32):
         assert secret not in combined_blob
     assert store.current is state and store.current.revision == rev_before
+
+
+def test_mcp_inspect_photo_evidence_surfaces_curve_diagnostics_cleanly():
+    import json
+    from dataclasses import replace
+    from pathlib import Path
+    import numpy as np
+    from photocoach.coach import build_request
+    from photocoach.mcp_server import PhotoCoachMCPServer
+    from photocoach.state import StateStore
+
+    store = StateStore()
+    store.activate(Path(r"C:\Users\alice\PrivateCurveShot.arw"), "b" * 64)
+    st_id = store.current
+    assert st_id is not None
+    px = np.tile(np.linspace(12, 235, 64, dtype=np.uint8), (64, 1))[:, :, None].repeat(3, axis=2)
+
+    req_id = build_request(st_id, st_id, store.events, px, px, question="Inspect tone curve baseline.", source_size=(64, 64))
+    server = PhotoCoachMCPServer(state=st_id, request=req_id)
+    ev_id = json.loads(server.handle_request({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "inspect_photo_evidence", "arguments": {}},
+    })["result"]["content"][0]["text"])
+    assert ev_id["curve_diagnostics"]["status"] == "identity"
+
+    st_washed = replace(
+        st_id,
+        rgb_curve=((0.0, 0.14), (0.5, 0.52), (1.0, 1.0)),
+        contrast=0.25,
+    )
+    req_washed = build_request(st_washed, st_washed, store.events, px, px, question="Check lifted black floor.", source_size=(64, 64))
+    server.bind_session(st_washed, req_washed)
+    ev_washed = json.loads(server.handle_request({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "inspect_photo_evidence", "arguments": {}},
+    })["result"]["content"][0]["text"])
+    cd = ev_washed["curve_diagnostics"]
+    assert cd["status"] == "washed_black" and abs(cd["black_point_y"] - 0.14) < 1e-4
+
+    blob = json.dumps({"id": ev_id, "w": ev_washed})
+    for secret in ("alice", "PrivateCurveShot", "b" * 32):
+        assert secret not in blob
+    assert store.current is st_id and st_id.revision == 0
+
+
+def test_mcp_server_evidence_and_roi_shadow_crush_grounding():
+    """Verify read-only MCP inspect_photo_evidence & inspect_region_diagnostics expose shadow crush accurately."""
+    store, state, _req, engine, _full_lin = _make_synthetic_decoded_session(
+        source_path=Path("C:/private/bob/PrivateShadowShot_" + ("d" * 32) + ".ARW"),
+        photo_id="d" * 64,
+    )
+    after_px = np.full((192, 256, 3), 90, dtype=np.uint8)
+    after_px[48:96, 64:128] = [74, 34, 0]     # warm split-tone single-channel
+    after_px[100:148, 128:192] = [3, 4, 2]    # near-black collapse
+    after_px.setflags(write=False)
+    before_px = np.full((192, 256, 3), 90, dtype=np.uint8)
+    before_px.setflags(write=False)
+    req2 = build_request(state, state, store.events, before_px, after_px,
+                         question="Inspect warm split-tone and near-black shadow regions.", source_size=(256, 192))
+    server = PhotoCoachMCPServer(
+        state=state,
+        request=req2,
+        engine=engine,
+    )
+
+    ev = json.loads(server.handle_request({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "inspect_photo_evidence", "arguments": {}},
+    })["result"]["content"][0]["text"])
+    hc = ev["histogram_clipping"]
+    assert hc["shadow_crush_kind"] in ("single_channel_shadow", "near_black_crush")
+    assert hc["all_near_black_percent"] > 0.0
+
+    roi_warm = json.loads(server.handle_request({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "inspect_region_diagnostics", "arguments": {"box": [0.25, 0.25, 0.5, 0.5]}},
+    })["result"]["content"][0]["text"])
+    assert roi_warm["channel_clipping"]["shadow_crush_kind"] == "single_channel_shadow"
+    assert roi_warm["channel_clipping"]["shadow_chromatic_tone"] == "warm_split_tone"
+
+    roi_nb = json.loads(server.handle_request({
+        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": {"name": "inspect_region_diagnostics", "arguments": {"box": [0.5, 0.52, 0.75, 0.77]}},
+    })["result"]["content"][0]["text"])
+    assert roi_nb["channel_clipping"]["shadow_crush_kind"] == "near_black_crush"
+    assert roi_nb["channel_clipping"]["histogram_percent"]["black_percent"] == 0.0
+    assert roi_nb["channel_clipping"]["histogram_percent"]["all_near_black_percent"] > 90.0
+
+    blob = json.dumps({"ev": ev, "w": roi_warm, "nb": roi_nb})
+    for secret in ("bob", "PrivateShadowShot", "d" * 32):
+        assert secret not in blob
+    assert store.current.revision == 0
+
+
+def test_mcp_server_evidence_and_roi_color_balance_grounding():
+    """Verify read-only MCP inspect_photo_evidence & inspect_region_diagnostics surface color_balance & skin/cast stats."""
+    store, state, _req, engine, _full_lin = _make_synthetic_decoded_session(
+        source_path=Path("C:/private/carol/PrivatePortrait_" + ("k" * 32) + ".ARW"),
+        photo_id="k" * 64,
+    )
+    after_px = np.full((192, 256, 3), 120, dtype=np.uint8)
+    after_px[48:112, 64:128] = [218, 164, 135]   # skin-band ROI
+    after_px[112:168, 136:212] = [104, 138, 128]  # green/teal-tinted neutral ROI
+    after_px.setflags(write=False)
+    before_px = np.full((192, 256, 3), 120, dtype=np.uint8)
+    before_px[48:112, 64:128] = [218, 164, 135]
+    before_px.setflags(write=False)
+    req2 = build_request(state, state, store.events, before_px, after_px,
+                         question="Inspect skin tones and green cast region.", source_size=(256, 192))
+    server = PhotoCoachMCPServer(state=state, request=req2, engine=engine)
+
+    ev = json.loads(server.handle_request({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "inspect_photo_evidence", "arguments": {}},
+    })["result"]["content"][0]["text"])
+    assert "color_balance" in ev and "before_color_balance" not in ev
+    assert ev["color_balance"]["skin_tone"]["available"] is True
+
+    roi_skin = json.loads(server.handle_request({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "inspect_region_diagnostics", "arguments": {"box": [0.25, 0.25, 0.5, 0.58]}},
+    })["result"]["content"][0]["text"])
+    assert roi_skin["color_balance"]["skin_tone"]["available"] is True
+    assert roi_skin["before_delta"]["skin_shift_ab"] >= 0.0
+
+    roi_cast = json.loads(server.handle_request({
+        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": {"name": "inspect_region_diagnostics", "arguments": {"box": [0.53, 0.58, 0.83, 0.87]}},
+    })["result"]["content"][0]["text"])
+    assert roi_cast["color_balance"]["zones"]["midtones"]["cast"] in ("green_cast", "teal_cyan")
+
+    blob = json.dumps({"ev": ev, "s": roi_skin, "c": roi_cast})
+    for secret in ("carol", "PrivatePortrait", "k" * 32):
+        assert secret not in blob
+    assert store.current.revision == 0
+
+
+def test_mcp_inspect_evidence_and_roi_expose_mask_stack_without_paths():
+    from photocoach.adjustments import render_edit
+    from photocoach.gradients import RadialGradient, RenderGeometry
+    from photocoach.imaging import quantize_srgb
+
+    def _render_spatial(lin: np.ndarray, ev) -> np.ndarray:
+        h, w = lin.shape[:2]
+        geom = RenderGeometry.full((w, h), ev.composition, (w, h), ev.lens_corrections.distortion)
+        return quantize_srgb(render_edit(lin, ev, geometry=geom))
+
+    store = StateStore()
+    base_state = store.activate(
+        Path(r"C:\Users\dan\PrivateMask\studio_" + ("q" * 32) + ".ARW"),
+        "q" * 64,
+        base_rendering="natural_v1",
+    )
+    lin = np.full((140, 210, 3), (0.018, 0.020, 0.024), dtype=np.float32)
+    lin[42:98, 76:134] = (0.17, 0.145, 0.125)
+    before_px = _render_spatial(lin, base_state.values)
+    before_px.setflags(write=False)
+
+    m1 = RadialGradient(
+        id="iso_key", name="Subject Key", start=(0.30, 0.22), end=(0.70, 0.78),
+        exposure_ev=0.55, feather=0.80, luma_min=0.28, luma_max=1.0, luma_feather=0.06, edge_aware=True,
+    )
+    m2 = RadialGradient(
+        id="inv_bg", name="Backdrop Falloff", start=(0.24, 0.16), end=(0.76, 0.84),
+        exposure_ev=-0.25, inverted=True, feather=0.85,
+    )
+    store.set_parameter("local_gradients", (m1, m2))
+    masked_state = store.current
+    after_px = _render_spatial(lin, masked_state.values)
+    after_px.setflags(write=False)
+    req = build_request(
+        masked_state, base_state, store.events, before_px, after_px,
+        roi=(0.30, 0.22, 0.70, 0.78),
+        question="Verify local mask isolation and stack safety.",
+        source_size=(210, 140),
+    )
+    server = PhotoCoachMCPServer(state=masked_state, request=req, engine=None)
+
+    ev = json.loads(server.handle_request({
+        "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+        "params": {"name": "inspect_photo_evidence", "arguments": {}},
+    })["result"]["content"][0]["text"])
+    assert ev["mask_stack"]["mask_stack_kind"] == "isolated_stack"
+    assert ev["mask_stack"]["active_mask_count"] == 2
+    assert ev["roi_mask_stack"]["active_mask_count_in_roi"] >= 1
+
+    roi_diag = json.loads(server.handle_request({
+        "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+        "params": {"name": "inspect_region_diagnostics", "arguments": {"box": [0.30, 0.22, 0.70, 0.78]}},
+    })["result"]["content"][0]["text"])
+    assert roi_diag["mask_stack"]["mask_stack_kind"] == "isolated_stack"
+    assert roi_diag["mask_stack"]["roi_stack"]["active_mask_count_in_roi"] >= 1
+
+    blob = json.dumps({"ev": ev, "roi": roi_diag})
+    for secret in ("dan", "PrivateMask", "q" * 32):
+        assert secret not in blob
+    assert store.current.revision == masked_state.revision
+
+
+
+
 

@@ -132,7 +132,7 @@ def render_region(linear: np.ndarray, values: EditValues, request: DetailRequest
                                                  p_left - c_left : p_right - c_left]
                     else:
                         geo_out = scratch.get("rr_geo", (ph, pw, 3), np.float32) if (need_geo_out and use_default_geo) else None
-                        geo_kw = {"out": geo_out} if geo_out is not None else {}
+                        geo_kw = {"out": geo_out, "workers": parallel, "cancel": cancel} if use_default_geo else {}
                         region = sample_composition(linear, values.composition,
                                                     rect=(p_left, p_top, p_right, p_bottom),
                                                     scratch=scratch, distortion=values.lens_corrections.distortion,
@@ -149,6 +149,7 @@ def render_region(linear: np.ndarray, values: EditValues, request: DetailRequest
                         geometry=geo, source_linear=linear,
                         valid_rect=(v_x0, v_y0, v_x0 + width, v_y0 + count),
                         out=scratch.get("rr_out", (count, width, 3), np.float32),
+                        workers=parallel,
                     )
                 else:
                     padded = render_edit(
@@ -165,7 +166,7 @@ def render_region(linear: np.ndarray, values: EditValues, request: DetailRequest
                                                  left - c_left : right - c_left]
                     else:
                         geo_out = scratch.get("rr_geo", (count, width, 3), np.float32) if (need_geo_out and use_default_geo) else None
-                        geo_kw = {"out": geo_out} if geo_out is not None else {}
+                        geo_kw = {"out": geo_out, "workers": parallel, "cancel": cancel} if use_default_geo else {}
                         region = sample_composition(linear, values.composition,
                                                     rect=(left, top+offset, right, top+offset+count),
                                                     scratch=scratch, distortion=values.lens_corrections.distortion,
@@ -180,6 +181,7 @@ def render_region(linear: np.ndarray, values: EditValues, request: DetailRequest
                         region, values, cancel=cancel, timer=timer, scratch=scratch,
                         geometry=geo, source_linear=linear,
                         out=scratch.get("rr_out", (count, width, 3), np.float32),
+                        workers=parallel,
                     )
                 else:
                     rendered = render_edit(

@@ -3,12 +3,14 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass
+from pathlib import Path
 import math
 import numpy as np
 from PySide6.QtCore import Qt, Signal, QRectF, QPointF, QEvent
 from PySide6.QtGui import QImage, QColorSpace, QPainter, QColor, QPen, QFontMetrics
 from PySide6.QtWidgets import (
     QWidget, QApplication, QGridLayout, QLineEdit, QPlainTextEdit, QTextEdit, QAbstractSpinBox,
+    QVBoxLayout, QHBoxLayout, QFrame, QLabel, QPushButton,
 )
 
 from .coach import MIN_COACH_ROI_SPAN, validate_coach_roi
@@ -82,7 +84,7 @@ class PhotoToolbar(QWidget):
         self.parts = (navigation, comparison, status)
         self.grid = QGridLayout(self)
         self.grid.setContentsMargins(0, 0, 0, 0)
-        self.grid.setHorizontalSpacing(8)
+        self.grid.setHorizontalSpacing(5)
         self.two_rows = None
         self._arrange()
 
@@ -130,6 +132,9 @@ class PhotoToolbar(QWidget):
         self._arrange()
 
 
+DEFAULT_EMPTY_MESSAGE = "Open a Sony .ARW or Nikon .NEF to begin"
+
+
 class ImageView(QWidget):
     viewChanged = Signal()
     statusChanged = Signal()
@@ -140,12 +145,16 @@ class ImageView(QWidget):
     hoverSampleChanged = Signal(object)
     coachRoiChanged = Signal(object)
     coachRoiModeChanged = Signal(bool)
+    openRawRequested = Signal()
+    openProjectRequested = Signal()
+    fileDropped = Signal(object)
 
     def __init__(self):
         super().__init__()
         self.setMinimumSize(400, 260)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setMouseTracking(True)
+        self.setAcceptDrops(True)
         self.full_size = (0, 0)
         self.source_size = (0, 0)
         self.composition = Composition()
@@ -180,7 +189,7 @@ class ImageView(QWidget):
         self._compare_layer_epoch = 0
         self._compare_layers_stale = False
         self._compare_detail_generation: int | None = None
-        self._message = "Open a Sony .ARW or Nikon .NEF to begin"
+        self._message = DEFAULT_EMPTY_MESSAGE
         self._space = False
         self._drag = None
         self.picking_neutral = False
@@ -202,6 +211,164 @@ class ImageView(QWidget):
         self._observing_keys = False
         self._hover_pos: QPointF | None = None
         self._hover_sample: LoupeSample | None = None
+        self._build_empty_drop_card()
+        self._sync_empty_hero()
+
+    def _build_empty_drop_card(self) -> None:
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(24, 24, 24, 24)
+        outer.addStretch(1)
+        center_row = QHBoxLayout()
+        center_row.addStretch(1)
+
+        card = self.empty_drop_card = QFrame(self)
+        card.setObjectName("emptyDropCard")
+        card.setProperty("dragActive", False)
+        card.setMinimumWidth(360)
+        card.setMaximumWidth(520)
+        card_layout = QVBoxLayout(card)
+        card_layout.setContentsMargins(28, 26, 28, 24)
+        card_layout.setSpacing(14)
+
+        self.empty_title_label = QLabel("Drop a RAW photo here or click Open")
+        self.empty_title_label.setObjectName("emptyDropTitle")
+        self.empty_title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_title_label.setWordWrap(True)
+        card_layout.addWidget(self.empty_title_label)
+
+        self.empty_subtitle_label = QLabel(
+            "Start non-destructive RAW editing with live histogram, comparison tools, and optional AI coaching."
+        )
+        self.empty_subtitle_label.setObjectName("emptyDropSubtitle")
+        self.empty_subtitle_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_subtitle_label.setWordWrap(True)
+        card_layout.addWidget(self.empty_subtitle_label)
+
+        button_row = QHBoxLayout()
+        button_row.setSpacing(10)
+        button_row.addStretch(1)
+        self.empty_open_raw_button = QPushButton("Open RAW photo… (Ctrl+O)")
+        self.empty_open_raw_button.setObjectName("primaryAction")
+        self.empty_open_raw_button.setMinimumHeight(36)
+        self.empty_open_raw_button.setAccessibleName("Open RAW photo")
+        self.empty_open_raw_button.setToolTip("Open a Sony .ARW or Nikon .NEF RAW file (read-only).")
+        self.empty_open_raw_button.clicked.connect(self.openRawRequested.emit)
+        button_row.addWidget(self.empty_open_raw_button)
+        self.empty_open_project_button = QPushButton("Open project…")
+        self.empty_open_project_button.setMinimumHeight(36)
+        self.empty_open_project_button.setAccessibleName("Open PhotoCoach project")
+        self.empty_open_project_button.setToolTip("Reopen a saved .photocoach project with full edit history.")
+        self.empty_open_project_button.clicked.connect(self.openProjectRequested.emit)
+        button_row.addWidget(self.empty_open_project_button)
+        button_row.addStretch(1)
+        card_layout.addLayout(button_row)
+
+        formats_row = QHBoxLayout()
+        formats_row.setSpacing(8)
+        formats_row.addStretch(1)
+        self.empty_formats_label = QLabel("Supported formats:")
+        self.empty_formats_label.setProperty("secondary", True)
+        formats_row.addWidget(self.empty_formats_label)
+        self.empty_format_badges: list[QLabel] = []
+        for badge_text in ("Sony .ARW", "Nikon .NEF", ".photocoach"):
+            badge = QLabel(badge_text)
+            badge.setProperty("formatBadge", True)
+            badge.setTextFormat(Qt.TextFormat.PlainText)
+            formats_row.addWidget(badge)
+            self.empty_format_badges.append(badge)
+        formats_row.addStretch(1)
+        card_layout.addLayout(formats_row)
+
+        self.empty_readonly_label = QLabel(
+            "Originals stay strictly read-only — PhotoCoach never modifies or overwrites your RAW files."
+        )
+        self.empty_readonly_label.setObjectName("emptyReadOnlyNote")
+        self.empty_readonly_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_readonly_label.setWordWrap(True)
+        card_layout.addWidget(self.empty_readonly_label)
+
+        center_row.addWidget(card)
+        center_row.addStretch(1)
+        outer.addLayout(center_row)
+        outer.addStretch(1)
+
+    def _set_drag_active(self, active: bool) -> None:
+        if bool(self.empty_drop_card.property("dragActive")) == bool(active):
+            return
+        self.empty_drop_card.setProperty("dragActive", bool(active))
+        self.empty_drop_card.style().unpolish(self.empty_drop_card)
+        self.empty_drop_card.style().polish(self.empty_drop_card)
+        self.empty_drop_card.update()
+
+    def _sync_empty_hero(self) -> None:
+        if hasattr(self, "empty_drop_card"):
+            self.empty_drop_card.setVisible(self._message == DEFAULT_EMPTY_MESSAGE)
+
+    def set_language(self, lang: str) -> None:
+        zh = str(lang).lower().startswith("zh")
+        self.empty_title_label.setText(
+            "拖入 RAW 照片，或点击打开" if zh else "Drop a RAW photo here or click Open"
+        )
+        self.empty_subtitle_label.setText(
+            "开启无损 RAW 调色，实时查看直方图与前后对比，并可随时使用 AI 教练。"
+            if zh
+            else "Start non-destructive RAW editing with live histogram, comparison tools, and optional AI coaching."
+        )
+        self.empty_open_raw_button.setText(
+            "打开 RAW 照片… (Ctrl+O)" if zh else "Open RAW photo… (Ctrl+O)"
+        )
+        self.empty_open_raw_button.setAccessibleName("打开 RAW 照片" if zh else "Open RAW photo")
+        self.empty_open_raw_button.setToolTip(
+            "打开只读的 Sony .ARW 或 Nikon .NEF 原始照片。"
+            if zh
+            else "Open a Sony .ARW or Nikon .NEF RAW file (read-only)."
+        )
+        self.empty_open_project_button.setText("打开工程…" if zh else "Open project…")
+        self.empty_open_project_button.setAccessibleName("打开工程文件" if zh else "Open PhotoCoach project")
+        self.empty_open_project_button.setToolTip(
+            "重新打开已保存的 .photocoach 工程及完整编辑历史。"
+            if zh
+            else "Reopen a saved .photocoach project with full edit history."
+        )
+        self.empty_formats_label.setText("支持格式：" if zh else "Supported formats:")
+        self.empty_readonly_label.setText(
+            "原始 RAW 严格只读 — PhotoCoach 绝不会修改或覆盖您的原始照片。"
+            if zh
+            else "Originals stay strictly read-only — PhotoCoach never modifies or overwrites your RAW files."
+        )
+
+    @staticmethod
+    def _first_dropped_path(event) -> Path | None:
+        mime = event.mimeData()
+        if mime is None or not mime.hasUrls():
+            return None
+        for url in mime.urls():
+            if url.isLocalFile():
+                local = url.toLocalFile()
+                if local:
+                    return Path(local)
+        return None
+
+    def dragEnterEvent(self, event) -> None:
+        path = self._first_dropped_path(event)
+        if path is not None:
+            self._set_drag_active(True)
+            event.acceptProposedAction()
+            return
+        super().dragEnterEvent(event)
+
+    def dragLeaveEvent(self, event) -> None:
+        self._set_drag_active(False)
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event) -> None:
+        self._set_drag_active(False)
+        path = self._first_dropped_path(event)
+        if path is not None:
+            event.acceptProposedAction()
+            self.fileDropped.emit(path)
+            return
+        super().dropEvent(event)
 
     @property
     def hover_sample(self) -> LoupeSample | None:
@@ -406,6 +573,7 @@ class ImageView(QWidget):
         self._message = text
         if self._message:
             self._clear_hover_sample()
+        self._sync_empty_hero()
         self.update()
 
     def set_comparison_labels(self, before: str, after: str, loading: str = "") -> None:
@@ -891,6 +1059,7 @@ class ImageView(QWidget):
         self.clear_comparison_buffers()
         self.quick_current = False
         self._message = ""
+        self._sync_empty_hero()
         self.fit_mode = True
         self._changed()
 
@@ -913,6 +1082,7 @@ class ImageView(QWidget):
             self._channel_clip_cache.clear()
             self.clear_comparison_buffers()
             self._message = "Updating composition…"
+            self._sync_empty_hero()
         else:
             self._detail_layers_stale = True
             self.invalidate_comparison_buffers()
@@ -931,6 +1101,7 @@ class ImageView(QWidget):
         self._edit_epoch += 1
         self._layer_epoch = self._edit_epoch
         self._message = ""
+        self._sync_empty_hero()
         if not all(self.full_size):
             self.configure_photo((pixels.shape[1], pixels.shape[0]))
             self._quick = display_image(pixels)
@@ -946,6 +1117,7 @@ class ImageView(QWidget):
         image = display_image(pixels)
         self._detail = image
         self._message = ""
+        self._sync_empty_hero()
         self._detail_temporary = False
         self.clear_overlay()
         self._detail_rect = request.rect
@@ -964,6 +1136,7 @@ class ImageView(QWidget):
         image = display_image(pixels)
         self._detail = image
         self._message = ""
+        self._sync_empty_hero()
         self._detail_temporary = True
         self.clear_overlay()
         self._detail_rect = request.rect
@@ -1357,29 +1530,14 @@ class ImageView(QWidget):
         painter.fillRect(self.rect(), QColor("#1e1e1e"))
         w, h = self.width(), self.height()
         if self._message:
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            cw, ch = min(380, max(220, w - 40)), (104 if self._message == "Open a Sony .ARW or Nikon .NEF to begin" else 54)
-            card = QRectF((w - cw) / 2, (h - ch) / 2, cw, ch)
-            painter.setPen(QColor("#383838"))
-            painter.setBrush(QColor("#252525"))
-            painter.drawRoundedRect(card, 6, 6)
-            if self._message == "Open a Sony .ARW or Nikon .NEF to begin":
-                font = painter.font()
-                font.setPixelSize(14)
-                font.setBold(True)
-                painter.setFont(font)
-                painter.setPen(QColor("#e4e4e4"))
-                painter.drawText(QRectF(card.left() + 16, card.top() + 18, cw - 32, 24),
-                                 Qt.AlignmentFlag.AlignCenter, self._message)
-                font.setPixelSize(12)
-                font.setBold(False)
-                painter.setFont(font)
-                painter.setPen(QColor("#9e9e9e"))
-                painter.drawText(QRectF(card.left() + 16, card.top() + 46, cw - 32, 42),
-                                 Qt.AlignmentFlag.AlignCenter,
-                                 "Click Open (Ctrl+O) or Open project…\nOriginals remain strictly read-only.")
-            else:
-                painter.setPen(QColor("#cccccc"))
+            if not (hasattr(self, "empty_drop_card") and self.empty_drop_card.isVisible()):
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                cw, ch = min(380, max(220, w - 40)), 54
+                card = QRectF((w - cw) / 2, (h - ch) / 2, cw, ch)
+                painter.setPen(QColor("#444444"))
+                painter.setBrush(QColor("#252525"))
+                painter.drawRoundedRect(card, 6, 6)
+                painter.setPen(QColor("#ececec"))
                 painter.drawText(card, Qt.AlignmentFlag.AlignCenter, self._message)
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
             painter.setBrush(Qt.BrushStyle.NoBrush)

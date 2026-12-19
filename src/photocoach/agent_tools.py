@@ -13,13 +13,14 @@ from PIL import Image, ImageDraw
 from .coach import CoachRequest, nearest_grid_region, validate_coach_roi
 from .coach_actions import (ACTION_SCHEMA, CoachActionValueError, MaskCapacityError, analyze_scene_lighting,
                             build_overhead_spotlight_actions, resolve_actions)
-from .coach_agent import (PLAN_SCHEMA, REGIONS, AgentPlan, AgentReport,
-                          TrialCandidate, TrialLedger,
+from .coach_agent import (PLAN_SCHEMA, REGIONS, AgentPlan,
+                          AgentReport, TrialCandidate, TrialLedger,
                           _aligned, _pixels, _region, _roi_pixel_bounds,
-                          build_reflexion_prompt_summary,
+                          analyze_rgb_curve, build_reflexion_prompt_summary,
                           evaluate_trial_candidate, histogram_clipping_telemetry,
-                          measure_channel_clipping, parse_plan,
-                          score_trial_candidate)
+                          measure_channel_clipping, measure_color_balance_shift,
+                          measure_local_mask_stack,
+                          parse_plan, score_trial_candidate)
 from .color_mixer import COLOR_KEYS
 from .gradients import BrushMask, LinearGradient, RadialGradient
 from .imaging import RawOptions
@@ -33,7 +34,7 @@ from .presets import (
     validate_presets,
 )
 from .snapshots import MAX_SNAPSHOTS, EditSnapshot, validate_snapshots
-from .state import IDENTITY_CURVE, EditState, EditValues
+from .state import IDENTITY_CURVE, EditState, EditValues, validate_curve
 from .telemetry import forbidden_trace_literals, sanitize_trace_value
 
 
@@ -286,6 +287,34 @@ def _measure_patch_color(
     }
 
 
+def analyze_curve_diagnostics(
+    points: Any,
+    *,
+    contrast: float = 0.0,
+    goal: str = "",
+    question: str = "",
+    pixels: np.ndarray | None = None,
+    baseline_points: Any | None = None,
+    baseline_contrast: float = 0.0,
+) -> dict[str, Any]:
+    """Measure RGB curve geometry, endpoint lift/crush, midtone slope, and optional baseline delta."""
+    diag = analyze_rgb_curve(points, contrast=contrast, goal=goal, question=question, pixels=pixels)
+    if baseline_points is not None:
+        base_diag = analyze_rgb_curve(baseline_points, contrast=baseline_contrast, goal=goal, question=question)
+        diag["before_delta"] = {
+            "curve_changed": validate_curve(points) != validate_curve(baseline_points),
+            "baseline_status": base_diag["status"],
+            "status_changed": diag["status"] != base_diag["status"],
+            "black_point_y_delta": round(diag["black_point_y"] - base_diag["black_point_y"], 4),
+            "white_point_y_delta": round(diag["white_point_y"] - base_diag["white_point_y"], 4),
+            "midtone_max_slope_delta": round(diag["midtone_max_slope"] - base_diag["midtone_max_slope"], 4),
+            "effective_midtone_slope_delta": round(
+                diag["effective_midtone_slope"] - base_diag["effective_midtone_slope"], 4
+            ),
+        }
+    return diag
+
+
 def analyze_color_zones(pixels: np.ndarray, region: str = "whole") -> dict[str, Any]:
     """Compute 8-band hue distribution and approximate CIELAB stats on SDR sRGB pixels."""
     if region not in REGIONS:
@@ -305,6 +334,17 @@ def analyze_region_diagnostics(
     *,
     before_pixels: np.ndarray | None = None,
     geometry_aligned: bool = True,
+    color_grading: Any = None,
+    before_color_grading: Any = None,
+    raw_options: Any = None,
+    before_raw_options: Any = None,
+    local_gradients: Any = (),
+    composition: Any = None,
+    distortion: float = 0.0,
+    source_size: tuple[int, int] | None = None,
+    global_exposure_ev: float = 0.0,
+    goal: str = "",
+    question: str = "",
 ) -> dict[str, Any]:
     """Measure local luminance quantiles, per-channel clipping, backdrop delta, halo risk, and mask anchors."""
     _pixels(pixels)
@@ -362,14 +402,28 @@ def analyze_region_diagnostics(
     channel_clipping["single_channel_ceiling_fraction"] = round(clip_stats["single_channel_ceiling_fraction"], 4)
     channel_clipping["dual_channel_ceiling_fraction"] = round(clip_stats["dual_channel_ceiling_fraction"], 4)
     channel_clipping["display_floor_fraction"] = round(display_floor, 4)
+    channel_clipping["all_channels_floor_fraction"] = round(clip_stats["all_channels_floor_fraction"], 4)
+    channel_clipping["single_channel_floor_fraction"] = round(clip_stats["single_channel_floor_fraction"], 4)
+    channel_clipping["dual_channel_floor_fraction"] = round(clip_stats["dual_channel_floor_fraction"], 4)
     channel_clipping["any_channel_floor_fraction"] = round(clip_stats["any_channel_floor_fraction"], 4)
+    channel_clipping["all_channels_near_floor_fraction"] = round(clip_stats["all_channels_near_floor_fraction"], 4)
+    channel_clipping["near_black_only_fraction"] = round(clip_stats["near_black_only_fraction"], 4)
+    channel_clipping["any_channel_near_floor_fraction"] = round(clip_stats["any_channel_near_floor_fraction"], 4)
     channel_clipping["highlight_clip_kind"] = clip_stats["highlight_clip_kind"]
     channel_clipping["clipped_channels"] = list(clip_stats["clipped_channels"])
     channel_clipping["surviving_texture_channels"] = list(clip_stats["surviving_texture_channels"])
+    channel_clipping["shadow_crush_kind"] = clip_stats["shadow_crush_kind"]
+    channel_clipping["shadow_chromatic_tone"] = clip_stats["shadow_chromatic_tone"]
+    channel_clipping["crushed_shadow_channels"] = list(clip_stats["crushed_shadow_channels"])
+    channel_clipping["surviving_shadow_channels"] = list(clip_stats["surviving_shadow_channels"])
     channel_clipping["histogram_percent"] = {
         "white_percent": hist_pct["white_percent"],
         "all_white_percent": hist_pct["all_white_percent"],
         "black_percent": hist_pct["black_percent"],
+        "any_channel_black_percent": hist_pct["any_channel_black_percent"],
+        "single_channel_black_percent": hist_pct["single_channel_black_percent"],
+        "dual_channel_black_percent": hist_pct["dual_channel_black_percent"],
+        "all_near_black_percent": hist_pct["all_near_black_percent"],
         "channel_white_percent": hist_pct["channel_white_percent"],
         "channel_near_white_percent": hist_pct["channel_near_white_percent"],
         "channel_black_percent": hist_pct["channel_black_percent"],
@@ -467,6 +521,21 @@ def analyze_region_diagnostics(
         }
 
     color_stats = _measure_patch_color(patch_u8, srgb=patch_srgb, lin=patch_lin)
+    aligned_before_patch = (
+        before_pixels[y0:y1, x0:x1]
+        if before_pixels is not None and geometry_aligned and before_pixels.shape == pixels.shape
+        else None
+    )
+    color_balance = measure_color_balance_shift(
+        patch_u8,
+        before_pixels=aligned_before_patch,
+        color_grading=color_grading,
+        before_color_grading=before_color_grading,
+        raw_options=raw_options,
+        before_raw_options=before_raw_options,
+        goal=goal,
+        question=question,
+    )
     hue_bands = color_stats["hue_bands"]
     dominant_bands = [
         {"band": band_name, "fraction": info["fraction"], "mean_saturation": info["mean_saturation"]}
@@ -518,6 +587,13 @@ def analyze_region_diagnostics(
         "halo_risk": halo_risk,
         "lab_mean": color_stats["lab_mean"],
         "neutral_fraction": color_stats["neutral_fraction"],
+        "color_balance": {
+            "color_balance_kind": color_balance["color_balance_kind"],
+            "dominant_cast": color_balance["dominant_cast"],
+            "zones": color_balance["zones"],
+            "neutral_gray": color_balance["neutral_gray"],
+            "skin_tone": color_balance["skin_tone"],
+        },
         "dominant_hue_bands": dominant_bands,
         "hue_bands": hue_bands,
         "mask_anchors": {
@@ -531,6 +607,27 @@ def analyze_region_diagnostics(
         },
         "note": "Reduced SDR sRGB preview local measurements and mask anchor estimates; not RAW sensor headroom or semantic segmentation.",
     }
+    if any(getattr(g, "active", False) for g in (local_gradients or ())):
+        ms_diag = measure_local_mask_stack(
+            pixels,
+            local_gradients,
+            composition=composition,
+            distortion=distortion,
+            source_size=source_size,
+            global_exposure_ev=global_exposure_ev,
+            roi=roi,
+        )
+        result["mask_stack"] = {
+            "mask_stack_kind": ms_diag["mask_stack_kind"],
+            "active_mask_count": ms_diag["active_mask_count"],
+            "isolated_mask_count": ms_diag["isolated_mask_count"],
+            "overlap_fraction": ms_diag["overlap_fraction"],
+            "peak_positive_ev": ms_diag["peak_positive_ev"],
+            "peak_negative_ev": ms_diag["peak_negative_ev"],
+            "peak_overlap_positive_ev": ms_diag["peak_overlap_positive_ev"],
+            "peak_combined_ev": ms_diag["peak_combined_ev"],
+            "roi_stack": ms_diag.get("roi_stack"),
+        }
     if before_pixels is not None and geometry_aligned and before_pixels.shape == pixels.shape:
         b_patch = before_pixels[y0:y1, x0:x1]
         b_srgb = b_patch.astype(np.float32) / 255.0
@@ -548,6 +645,19 @@ def analyze_region_diagnostics(
             "dual_channel_ceiling_delta": round(clip_stats["dual_channel_ceiling_fraction"] - b_clip["dual_channel_ceiling_fraction"], 4),
             "single_channel_ceiling_delta": round(clip_stats["single_channel_ceiling_fraction"] - b_clip["single_channel_ceiling_fraction"], 4),
             "display_floor_delta": round(display_floor - b_floor, 4),
+            "all_channels_floor_delta": round(clip_stats["all_channels_floor_fraction"] - b_clip["all_channels_floor_fraction"], 4),
+            "dual_channel_floor_delta": round(clip_stats["dual_channel_floor_fraction"] - b_clip["dual_channel_floor_fraction"], 4),
+            "single_channel_floor_delta": round(clip_stats["single_channel_floor_fraction"] - b_clip["single_channel_floor_fraction"], 4),
+            "all_channels_near_floor_delta": round(
+                clip_stats["all_channels_near_floor_fraction"] - b_clip["all_channels_near_floor_fraction"], 4
+            ),
+            "neutral_shift_ab": color_balance["neutral_gray"].get("shift_ab", 0.0),
+            "neutral_delta_a": color_balance["neutral_gray"].get("delta_a", 0.0),
+            "neutral_delta_b": color_balance["neutral_gray"].get("delta_b", 0.0),
+            "skin_shift_ab": color_balance["skin_tone"].get("shift_ab", 0.0),
+            "skin_delta_a": color_balance["skin_tone"].get("delta_a", 0.0),
+            "skin_delta_b": color_balance["skin_tone"].get("delta_b", 0.0),
+            "midtone_shift_ab": color_balance["zones"]["midtones"].get("shift_ab", 0.0),
         }
     return result
 
@@ -662,6 +772,17 @@ def _handle_inspect_region_diagnostics(args: dict[str, Any], ctx: ToolContext) -
         roi,
         before_pixels=ctx.request.before_preview,
         geometry_aligned=_aligned(before_ev, curr_ev),
+        color_grading=curr_ev.color_grading,
+        before_color_grading=before_ev.color_grading,
+        raw_options=curr_ev.raw_options,
+        before_raw_options=before_ev.raw_options,
+        local_gradients=curr_ev.local_gradients,
+        composition=curr_ev.composition,
+        distortion=curr_ev.lens_corrections.distortion,
+        source_size=ctx.request.source_size,
+        global_exposure_ev=curr_ev.exposure_ev,
+        goal=ctx.request.goal,
+        question=getattr(ctx.request, "question", ""),
     )
     diag["source"] = source_kind
     images: tuple[ToolImage, ...] = ()
@@ -1441,6 +1562,14 @@ def _handle_propose_trial(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         "action_label": actions[0].label if actions else "",
         "reflexion": reflexion,
     }
+    if isinstance(metrics_delta.get("curve_grounding"), dict):
+        record["curve_grounding"] = metrics_delta["curve_grounding"]
+    if isinstance(metrics_delta.get("shadow_grounding"), dict):
+        record["shadow_grounding"] = metrics_delta["shadow_grounding"]
+    if isinstance(metrics_delta.get("color_balance_grounding"), dict):
+        record["color_balance_grounding"] = metrics_delta["color_balance_grounding"]
+    if isinstance(metrics_delta.get("mask_stack_grounding"), dict):
+        record["mask_stack_grounding"] = metrics_delta["mask_stack_grounding"]
     if mask_coercions:
         record["mask_coercions"] = list(mask_coercions)
         record["coerced_actions"] = coerced_actions
@@ -1585,10 +1714,11 @@ def build_default_tool_registry(*, include_trial: bool = True) -> ToolRegistry:
         description=(
             "Measure quantitative local metrics on a normalized [left, top, right, bottom] ROI "
             "(defaults to the user's canvas selected_region when box is omitted): linear & perceptual "
-            "luminance quantiles (p05/p50/p95), per-channel R/G/B vs all-channel neutral clipping "
-            "(distinguishing single-channel saturation with surviving texture from neutral blowout), "
-            "edge contrast, surrounding backdrop contrast delta & halo risk, dominant hue bands, and "
-            "recommended local mask luma_min/luma_max/edge_aware anchors."
+            "luminance quantiles (p05/p50/p95), per-channel R/G/B vs all-channel neutral clipping and "
+            "shadow near-black/floor crush (distinguishing single-channel highlight saturation or deep "
+            "blue-hour/warm split-tone shadows with surviving channels from all-channel blowout or blocked blacks), "
+            "edge contrast, surrounding backdrop contrast delta & halo risk, 3-zone color balance / neutral-gray / "
+            "skin-band cast diagnostics, local mask stack overlap/isolation, dominant hue bands, and recommended local mask luma_min/luma_max/edge_aware anchors."
         ),
         parameters={
             "type": "object",
@@ -1700,8 +1830,10 @@ def build_default_tool_registry(*, include_trial: bool = True) -> ToolRegistry:
             name="propose_and_preview_trial",
             description=(
                 "Run a non-mutating sandbox trial render of up to 18 coordinated adjustments with explicit "
-                "verification checks. Returns measured deltas and the actual rendered trial preview image "
-                "for visual self-critique before finalizing."
+                "verification checks (measuring luminance deltas, per-channel vs neutral clipping, per-channel "
+                "vs near-black shadow crush, 3-way color grading & neutral/skin balance shift, local mask stack overfill/bleed/isolation, "
+                "and RGB curve monotonicity/endpoint/midtone-slope grounding). "
+                "Returns measured deltas and the actual rendered trial preview image for visual self-critique before finalizing."
             ),
             parameters={
                 "type": "object",

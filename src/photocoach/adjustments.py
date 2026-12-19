@@ -204,19 +204,23 @@ def render_photo(linear, values, *, source_size=None, max_edge=None, cancel=None
                      linear.shape[0]/source_size[1])
         target = (max(1, round(size[0]*factor)), max(1, round(size[1]*factor)))
         with timed(timer, "geometry"):
+            geo_kw = {"workers": resolved_workers, "cancel": cancel} if sample_composition is _DEFAULT_SAMPLE_COMPOSITION else {}
             sampled = sample_composition(linear, values.composition, source_size=source_size,
-                                         target_size=target, scratch=scratch, distortion=values.lens_corrections.distortion)
+                                         target_size=target, scratch=scratch, distortion=values.lens_corrections.distortion,
+                                         **geo_kw)
+        edit_kw = {"workers": resolved_workers} if render_edit is _DEFAULT_RENDER_EDIT else {}
         return render_edit(sampled, values, cancel=cancel, timer=timer, scratch=scratch,
                            geometry=RenderGeometry.full(source_size,values.composition,target,values.lens_corrections.distortion),
-                           source_linear=linear)
+                           source_linear=linear, **edit_kw)
     is_identity_comp = values.composition == Composition() and not values.lens_corrections.distortion
     if is_identity_comp and (
         tuple(source_size) != (linear.shape[1], linear.shape[0])
         or size[0] * size[1] < 500_000
     ):
+        edit_kw = {"workers": resolved_workers} if render_edit is _DEFAULT_RENDER_EDIT else {}
         return render_edit(linear, values, cancel=cancel, timer=timer, scratch=scratch,
                            geometry=RenderGeometry.full(source_size,values.composition,(linear.shape[1],linear.shape[0])),
-                           source_linear=linear)
+                           source_linear=linear, **edit_kw)
     if not isinstance(values, EditValues):
         raise ValueError("Rendering requires validated editing values.")
     result = np.empty((size[1], size[0], 3), np.float32)
@@ -251,7 +255,7 @@ def render_photo(linear, values, *, source_size=None, max_edge=None, cancel=None
         else:
             with timed(timer, "geometry"):
                 geo_out = sc.get("rp_geo", (ph, size[0], 3), np.float32) if (need_geo_out and use_default_geo) else None
-                geo_kw = {"out": geo_out} if geo_out is not None else {}
+                geo_kw = {"out": geo_out, "workers": parallel, "cancel": cancel} if use_default_geo else {}
                 sampled = sample_composition(
                     linear, values.composition,
                     source_size=source_size, rect=(0, p_top, size[0], p_bottom),
@@ -317,7 +321,8 @@ def render_edit(linear_rgb: np.ndarray, values: EditValues, *, cancel=None, time
                 scratch: Scratch | None = None, geometry: RenderGeometry | None = None,
                 source_linear: np.ndarray | None = None,
                 valid_rect: tuple[int, int, int, int] | None = None,
-                out: np.ndarray | None = None) -> np.ndarray:
+                out: np.ndarray | None = None,
+                workers: int | None = None) -> np.ndarray:
     """Lateral CA -> Spot removal -> Vignetting -> Exposure -> linear Highlights/Shadows -> base rendering -> SDR clip/OETF -> Whites/Blacks -> contrast -> saturation -> Vibrance -> Color Grading -> HSL -> RGB curve -> Detail.
 
     Contrast pivots encoded sRGB at 0.5 with slope 2**contrast. Saturation
@@ -393,141 +398,142 @@ def render_edit(linear_rgb: np.ndarray, values: EditValues, *, cancel=None, time
 
     sub_h = max(1, _POST_SRGB_BLOCK_PX // max(1, tw))
 
-    if has_spatial:
-        needs_edge_halo = active_masks and any(g.active and g.edge_aware for g in values.local_gradients)
-        needs_guide = active_masks and any(g.active and g.uses_image_guide for g in values.local_gradients)
-        if needs_edge_halo:
-            if th <= 328:
-                strip_rows = th
-            elif tw <= 2048:
-                strip_rows = 512
-            else:
-                strip_rows = 256
-        else:
-            strip_rows = 64 if tw > 2048 else 128
-        default_grid = RenderGeometry.source_grid is _DEFAULT_SOURCE_GRID
-        for top in range(0, th, strip_rows):
-            if cancel is not None and cancel.is_set():
-                raise CancelledError()
-            bottom = min(top + strip_rows, th)
+    with scratch.stage():
+        if has_spatial:
+            needs_edge_halo = active_masks and any(g.active and g.edge_aware for g in values.local_gradients)
+            needs_guide = active_masks and any(g.active and g.uses_image_guide for g in values.local_gradients)
             if needs_edge_halo:
-                p_left = max(0, tx0 - MASK_EDGE_HALO_PX)
-                p_right = min(full_w, tx1 + MASK_EDGE_HALO_PX)
-                p_top = max(0, ty0 + top - MASK_EDGE_HALO_PX)
-                p_bottom = min(full_h, ty0 + bottom + MASK_EDGE_HALO_PX)
-                p_h, p_w = p_bottom - p_top, p_right - p_left
-                with timed(timer, "tones"):
-                    p_rows = geometry.rows(p_top, p_bottom) if (p_left == 0 and p_right == full_w) else geometry.subrect(p_left, p_top, p_right, p_bottom)
-                    if default_grid:
-                        g_shape = (p_h, p_w)
-                        p_grid = p_rows.source_grid(
-                            scratch=scratch,
-                            out=(scratch.get("re_gx", g_shape, np.float64), scratch.get("re_gy", g_shape, np.float64)),
-                        )
-                    else:
-                        p_grid = p_rows.source_grid(scratch=scratch)
-                    src_slice = linear_rgb[p_top:p_bottom, p_left:p_right]
-                    ca_out = scratch.get("re_ca", src_slice.shape, np.float32) if active_ca else None
-                    p_strip = apply_chromatic_aberration(
-                        src_slice, p_rows,
-                        values.lens_corrections.ca_red, values.lens_corrections.ca_blue,
-                        source_linear=src_lin, grid=p_grid, scratch=scratch, out=ca_out,
-                    )
-                    if active_spots:
-                        with timed(timer, "spots"):
-                            p_strip = apply_spots(p_strip, values.spots, p_rows, src_lin, grid=p_grid, prepared=prepared_spots, cancel=cancel)
-                    vig_out = (
-                        (p_strip if (p_strip is not src_slice and p_strip.flags.writeable) else scratch.get("re_vig", p_strip.shape, np.float32))
-                        if vig_ev else None
-                    )
-                    p_sampled = apply_vignetting(p_strip, p_rows, vig_ev, grid=p_grid, scratch=scratch, out=vig_out)
-                    guide_l = perceptual_luma_guide(
-                        p_sampled, values.exposure_ev, scratch=scratch,
-                        out=scratch.get("re_gl", (p_h, p_w), np.float32),
-                    )
-                    p_fields, p_w_field = local_mask_fields(
-                        values.local_gradients, p_rows, values.highlights, values.shadows,
-                        grid=p_grid, guide_l=guide_l, scratch=scratch, reuse_outputs=True,
-                    )
-                    sy = slice((ty0 + top) - p_top, (ty0 + top) - p_top + (bottom - top))
-                    sx = slice(tx0 - p_left, tx0 - p_left + tw)
-                    sampled = p_sampled[sy, sx]
-                    fields = tuple(f[sy, sx] for f in p_fields)
-                    w_field = p_w_field[sy, sx] if p_w_field is not None else None
+                if th <= 328:
+                    strip_rows = th
+                elif tw <= 2048:
+                    strip_rows = 512
+                else:
+                    strip_rows = 256
             else:
-                with timed(timer, "tones"):
-                    rows = geometry.rows(ty0 + top, ty0 + bottom) if (tx0 == 0 and tx1 == full_w) else geometry.subrect(tx0, ty0 + top, tx1, ty0 + bottom)
-                    if default_grid:
-                        g_shape = (bottom - top, tw)
-                        grid = rows.source_grid(
-                            scratch=scratch,
-                            out=(scratch.get("re_gx", g_shape, np.float64), scratch.get("re_gy", g_shape, np.float64)),
-                        )
-                    else:
-                        grid = rows.source_grid(scratch=scratch)
-                    src_slice = linear_rgb[ty0 + top : ty0 + bottom, tx0:tx1]
-                    ca_out = scratch.get("re_ca", src_slice.shape, np.float32) if active_ca else None
-                    strip_in = apply_chromatic_aberration(
-                        src_slice, rows,
-                        values.lens_corrections.ca_red, values.lens_corrections.ca_blue,
-                        source_linear=src_lin, grid=grid, scratch=scratch, out=ca_out,
-                    )
-                    if active_spots:
-                        with timed(timer, "spots"):
-                            strip_in = apply_spots(strip_in, values.spots, rows, src_lin, grid=grid, prepared=prepared_spots, cancel=cancel)
-                    vig_out = (
-                        (strip_in if (strip_in is not src_slice and strip_in.flags.writeable) else scratch.get("re_vig", strip_in.shape, np.float32))
-                        if vig_ev else None
-                    )
-                    sampled = apply_vignetting(strip_in, rows, vig_ev, grid=grid, scratch=scratch, out=vig_out)
-                    if active_masks:
-                        guide_l = (
-                            perceptual_luma_guide(
-                                sampled, values.exposure_ev, scratch=scratch,
-                                out=scratch.get("re_gl", (bottom - top, tw), np.float32),
+                strip_rows = 64 if tw > 2048 else 128
+            default_grid = RenderGeometry.source_grid is _DEFAULT_SOURCE_GRID
+            for top in range(0, th, strip_rows):
+                if cancel is not None and cancel.is_set():
+                    raise CancelledError()
+                bottom = min(top + strip_rows, th)
+                if needs_edge_halo:
+                    p_left = max(0, tx0 - MASK_EDGE_HALO_PX)
+                    p_right = min(full_w, tx1 + MASK_EDGE_HALO_PX)
+                    p_top = max(0, ty0 + top - MASK_EDGE_HALO_PX)
+                    p_bottom = min(full_h, ty0 + bottom + MASK_EDGE_HALO_PX)
+                    p_h, p_w = p_bottom - p_top, p_right - p_left
+                    with timed(timer, "tones"):
+                        p_rows = geometry.rows(p_top, p_bottom) if (p_left == 0 and p_right == full_w) else geometry.subrect(p_left, p_top, p_right, p_bottom)
+                        if default_grid:
+                            g_shape = (p_h, p_w)
+                            p_grid = p_rows.source_grid(
+                                scratch=scratch,
+                                out=(scratch.get("re_gx", g_shape, np.float64), scratch.get("re_gy", g_shape, np.float64)),
                             )
-                            if needs_guide else None
+                        else:
+                            p_grid = p_rows.source_grid(scratch=scratch)
+                        src_slice = linear_rgb[p_top:p_bottom, p_left:p_right]
+                        ca_out = scratch.get("re_ca", src_slice.shape, np.float32) if active_ca else None
+                        p_strip = apply_chromatic_aberration(
+                            src_slice, p_rows,
+                            values.lens_corrections.ca_red, values.lens_corrections.ca_blue,
+                            source_linear=src_lin, grid=p_grid, scratch=scratch, out=ca_out,
                         )
-                        fields, w_field = local_mask_fields(
-                            values.local_gradients, rows, values.highlights, values.shadows,
-                            grid=grid, guide_l=guide_l, scratch=scratch, reuse_outputs=True,
+                        if active_spots:
+                            with timed(timer, "spots"):
+                                p_strip = apply_spots(p_strip, values.spots, p_rows, src_lin, grid=p_grid, prepared=prepared_spots, cancel=cancel)
+                        vig_out = (
+                            (p_strip if (p_strip is not src_slice and p_strip.flags.writeable) else scratch.get("re_vig", p_strip.shape, np.float32))
+                            if vig_ev else None
                         )
-                    else:
-                        fields = None
-                        w_field = None
-            n_strip = bottom - top
-            for r0 in range(0, n_strip, sub_h):
-                r1 = min(n_strip, r0 + sub_h)
-                blk_fields = tuple(f[r0:r1] for f in fields) if fields is not None else None
-                blk_warmth = w_field[r0:r1] if w_field is not None else None
-                blk_dst = work[top + r0 : top + r1]
+                        p_sampled = apply_vignetting(p_strip, p_rows, vig_ev, grid=p_grid, scratch=scratch, out=vig_out)
+                        guide_l = perceptual_luma_guide(
+                            p_sampled, values.exposure_ev, scratch=scratch,
+                            out=scratch.get("re_gl", (p_h, p_w), np.float32),
+                        )
+                        p_fields, p_w_field = local_mask_fields(
+                            values.local_gradients, p_rows, values.highlights, values.shadows,
+                            grid=p_grid, guide_l=guide_l, scratch=scratch, reuse_outputs=True,
+                        )
+                        sy = slice((ty0 + top) - p_top, (ty0 + top) - p_top + (bottom - top))
+                        sx = slice(tx0 - p_left, tx0 - p_left + tw)
+                        sampled = p_sampled[sy, sx]
+                        fields = tuple(f[sy, sx] for f in p_fields)
+                        w_field = p_w_field[sy, sx] if p_w_field is not None else None
+                else:
+                    with timed(timer, "tones"):
+                        rows = geometry.rows(ty0 + top, ty0 + bottom) if (tx0 == 0 and tx1 == full_w) else geometry.subrect(tx0, ty0 + top, tx1, ty0 + bottom)
+                        if default_grid:
+                            g_shape = (bottom - top, tw)
+                            grid = rows.source_grid(
+                                scratch=scratch,
+                                out=(scratch.get("re_gx", g_shape, np.float64), scratch.get("re_gy", g_shape, np.float64)),
+                            )
+                        else:
+                            grid = rows.source_grid(scratch=scratch)
+                        src_slice = linear_rgb[ty0 + top : ty0 + bottom, tx0:tx1]
+                        ca_out = scratch.get("re_ca", src_slice.shape, np.float32) if active_ca else None
+                        strip_in = apply_chromatic_aberration(
+                            src_slice, rows,
+                            values.lens_corrections.ca_red, values.lens_corrections.ca_blue,
+                            source_linear=src_lin, grid=grid, scratch=scratch, out=ca_out,
+                        )
+                        if active_spots:
+                            with timed(timer, "spots"):
+                                strip_in = apply_spots(strip_in, values.spots, rows, src_lin, grid=grid, prepared=prepared_spots, cancel=cancel)
+                        vig_out = (
+                            (strip_in if (strip_in is not src_slice and strip_in.flags.writeable) else scratch.get("re_vig", strip_in.shape, np.float32))
+                            if vig_ev else None
+                        )
+                        sampled = apply_vignetting(strip_in, rows, vig_ev, grid=grid, scratch=scratch, out=vig_out)
+                        if active_masks:
+                            guide_l = (
+                                perceptual_luma_guide(
+                                    sampled, values.exposure_ev, scratch=scratch,
+                                    out=scratch.get("re_gl", (bottom - top, tw), np.float32),
+                                )
+                                if needs_guide else None
+                            )
+                            fields, w_field = local_mask_fields(
+                                values.local_gradients, rows, values.highlights, values.shadows,
+                                grid=grid, guide_l=guide_l, scratch=scratch, reuse_outputs=True,
+                            )
+                        else:
+                            fields = None
+                            w_field = None
+                n_strip = bottom - top
+                for r0 in range(0, n_strip, sub_h):
+                    r1 = min(n_strip, r0 + sub_h)
+                    blk_fields = tuple(f[r0:r1] for f in fields) if fields is not None else None
+                    blk_warmth = w_field[r0:r1] if w_field is not None else None
+                    blk_dst = work[top + r0 : top + r1]
+                    with timed(timer, "tones"):
+                        render_srgb(
+                            sampled[r0:r1], values.exposure_ev,
+                            highlights=values.highlights, shadows=values.shadows,
+                            cancel=cancel, scratch=scratch, local_fields=blk_fields,
+                            local_warmth=blk_warmth, base_rendering=values.base_rendering,
+                            out=blk_dst,
+                        )
+                    _apply_post_srgb(blk_dst, values, scratch=scratch, timer=timer)
+        else:
+            for r0 in range(0, th, sub_h):
+                if cancel is not None and cancel.is_set():
+                    raise CancelledError()
+                r1 = min(th, r0 + sub_h)
+                blk_dst = work[r0:r1]
                 with timed(timer, "tones"):
                     render_srgb(
-                        sampled[r0:r1], values.exposure_ev,
-                        highlights=values.highlights, shadows=values.shadows,
-                        cancel=cancel, scratch=scratch, local_fields=blk_fields,
-                        local_warmth=blk_warmth, base_rendering=values.base_rendering,
+                        linear_rgb[ty0 + r0 : ty0 + r1, tx0:tx1],
+                        values.exposure_ev, highlights=values.highlights, shadows=values.shadows,
+                        cancel=cancel, scratch=scratch, base_rendering=values.base_rendering,
                         out=blk_dst,
                     )
                 _apply_post_srgb(blk_dst, values, scratch=scratch, timer=timer)
-    else:
-        for r0 in range(0, th, sub_h):
-            if cancel is not None and cancel.is_set():
-                raise CancelledError()
-            r1 = min(th, r0 + sub_h)
-            blk_dst = work[r0:r1]
-            with timed(timer, "tones"):
-                render_srgb(
-                    linear_rgb[ty0 + r0 : ty0 + r1, tx0:tx1],
-                    values.exposure_ev, highlights=values.highlights, shadows=values.shadows,
-                    cancel=cancel, scratch=scratch, base_rendering=values.base_rendering,
-                    out=blk_dst,
-                )
-            _apply_post_srgb(blk_dst, values, scratch=scratch, timer=timer)
 
     if values.detail.active:
         with timed(timer, "detail"):
-            apply_detail(work, values.detail, cancel=cancel, scratch=scratch)
+            apply_detail(work, values.detail, cancel=cancel, scratch=scratch, workers=workers)
 
     trimmed = work[vy0 - ty0 : vy1 - ty0, vx0 - tx0 : vx1 - tx0]
     if out is not None:

@@ -19,13 +19,24 @@ def qt_application_session():
 
     Leaving QWidget/Python wrappers alive until interpreter finalization can
     abort Windows ucrtbase after pytest has already printed its result.
+    Register Windows darkroom fonts once per offscreen session so per-test
+    add/removeApplicationFont cycles cannot poison Qt's QFontCache.
     """
     import os
+    from pathlib import Path
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtCore import QCoreApplication, QEvent
+    from PySide6.QtGui import QFontDatabase
     from PySide6.QtWidgets import QApplication
     from shiboken6 import delete, isValid
     app = QApplication.instance() or QApplication([])
+    session_font_ids: list[int] = []
+    if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+        for font_path in ("C:/Windows/Fonts/segoeui.ttf", "C:/Windows/Fonts/msyh.ttc"):
+            if Path(font_path).is_file():
+                fid = QFontDatabase.addApplicationFont(font_path)
+                if fid >= 0:
+                    session_font_ids.append(fid)
     yield app
     windows = list(app.topLevelWidgets())
     for window in windows:
@@ -43,17 +54,27 @@ def qt_application_session():
     for window in windows:
         if isValid(window):
             delete(window)
+    for fid in session_font_ids:
+        QFontDatabase.removeApplicationFont(fid)
     delete(app)
 
 
 @pytest.fixture(autouse=True)
 def _cleanup_orphaned_qt_widgets(qt_application_session):
-    """Ensure orphaned top-level Qt widgets from each test do not accumulate and slow down stylesheet repolishing."""
+    """Isolate top-level widgets, global app styling, font, and language between tests."""
+    import sys
     from PySide6.QtCore import QCoreApplication, QEvent
+    from PySide6.QtGui import QFont, QIcon, QPalette
     from shiboken6 import delete, isValid
 
     app = qt_application_session
     before_ids = {id(w) for w in app.topLevelWidgets()}
+    style_obj = app.style()
+    prev_style_name = style_obj.objectName() if style_obj is not None else ""
+    prev_stylesheet = app.styleSheet()
+    prev_palette = QPalette(app.palette())
+    prev_icon = QIcon(app.windowIcon())
+    prev_font = QFont(app.font())
     yield
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     app.processEvents()
@@ -86,6 +107,21 @@ def _cleanup_orphaned_qt_widgets(qt_application_session):
             delete(widget)
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     app.processEvents()
+    if app.styleSheet() != prev_stylesheet:
+        app.setStyleSheet(prev_stylesheet)
+    cur_style_obj = app.style()
+    cur_style_name = cur_style_obj.objectName() if cur_style_obj is not None else ""
+    if prev_style_name and cur_style_name != prev_style_name:
+        app.setStyle(prev_style_name)
+    if app.palette() != prev_palette:
+        app.setPalette(prev_palette)
+    if app.windowIcon().cacheKey() != prev_icon.cacheKey():
+        app.setWindowIcon(prev_icon)
+    if app.font() != prev_font:
+        app.setFont(prev_font)
+    i18n_mod = sys.modules.get("photocoach.i18n")
+    if i18n_mod is not None and i18n_mod.get_language() != "en":
+        i18n_mod.set_global_language("en")
 
 
 @pytest.fixture(autouse=True)

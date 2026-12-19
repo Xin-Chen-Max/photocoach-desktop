@@ -1,6 +1,7 @@
 """Bounded local trace logging and optional OpenTelemetry span export."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 from html import escape
 import json
 import math
@@ -8,7 +9,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable, Literal
 
 import numpy as np
 
@@ -56,14 +57,14 @@ _KEY_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}(?=$|[\s\"'<>,;)\]])"),
 )
 _FULL_PATH_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"(?<=\")(?:[A-Za-z]:[\\/]|\\\\[^\s\\/:\"'<>|]+[\\/]|/(?:Users|home|etc|var|tmp|mnt|Volumes|opt|media|srv|root)/|~/)[^\"\r\n]+(?=\")"),
-    re.compile(r"(?<=')(?:[A-Za-z]:[\\/]|\\\\[^\s\\/:\"'<>|]+[\\/]|/(?:Users|home|etc|var|tmp|mnt|Volumes|opt|media|srv|root)/|~/)[^'\r\n]+(?=')"),
-    re.compile(r"(?<![A-Za-z0-9_])(?:[A-Za-z]:[\\/]|\\\\[^\s\\/:\"'<>|]+[\\/])[^\r\n:\"'<>|]{0,220}?\.[A-Za-z0-9]{1,12}(?=$|[\s\"')\],;:.!?])"),
+    re.compile(r"(?<=\")(?:[A-Za-z]:[\\/]|(?:\\\\|//)[^\s\\/:\"'<>|]+[\\/]|/(?:Users|home|etc|var|tmp|mnt|Volumes|opt|media|srv|root)/|~/)[^\"\r\n]+(?=\")"),
+    re.compile(r"(?<=')(?:[A-Za-z]:[\\/]|(?:\\\\|//)[^\s\\/:\"'<>|]+[\\/]|/(?:Users|home|etc|var|tmp|mnt|Volumes|opt|media|srv|root)/|~/)[^'\r\n]+(?=')"),
+    re.compile(r"(?<![A-Za-z0-9_])(?:[A-Za-z]:[\\/]|(?:\\\\|//)[^\s\\/:\"'<>|]+[\\/])[^\r\n:\"'<>|]{0,220}?\.[A-Za-z0-9]{1,12}(?=$|[\s\"')\],;:.!?])"),
     re.compile(r"(?<![A-Za-z0-9_])/(?:Users|home|etc|var|tmp|mnt|Volumes|opt|media|srv|root)/[^\r\n:\"'<>|]{0,220}?\.[A-Za-z0-9]{1,12}(?=$|[\s\"')\],;:.!?])"),
     re.compile(r"(?<![A-Za-z0-9_])~/[^\r\n:\"'<>|]{0,220}?\.[A-Za-z0-9]{1,12}(?=$|[\s\"')\],;:.!?])"),
 )
 _FALLBACK_PATH_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"(?<![A-Za-z0-9_])(?:[A-Za-z]:[\\/]|\\\\[^\s\\/:\"'<>|]+[\\/])(?:[^\r\n\\/:\"'<>|]+[\\/])*[^\s\"'<>|]+"),
+    re.compile(r"(?<![A-Za-z0-9_])(?:[A-Za-z]:[\\/]|(?:\\\\|//)[^\s\\/:\"'<>|]+[\\/])(?:[^\r\n\\/:\"'<>|]+[\\/])*[^\s\"'<>|]+"),
     re.compile(r"(?<![A-Za-z0-9_])/(?:Users|home|etc|var|tmp|mnt|Volumes|opt|media|srv|root)/(?:[^\r\n\\/:\"'<>|]+/)*[^\s\"'<>|]+"),
     re.compile(r"(?<![A-Za-z0-9_])~/(?:[^\r\n\\/:\"'<>|]+/)*[^\s\"'<>|]+"),
     re.compile(r"(?i)[^\s/\\:\"'<>|\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]+\.(?:arw|nef|dng|cr2|cr3|raf|orf|rw2|photocoach)(?![A-Za-z0-9_])"),
@@ -71,23 +72,46 @@ _FALLBACK_PATH_PATTERNS: tuple[re.Pattern[str], ...] = (
 _HEX_HASH_PATTERN = re.compile(r"(?i)\b[0-9a-f]{32,}\b")
 
 
+def collect_path_literals(
+    path: Path,
+    literals: set[str],
+    *,
+    any_suffix: bool = False,
+    include_resolved: bool = True,
+) -> None:
+    """Collect normalized path variants and sensitive leaf filenames for redaction."""
+    roots: list[Path] = [path]
+    if include_resolved:
+        try:
+            roots.append(path.resolve(strict=False))
+        except (OSError, RuntimeError):
+            pass
+    for root in roots:
+        candidates: list[Path] = [root]
+        candidates.extend(p for p in root.parents if len(p.parts) > 1)
+        for candidate in candidates:
+            raw_str = str(candidate)
+            posix_str = candidate.as_posix()
+            has_sensitive_suffix = (
+                bool(candidate.suffix)
+                if any_suffix
+                else candidate.suffix.lower() in (".arw", ".nef", ".photocoach")
+            )
+            if len(raw_str) >= 4 and (
+                candidate.is_absolute()
+                or "/" in posix_str
+                or "\\" in raw_str
+                or ":" in raw_str
+                or has_sensitive_suffix
+            ):
+                literals.add(raw_str)
+                literals.add(posix_str)
+        if len(root.name) >= 4 and root.suffix:
+            literals.add(root.name)
+
+
 def _collect_path_literals(path: Path, literals: set[str]) -> None:
-    candidates: list[Path] = [path]
-    candidates.extend(p for p in path.parents if len(p.parts) > 1)
-    for candidate in candidates:
-        raw_str = str(candidate)
-        posix_str = candidate.as_posix()
-        if len(raw_str) >= 4 and (
-            candidate.is_absolute()
-            or "/" in posix_str
-            or "\\" in raw_str
-            or ":" in raw_str
-            or candidate.suffix.lower() in (".arw", ".nef", ".photocoach")
-        ):
-            literals.add(raw_str)
-            literals.add(posix_str)
-    if len(path.name) >= 4 and path.suffix:
-        literals.add(path.name)
+    collect_path_literals(path, literals, any_suffix=False, include_resolved=False)
 
 
 def forbidden_trace_literals(state: Any = None, request: Any = None) -> tuple[str, ...]:
@@ -167,22 +191,529 @@ def _sanitize_value(value: Any) -> Any:
 
 
 _VALID_CLIP_KINDS = frozenset(("none", "single_channel", "dual_channel", "neutral_blowout"))
-_CLIPPING_GROUNDING_INT_KEYS = (
-    "chromatic_only_trials",
-    "neutral_blowout_trials",
-    "roi_blowout_trials",
+_VALID_SHADOW_CRUSH_KINDS = frozenset((
+    "none",
+    "single_channel_shadow",
+    "dual_channel_shadow",
+    "near_black_crush",
+    "blocked_blacks",
+))
+_VALID_SHADOW_CHROMATIC_TONES = frozenset((
+    "neutral",
+    "warm_split_tone",
+    "cool_blue_hour",
+    "deep_green",
+    "chromatic",
+))
+_VALID_CURVE_STATUSES = frozenset((
+    "identity",
+    "clean",
+    "matte_film_intent",
+    "washed_black",
+    "crushed_shadows",
+    "steep_midtone_slope",
+    "non_monotonic",
+))
+_VALID_COLOR_BALANCE_KINDS = frozenset((
+    "neutral",
+    "split_tone_clean",
+    "creative_grade_intent",
+    "neutral_gray_shift",
+    "midtone_cast",
+    "skin_tone_shift",
+    "wb_grading_conflict",
+))
+_VALID_COLOR_CAST_DIRECTIONS = frozenset((
+    "neutral",
+    "warm_amber",
+    "yellow_cast",
+    "green_cast",
+    "teal_cyan",
+    "cool_blue",
+    "magenta_cast",
+    "red_cast",
+))
+_VALID_MASK_STACK_KINDS = frozenset((
+    "none",
+    "clean",
+    "isolated_stack",
+    "stack_overfill",
+    "backdrop_halo_bleed",
+    "isolation_guard_dropped",
+    "feather_too_hard",
+))
+_VALID_BACKDROP_BLEED_KINDS = frozenset(("none", "bright_backdrop", "low_luma_backdrop", "both"))
+
+
+@dataclass(frozen=True)
+class GroundingEnumField:
+    name: str
+    allowed: frozenset[str]
+    default: str | None = None
+
+
+@dataclass(frozen=True)
+class GroundingIntField:
+    name: str
+    lo: int = 0
+    hi: int = 10_000
+    required: bool = True
+
+
+@dataclass(frozen=True)
+class GroundingFloatField:
+    name: str
+    lo: float
+    hi: float
+    digits: int = 2
+    drop_negative: bool = False
+    required: bool = True
+
+
+@dataclass(frozen=True)
+class GroundingFinalizeField:
+    diag_key: str
+    detail_key: str
+    mode: Literal["always", "truthy", "not_none"] = "always"
+
+
+@dataclass(frozen=True)
+class GroundingOtelAttr:
+    detail_key: str
+    attr_name: str
+    kind: Literal["bool", "enum", "int", "float"]
+    allowed: frozenset[str] = frozenset()
+    lo: float = 0.0
+    hi: float = 0.0
+    digits: int = 2
+
+
+@dataclass(frozen=True)
+class GroundingSpec:
+    """Declarative specification for replay, sanitize, format, finalize, and OTel."""
+
+    name: str
+    otel_prefix: str
+    enum_fields: tuple[GroundingEnumField, ...]
+    int_fields: tuple[GroundingIntField, ...]
+    float_fields: tuple[GroundingFloatField, ...]
+    en_prefix: str
+    zh_prefix: str
+    base_label_en: str
+    base_label_zh: str
+    base_kind_key: str
+    base_kind_default: str
+    kind_zh: dict[str, str]
+    final_kind_key: str
+    counter_labels: tuple[tuple[str, str, str], ...]
+    active_enum_idle: tuple[tuple[str, str], ...]
+    active_nonzero_ints: tuple[str, ...]
+    finalize_fields: tuple[GroundingFinalizeField, ...]
+    otel_attrs: tuple[GroundingOtelAttr, ...]
+    roi_kind_key: str = ""
+    base_sub_key: str = ""
+    roi_sub_key: str = ""
+    final_sub_key: str = ""
+    sub_idle: str = ""
+    sub_zh: dict[str, str] | None = None
+    finalize_active_enum_idle: tuple[tuple[str, str], ...] | None = None
+    finalize_active_nonzero_ints: tuple[str, ...] | None = None
+    base_extra_fn: Callable[[dict[str, Any], bool], str] | None = None
+    final_extra_fn: Callable[[dict[str, Any], bool], str] | None = None
+
+    @property
+    def allowed_keys(self) -> frozenset[str]:
+        return frozenset((*(f.name for f in self.enum_fields), *(f.name for f in self.int_fields), *(f.name for f in self.float_fields)))
+
+
+def _fin(diag_key: str, detail_key: str | None = None, mode: str = "always") -> GroundingFinalizeField:
+    return GroundingFinalizeField(diag_key, detail_key or diag_key, mode)
+
+
+def _oa_i(key: str, attr: str, hi: int = 10_000) -> GroundingOtelAttr:
+    return GroundingOtelAttr(key, attr, "int", lo=0, hi=hi)
+
+
+def _oa_f(key: str, attr: str, lo: float, hi: float, digits: int = 2) -> GroundingOtelAttr:
+    return GroundingOtelAttr(key, attr, "float", lo=lo, hi=hi, digits=digits)
+
+
+def _pair_extra(data: dict[str, Any], k1: str, k2: str, zh_fmt: str, en_fmt: str, zh: bool) -> str:
+    v1, v2 = data.get(k1), data.get(k2)
+    return "" if v1 is None or v2 is None else (zh_fmt if zh else en_fmt).format(v1, v2)
+
+
+def _ms_base_extra(data: dict[str, Any], zh: bool) -> str:
+    b_act = int(data.get("baseline_active_masks") or 0)
+    if b_act <= 0:
+        return ""
+    b_iso = int(data.get("baseline_isolated_masks") or 0)
+    return f"（{b_act} 蒙版，{b_iso} 隔离）" if zh else f" ({b_act} masks, {b_iso} isolated)"
+
+
+def _ms_final_extra(data: dict[str, Any], zh: bool) -> str:
+    f_act, f_ov, f_ev = data.get("final_active_masks"), data.get("final_overlap_percent"), data.get("final_peak_ev")
+    bits = []
+    if f_act is not None:
+        bits.append(f"{int(f_act)} 蒙版" if zh else f"{int(f_act)} masks")
+    if f_ov is not None:
+        bits.append(f"重叠 {f_ov:.1f}%" if zh else f"ov={f_ov:.1f}%")
+    if f_ev is not None:
+        bits.append(f"峰值 {f_ev:+.2f} EV" if zh else f"peak={f_ev:+.2f} EV")
+    return "" if not bits else (f"（{'，'.join(bits)}）" if zh else f" ({', '.join(bits)})")
+
+
+_EF, _IF, _FF = GroundingEnumField, GroundingIntField, GroundingFloatField
+
+
+def _oa_e(key: str, attr: str, allowed: frozenset[str]) -> GroundingOtelAttr:
+    return GroundingOtelAttr(key, attr, "enum", allowed)
+
+
+def _oa_b(key: str, attr: str) -> GroundingOtelAttr:
+    return GroundingOtelAttr(key, attr, "bool")
+
+GROUNDING_SPECS: tuple[GroundingSpec, ...] = (
+    GroundingSpec(
+        name="clipping_grounding", otel_prefix="clipping",
+        enum_fields=(_EF("whole_clip_kind", _VALID_CLIP_KINDS, "none"), _EF("roi_clip_kind", _VALID_CLIP_KINDS), _EF("final_trial_clip_kind", _VALID_CLIP_KINDS)),
+        int_fields=(_IF("chromatic_only_trials"), _IF("neutral_blowout_trials"), _IF("roi_blowout_trials")),
+        float_fields=(
+            _FF("whole_white_percent", 0.0, 100.0, drop_negative=True), _FF("whole_all_white_percent", 0.0, 100.0, drop_negative=True),
+            _FF("roi_white_percent", 0.0, 100.0, drop_negative=True, required=False), _FF("roi_all_white_percent", 0.0, 100.0, drop_negative=True, required=False),
+        ),
+        en_prefix="Clipping grounding: ", zh_prefix="高光溢出核验：",
+        base_label_en="whole", base_label_zh="全图", base_kind_key="whole_clip_kind", base_kind_default="none",
+        roi_kind_key="roi_clip_kind", final_kind_key="final_trial_clip_kind",
+        kind_zh={"none": "无明显溢出", "single_channel": "单通道饱和", "dual_channel": "双通道溢出", "neutral_blowout": "三通道纯白死白"},
+        counter_labels=(
+            ("chromatic_only_trials", "chromatic-only trials", "单通道试调"),
+            ("neutral_blowout_trials", "neutral-blowout trials", "全通道死白试调"),
+            ("roi_blowout_trials", "ROI-blowout trials", "选区死白试调"),
+        ),
+        active_enum_idle=(("whole_clip_kind", "none"), ("roi_clip_kind", "none"), ("final_trial_clip_kind", "none")),
+        active_nonzero_ints=("chromatic_only_trials", "neutral_blowout_trials", "roi_blowout_trials"),
+        finalize_active_enum_idle=(("whole_clip_kind", "none"), ("roi_clip_kind", "none")),
+        finalize_fields=(
+            _fin("whole_clip_kind", "highlight_clip_kind"), _fin("whole_all_white_percent", "all_white_percent"),
+            _fin("chromatic_only_trials"), _fin("neutral_blowout_trials"), _fin("roi_blowout_trials"), _fin("final_trial_clip_kind", mode="truthy"),
+        ),
+        otel_attrs=(
+            _oa_e("highlight_clip_kind", "highlight_clip_kind", _VALID_CLIP_KINDS), _oa_e("roi_highlight_clip_kind", "roi_highlight_clip_kind", _VALID_CLIP_KINDS),
+            _oa_e("final_trial_clip_kind", "final_trial_clip_kind", _VALID_CLIP_KINDS), _oa_f("white_percent", "white_percent", 0.0, 100.0),
+            _oa_f("all_white_percent", "all_white_percent", 0.0, 100.0), _oa_f("roi_all_white_percent", "roi_all_white_percent", 0.0, 100.0),
+            _oa_b("chromatic_ceiling_only", "chromatic_ceiling_only"), _oa_f("all_channels_ceiling_delta", "all_channels_ceiling_delta", -1.0, 1.0, 5),
+            _oa_i("chromatic_only_trials", "chromatic_only_trials"), _oa_i("neutral_blowout_trials", "neutral_blowout_trials"), _oa_i("roi_blowout_trials", "roi_blowout_trials"),
+        ),
+        base_extra_fn=lambda d, z: _pair_extra(d, "whole_white_percent", "whole_all_white_percent", " (任一 {:.1f}%, 全通道 {:.1f}%)", " (any {:.1f}%, all {:.1f}%)", z),
+    ),
+    GroundingSpec(
+        name="shadow_grounding", otel_prefix="shadow",
+        enum_fields=(
+            _EF("whole_shadow_kind", _VALID_SHADOW_CRUSH_KINDS, "none"), _EF("whole_shadow_tone", _VALID_SHADOW_CHROMATIC_TONES, "neutral"),
+            _EF("roi_shadow_kind", _VALID_SHADOW_CRUSH_KINDS), _EF("roi_shadow_tone", _VALID_SHADOW_CHROMATIC_TONES),
+            _EF("final_trial_shadow_kind", _VALID_SHADOW_CRUSH_KINDS), _EF("final_trial_shadow_tone", _VALID_SHADOW_CHROMATIC_TONES),
+        ),
+        int_fields=(_IF("chromatic_shadow_only_trials"), _IF("blocked_black_trials"), _IF("near_black_crush_trials"), _IF("roi_shadow_crush_trials"), _IF("moody_intent_trials")),
+        float_fields=(
+            _FF("whole_black_percent", 0.0, 100.0, drop_negative=True), _FF("whole_any_black_percent", 0.0, 100.0, drop_negative=True),
+            _FF("whole_all_near_black_percent", 0.0, 100.0, drop_negative=True), _FF("roi_black_percent", 0.0, 100.0, drop_negative=True, required=False),
+            _FF("roi_any_black_percent", 0.0, 100.0, drop_negative=True, required=False), _FF("roi_all_near_black_percent", 0.0, 100.0, drop_negative=True, required=False),
+        ),
+        en_prefix="Shadow grounding: ", zh_prefix="暗部死黑核验：",
+        base_label_en="whole", base_label_zh="全图", base_kind_key="whole_shadow_kind", base_kind_default="none",
+        roi_kind_key="roi_shadow_kind", final_kind_key="final_trial_shadow_kind",
+        base_sub_key="whole_shadow_tone", roi_sub_key="roi_shadow_tone", final_sub_key="final_trial_shadow_tone", sub_idle="neutral",
+        kind_zh={"none": "无死黑塌陷", "single_channel_shadow": "单通道彩色暗部", "dual_channel_shadow": "双通道暗部触底", "near_black_crush": "近黑死黑塌陷", "blocked_blacks": "三通道纯黑死黑"},
+        sub_zh={"neutral": "中性", "warm_split_tone": "暖调分离", "cool_blue_hour": "蓝调冷色", "deep_green": "深青绿", "chromatic": "彩色"},
+        counter_labels=(
+            ("chromatic_shadow_only_trials", "chromatic-only trials", "单通道暗部试调"), ("moody_intent_trials", "moody-intent trials", "低调暗部意图"),
+            ("blocked_black_trials", "blocked-black trials", "死黑试调"), ("near_black_crush_trials", "near-black trials", "近黑塌陷试调"),
+            ("roi_shadow_crush_trials", "ROI-crush trials", "选区死黑试调"),
+        ),
+        active_enum_idle=(("whole_shadow_kind", "none"), ("roi_shadow_kind", "none"), ("final_trial_shadow_kind", "none")),
+        active_nonzero_ints=("chromatic_shadow_only_trials", "blocked_black_trials", "near_black_crush_trials", "roi_shadow_crush_trials", "moody_intent_trials"),
+        finalize_fields=(
+            _fin("whole_shadow_kind", "shadow_crush_kind"), _fin("whole_shadow_tone", "shadow_chromatic_tone"),
+            _fin("whole_black_percent", "black_percent"), _fin("whole_all_near_black_percent", "all_near_black_percent"),
+            _fin("chromatic_shadow_only_trials"), _fin("blocked_black_trials"), _fin("near_black_crush_trials"),
+            _fin("roi_shadow_crush_trials"), _fin("moody_intent_trials"),
+            _fin("final_trial_shadow_kind", mode="truthy"), _fin("final_trial_shadow_tone", mode="truthy"),
+        ),
+        otel_attrs=(
+            _oa_e("shadow_crush_kind", "crush_kind", _VALID_SHADOW_CRUSH_KINDS), _oa_e("shadow_chromatic_tone", "chromatic_tone", _VALID_SHADOW_CHROMATIC_TONES),
+            _oa_e("roi_shadow_crush_kind", "roi_crush_kind", _VALID_SHADOW_CRUSH_KINDS), _oa_e("roi_shadow_chromatic_tone", "roi_chromatic_tone", _VALID_SHADOW_CHROMATIC_TONES),
+            _oa_e("final_trial_shadow_kind", "final_crush_kind", _VALID_SHADOW_CRUSH_KINDS), _oa_e("final_trial_shadow_tone", "final_chromatic_tone", _VALID_SHADOW_CHROMATIC_TONES),
+            _oa_f("black_percent", "black_percent", 0.0, 100.0), _oa_f("all_near_black_percent", "all_near_black_percent", 0.0, 100.0),
+            _oa_f("roi_all_near_black_percent", "roi_all_near_black_percent", 0.0, 100.0), _oa_b("chromatic_shadow_only", "chromatic_only"),
+            _oa_b("shadow_guard_triggered", "guard_triggered"), _oa_f("all_channels_floor_delta", "all_channels_floor_delta", -1.0, 1.0, 5),
+            _oa_f("all_channels_near_floor_delta", "all_channels_near_floor_delta", -1.0, 1.0, 5), _oa_i("chromatic_shadow_only_trials", "chromatic_only_trials"),
+            _oa_i("blocked_black_trials", "blocked_black_trials"), _oa_i("near_black_crush_trials", "near_black_crush_trials"),
+            _oa_i("roi_shadow_crush_trials", "roi_crush_trials"), _oa_i("moody_intent_trials", "moody_intent_trials"),
+        ),
+        base_extra_fn=lambda d, z: _pair_extra(d, "whole_black_percent", "whole_all_near_black_percent", " (纯黑 {:.1f}%, <=5近黑 {:.1f}%)", " (all 0 {:.1f}%, <=5 {:.1f}%)", z),
+    ),
+    GroundingSpec(
+        name="curve_grounding", otel_prefix="curve",
+        enum_fields=(_EF("baseline_status", _VALID_CURVE_STATUSES, "identity"), _EF("final_curve_status", _VALID_CURVE_STATUSES)),
+        int_fields=(_IF("curve_trials"), _IF("guard_triggered_trials"), _IF("non_monotonic_trials"), _IF("washed_black_trials"), _IF("crushed_shadow_trials"), _IF("steep_midtone_trials"), _IF("matte_intent_trials")),
+        float_fields=(
+            _FF("baseline_black_point_y", 0.0, 1.0, 4), _FF("final_black_point_y", 0.0, 1.0, 4, required=False),
+            _FF("baseline_midtone_max_slope", -10_000.0, 10_000.0, 4), _FF("final_midtone_max_slope", -10_000.0, 10_000.0, 4, required=False),
+        ),
+        en_prefix="Curve grounding: ", zh_prefix="曲线影调核验：",
+        base_label_en="baseline", base_label_zh="基线", base_kind_key="baseline_status", base_kind_default="identity", final_kind_key="final_curve_status",
+        kind_zh={"identity": "线性默认", "clean": "正常", "matte_film_intent": "胶片雾感", "washed_black": "黑位偏灰", "crushed_shadows": "暗部死黑", "steep_midtone_slope": "中间调过陡", "non_monotonic": "非单调反转"},
+        counter_labels=(("curve_trials", "trials", "曲线试调"), ("guard_triggered_trials", "flagged", "触发拦截"), ("matte_intent_trials", "matte-intent", "雾感意图")),
+        active_enum_idle=(("baseline_status", "identity"), ("final_curve_status", "identity")),
+        active_nonzero_ints=("curve_trials", "guard_triggered_trials", "matte_intent_trials"),
+        finalize_fields=(
+            _fin("baseline_status", "curve_baseline_status"), _fin("curve_trials"), _fin("guard_triggered_trials", "curve_guard_triggered_trials"),
+            _fin("matte_intent_trials", "curve_matte_intent_trials"), _fin("final_curve_status", mode="truthy"),
+            _fin("final_black_point_y", "curve_black_point_y", "not_none"), _fin("final_midtone_max_slope", "curve_midtone_max_slope", "not_none"),
+        ),
+        otel_attrs=(
+            _oa_e("curve_status", "status", _VALID_CURVE_STATUSES), _oa_e("curve_baseline_status", "baseline_status", _VALID_CURVE_STATUSES),
+            _oa_e("final_curve_status", "final_status", _VALID_CURVE_STATUSES), _oa_f("curve_black_point_y", "black_point_y", 0.0, 1.0, 4),
+            _oa_f("curve_midtone_max_slope", "midtone_max_slope", -10_000.0, 10_000.0, 4), _oa_b("curve_guard_triggered", "guard_triggered"),
+            _oa_i("curve_trials", "trials"), _oa_i("curve_guard_triggered_trials", "guard_triggered_trials"), _oa_i("curve_matte_intent_trials", "matte_intent_trials"),
+        ),
+        final_extra_fn=lambda d, z: _pair_extra(d, "final_black_point_y", "final_midtone_max_slope", " (黑位 {:.2f}, 斜率 {:.2f})", " (black={:.2f}, slope={:.2f})", z),
+    ),
+    GroundingSpec(
+        name="color_balance_grounding", otel_prefix="color_balance",
+        enum_fields=(
+            _EF("whole_balance_kind", _VALID_COLOR_BALANCE_KINDS, "neutral"), _EF("whole_dominant_cast", _VALID_COLOR_CAST_DIRECTIONS, "neutral"),
+            _EF("roi_balance_kind", _VALID_COLOR_BALANCE_KINDS), _EF("roi_dominant_cast", _VALID_COLOR_CAST_DIRECTIONS),
+            _EF("final_trial_balance_kind", _VALID_COLOR_BALANCE_KINDS), _EF("final_trial_dominant_cast", _VALID_COLOR_CAST_DIRECTIONS),
+        ),
+        int_fields=(_IF("neutral_shift_trials"), _IF("midtone_cast_trials"), _IF("skin_shift_trials"), _IF("wb_conflict_trials"), _IF("roi_balance_shift_trials"), _IF("creative_grade_trials")),
+        float_fields=(_FF("whole_midtone_chroma", 0.0, 300.0), _FF("whole_neutral_chroma", 0.0, 300.0)),
+        en_prefix="Color balance: ", zh_prefix="色彩平衡核验：",
+        base_label_en="whole", base_label_zh="全图", base_kind_key="whole_balance_kind", base_kind_default="neutral",
+        roi_kind_key="roi_balance_kind", final_kind_key="final_trial_balance_kind",
+        base_sub_key="whole_dominant_cast", roi_sub_key="roi_dominant_cast", final_sub_key="final_trial_dominant_cast", sub_idle="neutral",
+        kind_zh={"neutral": "中性", "split_tone_clean": "分离色调正常", "creative_grade_intent": "创意调色意图", "neutral_gray_shift": "中性灰偏色", "midtone_cast": "中间调偏色", "skin_tone_shift": "肤色偏移", "wb_grading_conflict": "白平衡/调色冲突"},
+        sub_zh={"neutral": "中性", "warm_amber": "暖琥珀", "yellow_cast": "偏黄", "green_cast": "偏绿", "teal_cyan": "青蓝", "cool_blue": "冷蓝", "magenta_cast": "偏洋红", "red_cast": "偏红"},
+        counter_labels=(
+            ("creative_grade_trials", "creative-grade", "创意调色"), ("wb_conflict_trials", "wb-conflict", "白平衡冲突"),
+            ("skin_shift_trials", "skin-shift", "肤色偏移试调"), ("neutral_shift_trials", "neutral-shift", "灰阶偏移试调"),
+            ("midtone_cast_trials", "midtone-cast", "中间调偏色试调"), ("roi_balance_shift_trials", "ROI-shift", "选区偏移试调"),
+        ),
+        active_enum_idle=(
+            ("whole_balance_kind", "neutral"), ("whole_dominant_cast", "neutral"), ("roi_balance_kind", "neutral"),
+            ("roi_dominant_cast", "neutral"), ("final_trial_balance_kind", "neutral"), ("final_trial_dominant_cast", "neutral"),
+        ),
+        active_nonzero_ints=("neutral_shift_trials", "midtone_cast_trials", "skin_shift_trials", "wb_conflict_trials", "roi_balance_shift_trials", "creative_grade_trials"),
+        finalize_active_enum_idle=(("whole_balance_kind", "neutral"), ("whole_dominant_cast", "neutral"), ("roi_balance_kind", "neutral"), ("final_trial_balance_kind", "neutral")),
+        finalize_fields=(
+            _fin("whole_balance_kind", "color_balance_kind"), _fin("whole_dominant_cast", "dominant_cast"),
+            _fin("whole_midtone_chroma", "midtone_chroma"), _fin("whole_neutral_chroma", "neutral_chroma"),
+            _fin("neutral_shift_trials"), _fin("midtone_cast_trials"), _fin("skin_shift_trials"), _fin("wb_conflict_trials"),
+            _fin("roi_balance_shift_trials"), _fin("creative_grade_trials"),
+            _fin("final_trial_balance_kind", mode="truthy"), _fin("final_trial_dominant_cast", mode="truthy"),
+        ),
+        otel_attrs=(
+            _oa_e("color_balance_kind", "balance_kind", _VALID_COLOR_BALANCE_KINDS), _oa_e("dominant_cast", "dominant_cast", _VALID_COLOR_CAST_DIRECTIONS),
+            _oa_e("roi_balance_kind", "roi_balance_kind", _VALID_COLOR_BALANCE_KINDS), _oa_e("roi_dominant_cast", "roi_dominant_cast", _VALID_COLOR_CAST_DIRECTIONS),
+            _oa_e("final_trial_balance_kind", "final_balance_kind", _VALID_COLOR_BALANCE_KINDS), _oa_e("final_trial_dominant_cast", "final_dominant_cast", _VALID_COLOR_CAST_DIRECTIONS),
+            _oa_f("midtone_chroma", "midtone_chroma", 0.0, 300.0), _oa_f("neutral_chroma", "neutral_chroma", 0.0, 300.0),
+            _oa_b("color_balance_guard_triggered", "guard_triggered"), _oa_i("neutral_shift_trials", "neutral_shift_trials"),
+            _oa_i("midtone_cast_trials", "midtone_cast_trials"), _oa_i("skin_shift_trials", "skin_shift_trials"),
+            _oa_i("wb_conflict_trials", "wb_conflict_trials"), _oa_i("roi_balance_shift_trials", "roi_balance_shift_trials"), _oa_i("creative_grade_trials", "creative_grade_trials"),
+        ),
+        base_extra_fn=lambda d, z: _pair_extra(d, "whole_midtone_chroma", "whole_neutral_chroma", " (中间调C*={:.1f}, 灰C*={:.1f})", " (mid C*={:.1f}, gray C*={:.1f})", z),
+    ),
+    GroundingSpec(
+        name="mask_stack_grounding", otel_prefix="mask_stack",
+        enum_fields=(_EF("baseline_stack_kind", _VALID_MASK_STACK_KINDS, "none"), _EF("final_stack_kind", _VALID_MASK_STACK_KINDS), _EF("final_backdrop_bleed_kind", _VALID_BACKDROP_BLEED_KINDS)),
+        int_fields=(
+            _IF("baseline_active_masks", 0, 4), _IF("baseline_isolated_masks", 0, 4), _IF("final_active_masks", 0, 4, required=False),
+            _IF("mask_trials"), _IF("stack_overfill_trials"), _IF("backdrop_bleed_trials"), _IF("isolation_dropped_trials"), _IF("feather_hard_trials"), _IF("isolated_stack_trials"),
+        ),
+        float_fields=(
+            _FF("baseline_overlap_percent", 0.0, 100.0), _FF("final_overlap_percent", 0.0, 100.0, required=False),
+            _FF("baseline_peak_ev", -12.0, 12.0), _FF("final_peak_ev", -12.0, 12.0, required=False),
+        ),
+        en_prefix="Mask stack: ", zh_prefix="局部蒙版核验：",
+        base_label_en="baseline", base_label_zh="基线", base_kind_key="baseline_stack_kind", base_kind_default="none", final_kind_key="final_stack_kind",
+        kind_zh={"none": "无局部蒙版", "clean": "正常", "isolated_stack": "隔离保护组合", "stack_overfill": "叠加过量", "backdrop_halo_bleed": "背景光晕溢出", "isolation_guard_dropped": "隔离保护失效", "feather_too_hard": "羽化过硬"},
+        counter_labels=(
+            ("mask_trials", "trials", "试调"), ("stack_overfill_trials", "overfill", "过量叠加"), ("backdrop_bleed_trials", "bleed", "背景溢光"),
+            ("isolation_dropped_trials", "iso-drop", "隔离失效"), ("feather_hard_trials", "hard-feather", "羽化过硬"), ("isolated_stack_trials", "isolated", "隔离正常"),
+        ),
+        active_enum_idle=(("baseline_stack_kind", "none"), ("final_stack_kind", "none")),
+        active_nonzero_ints=("baseline_active_masks", "mask_trials", "stack_overfill_trials", "backdrop_bleed_trials", "isolation_dropped_trials", "feather_hard_trials", "isolated_stack_trials", "final_active_masks"),
+        finalize_active_nonzero_ints=("baseline_active_masks", "mask_trials", "stack_overfill_trials", "backdrop_bleed_trials", "isolation_dropped_trials", "feather_hard_trials", "isolated_stack_trials"),
+        finalize_fields=(
+            _fin("baseline_stack_kind", "mask_stack_kind"), _fin("baseline_active_masks", "active_mask_count"),
+            _fin("mask_trials"), _fin("stack_overfill_trials"), _fin("backdrop_bleed_trials"), _fin("isolation_dropped_trials"),
+            _fin("feather_hard_trials"), _fin("isolated_stack_trials"), _fin("final_stack_kind", mode="truthy"),
+            _fin("final_active_masks", mode="not_none"), _fin("final_overlap_percent", mode="not_none"),
+            _fin("final_peak_ev", mode="not_none"), _fin("final_backdrop_bleed_kind", mode="truthy"),
+        ),
+        otel_attrs=(
+            _oa_e("mask_stack_kind", "stack_kind", _VALID_MASK_STACK_KINDS), _oa_e("final_stack_kind", "final_stack_kind", _VALID_MASK_STACK_KINDS),
+            _oa_e("backdrop_bleed_kind", "backdrop_bleed_kind", _VALID_BACKDROP_BLEED_KINDS), _oa_e("final_backdrop_bleed_kind", "final_backdrop_bleed_kind", _VALID_BACKDROP_BLEED_KINDS),
+            _oa_i("active_mask_count", "active_masks", 4), _oa_i("isolated_mask_count", "isolated_masks", 4), _oa_i("final_active_masks", "final_active_masks", 4),
+            _oa_f("mask_overlap_percent", "overlap_percent", 0.0, 100.0), _oa_f("final_overlap_percent", "final_overlap_percent", 0.0, 100.0),
+            _oa_f("mask_peak_ev", "peak_ev", -12.0, 12.0), _oa_f("final_peak_ev", "final_peak_ev", -12.0, 12.0), _oa_b("mask_guard_triggered", "guard_triggered"),
+            _oa_i("mask_trials", "mask_trials"), _oa_i("stack_overfill_trials", "stack_overfill_trials"), _oa_i("backdrop_bleed_trials", "backdrop_bleed_trials"),
+            _oa_i("isolation_dropped_trials", "isolation_dropped_trials"), _oa_i("feather_hard_trials", "feather_hard_trials"), _oa_i("isolated_stack_trials", "isolated_stack_trials"),
+        ),
+        base_extra_fn=_ms_base_extra, final_extra_fn=_ms_final_extra,
+    ),
 )
-_CLIPPING_GROUNDING_FLOAT_KEYS = (
-    "whole_white_percent",
-    "whole_all_white_percent",
-    "roi_white_percent",
-    "roi_all_white_percent",
+GROUNDING_SPECS_BY_NAME: dict[str, GroundingSpec] = {spec.name: spec for spec in GROUNDING_SPECS}
+GROUNDING_DIAG_PREFIXES: tuple[str, ...] = tuple(
+    p for spec in GROUNDING_SPECS for p in (spec.en_prefix.rstrip(), spec.zh_prefix)
 )
-_CLIPPING_GROUNDING_STR_KEYS = (
-    "whole_clip_kind",
-    "roi_clip_kind",
-    "final_trial_clip_kind",
-)
+
+
+def validate_replay_bounded_float(value: Any, *, lo: float, hi: float, label: str) -> float:
+    """Validate a finite bounded float for trace replay, rejecting bools and huge ints."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"Invalid {label} in trace record.")
+    if isinstance(value, int) and (value < int(lo) - 1 or value > int(hi) + 1):
+        raise ValueError(f"Invalid {label} in trace record.")
+    try:
+        num = float(value)
+    except (OverflowError, TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid {label} in trace record.") from exc
+    if not math.isfinite(num) or not lo <= num <= hi:
+        raise ValueError(f"Invalid {label} in trace record.")
+    return num
+
+
+def validate_grounding_block(spec: GroundingSpec, raw: Any) -> dict[str, Any]:
+    """Strictly validate a grounding diagnostic dict against its declarative spec."""
+    if not isinstance(raw, dict) or not (set(raw) <= spec.allowed_keys):
+        raise ValueError(f"Invalid {spec.name} in trace record.")
+    for f in spec.enum_fields:
+        val = raw.get(f.name)
+        if not (val is None and f.default is None) and (not isinstance(val, str) or val not in f.allowed):
+            raise ValueError(f"Invalid {spec.name}.{f.name} in trace record.")
+    for f in spec.int_fields:
+        val = raw.get(f.name)
+        if not (val is None and not f.required) and (type(val) is not int or not f.lo <= val <= f.hi):
+            raise ValueError(f"Invalid {spec.name}.{f.name} in trace record.")
+    for f in spec.float_fields:
+        val = raw.get(f.name)
+        if not (val is None and not f.required):
+            validate_replay_bounded_float(val, lo=f.lo, hi=f.hi, label=f"{spec.name}.{f.name}")
+    return raw
+
+
+def sanitize_grounding_block(spec: GroundingSpec, raw: Any) -> dict[str, Any] | None:
+    """Sanitize an untrusted grounding diagnostic dict with allowlists and bounds clamping."""
+    if not isinstance(raw, dict):
+        return None
+    out: dict[str, Any] = {}
+    for f in spec.int_fields:
+        val = raw.get(f.name)
+        if val is not None and isinstance(val, (int, np.integer)) and not isinstance(val, (bool, np.bool_)) and f.lo <= int(val) <= f.hi:
+            out[f.name] = int(val)
+    for f in spec.float_fields:
+        val = raw.get(f.name)
+        if val is None:
+            continue
+        if f.drop_negative:
+            if f.lo != 0.0 or f.digits != 2:
+                raise ValueError(f"drop_negative requires lo=0.0 and digits=2 on {spec.name}.{f.name}")
+            raw_v = _safe_opt_float(val)
+            fval = None if raw_v is None else min(f.hi, raw_v)
+        else:
+            fval = _safe_opt_clamped_float(val, lo=f.lo, hi=f.hi, digits=f.digits)
+        if fval is not None:
+            out[f.name] = fval
+    for f in spec.enum_fields:
+        val = raw.get(f.name)
+        if f.default is not None:
+            out[f.name] = val if isinstance(val, str) and val in f.allowed else f.default
+        elif isinstance(val, str) and val in f.allowed:
+            out[f.name] = val
+    return out
+
+
+def grounding_block_is_active(spec: GroundingSpec, data: dict[str, Any], *, for_finalize: bool = False) -> bool:
+    """Return True when a grounding block has non-idle baseline, ROI, or trial signals."""
+    enums = spec.finalize_active_enum_idle if for_finalize and spec.finalize_active_enum_idle is not None else spec.active_enum_idle
+    ints = spec.finalize_active_nonzero_ints if for_finalize and spec.finalize_active_nonzero_ints is not None else spec.active_nonzero_ints
+    req_keys = (spec.base_kind_key, spec.base_sub_key)
+    for key, idle in enums:
+        val = str(data.get(key) or (idle if key in req_keys else ""))
+        if val and val != idle:
+            return True
+    return any(data.get(k) is not None and int(data.get(k) or 0) > 0 for k in ints)
+
+
+def populate_grounding_finalize_detail(finalize_detail: dict[str, Any], grounding_diags: dict[str, dict[str, Any]]) -> None:
+    """Copy active grounding summaries into the `finalize` span detail dict."""
+    for spec in GROUNDING_SPECS:
+        diag = grounding_diags.get(spec.name)
+        if not isinstance(diag, dict) or not grounding_block_is_active(spec, diag, for_finalize=True):
+            continue
+        for fs in spec.finalize_fields:
+            if fs.mode == "always":
+                if fs.diag_key in diag:
+                    finalize_detail[fs.detail_key] = diag[fs.diag_key]
+            elif fs.mode == "truthy":
+                if val := diag.get(fs.diag_key):
+                    finalize_detail[fs.detail_key] = val
+            elif fs.mode == "not_none":
+                if (val := diag.get(fs.diag_key)) is not None:
+                    finalize_detail[fs.detail_key] = val
+            else:
+                raise ValueError(f"Unknown GroundingFinalizeField.mode: {fs.mode!r}")
+
+
+def _format_sub_tag(sub_val: str, spec: GroundingSpec, *, zh: bool) -> str:
+    if not sub_val or sub_val == spec.sub_idle:
+        return ""
+    return f"[{(spec.sub_zh or {}).get(sub_val, sub_val)}]" if zh else f" [{sub_val}]"
+
+
+def format_grounding_diagnostics_line(spec: GroundingSpec, data: Any, *, zh: bool) -> str | None:
+    """Format one grounding diagnostic block into an EN or ZH summary line, or None if idle."""
+    if not isinstance(data, dict) or not data or not grounding_block_is_active(spec, data):
+        return None
+    def _entry(lbl: str, val: str, sub_key: str, extra: str = "") -> str:
+        disp = spec.kind_zh.get(val, val) if zh else val
+        sub = _format_sub_tag(str(data.get(sub_key) or (spec.sub_idle if sub_key == spec.base_sub_key else "")), spec, zh=zh) if sub_key else ""
+        return f"{lbl}={disp}{sub}{extra}"
+    base_extra = spec.base_extra_fn(data, zh) if spec.base_extra_fn else ""
+    parts = [_entry(spec.base_label_zh if zh else spec.base_label_en, str(data.get(spec.base_kind_key) or spec.base_kind_default), spec.base_sub_key, base_extra)]
+    if spec.roi_kind_key and (roi_val := str(data.get(spec.roi_kind_key) or "")):
+        parts.append(_entry("选区" if zh else "ROI", roi_val, spec.roi_sub_key))
+    parts.extend(f"{zl if zh else el}={int(data.get(k) or 0)}" for k, el, zl in spec.counter_labels if int(data.get(k) or 0) > 0)
+    if final_val := str(data.get(spec.final_kind_key) or ""):
+        parts.append(_entry("终版" if zh else "final", final_val, spec.final_sub_key, spec.final_extra_fn(data, zh) if spec.final_extra_fn else ""))
+    return (spec.zh_prefix if zh else spec.en_prefix) + " · ".join(parts)
+
+
+def export_grounding_otel_attrs(detail: dict[str, Any], span_attrs: dict[str, Any]) -> None:
+    """Populate bounded, typed grounding OpenTelemetry span attributes for all specs."""
+    for spec in GROUNDING_SPECS:
+        for attr in spec.otel_attrs:
+            val = detail.get(attr.detail_key)
+            if val is None:
+                continue
+            out_key = f"{spec.otel_prefix}.{attr.attr_name}"
+            if attr.kind == "bool":
+                if isinstance(val, bool):
+                    span_attrs[out_key] = val
+            elif attr.kind not in ("enum", "int", "float"):
+                raise ValueError(f"Unknown GroundingOtelAttr.kind: {attr.kind!r}")
+            elif isinstance(val, bool):
+                continue
+            elif attr.kind == "enum":
+                if isinstance(val, str) and val in attr.allowed:
+                    span_attrs[out_key] = val
+            elif attr.kind == "int":
+                if isinstance(val, int) and int(attr.lo) <= val <= int(attr.hi):
+                    span_attrs[out_key] = val
+            elif (flt := _safe_opt_clamped_float(val, lo=attr.lo, hi=attr.hi, digits=attr.digits)) is not None:
+                span_attrs[out_key] = flt
 _COMPACTION_SUMMARY_INT_KEYS = (
     "turns_compacted",
     "total_tokens_saved",
@@ -230,6 +761,55 @@ _FAULT_RECOVERY_INT_KEYS = (
     "mask_coercions",
     "oscillations_detected",
 )
+_VALID_STEER_IDS = frozenset(("subtler", "stronger", "protect_highlights", "tighter_mask", "keep_colors"))
+_STEER_LABELS_EN_ZH: dict[str, tuple[str, str]] = {
+    "subtler": ("Make it subtler", "更含蓄一些"),
+    "stronger": ("Push it a bit further", "再加强一点"),
+    "protect_highlights": ("More nuanced highlights", "高光层次更细腻"),
+    "tighter_mask": ("Reduce mask feather", "收紧蒙版羽化"),
+    "keep_colors": ("Keep colors, refine light only", "保留色彩，只调光影"),
+}
+_STEER_ROOT_NAMES_EN_ZH: dict[str, tuple[str, str]] = {
+    "exposure_ev": ("Exposure", "曝光"),
+    "raw_options": ("White balance", "白平衡"),
+    "contrast": ("Contrast", "对比度"),
+    "saturation": ("Saturation", "饱和度"),
+    "rgb_curve": ("RGB curve", "RGB 曲线"),
+    "highlights": ("Highlights", "高光"),
+    "shadows": ("Shadows", "阴影"),
+    "whites": ("Whites", "白色"),
+    "blacks": ("Blacks", "黑色"),
+    "vibrance": ("Vibrance", "自然饱和度"),
+    "composition": ("Crop & straighten", "裁剪与拉直"),
+    "color_mixer": ("Color Mixer", "混色器"),
+    "color_grading": ("Color Grading", "三色调色"),
+    "local_gradients": ("Local masks", "局部蒙版"),
+    "lens_corrections": ("Lens corrections", "镜头校正"),
+    "detail": ("Detail", "细节"),
+    "base_rendering": ("Base rendering", "基础显影"),
+    "spots": ("Spot removal", "污点修复"),
+    "erased_to_baseline": ("erased look to baseline", "效果回退清零"),
+}
+_VALID_BACKTRACK_REASONS = frozenset((
+    "fallback_best_candidate",
+    "omitted_actions_recovered_best",
+    "final_blocked",
+    "final_score_regressed",
+))
+_BACKTRACK_REASON_LABELS: dict[str, tuple[str, str]] = {
+    "fallback_best_candidate": ("fallback to best trial", "回退至最优试调"),
+    "omitted_actions_recovered_best": ("recovered omitted actions", "恢复遗漏建议"),
+    "final_blocked": ("final trial blocked", "终版试调未通过校验"),
+    "final_score_regressed": ("final score regressed", "终版评分回落"),
+}
+
+
+def _friendly_steer_token(token: str, zh: bool) -> str:
+    root = str(token or "").split(".", 1)[0].split(":", 1)[0].strip()
+    pair = _STEER_ROOT_NAMES_EN_ZH.get(root)
+    if pair is not None:
+        return pair[1 if zh else 0]
+    return "其他参数" if zh else "other control"
 _TURN_COMPACTION_INT_KEYS = (
     "before_est_tokens",
     "after_est_tokens",
@@ -317,6 +897,19 @@ def _safe_opt_float(value: Any) -> float | None:
             return None
         if math.isfinite(num) and num >= 0.0:
             return round(num, 2)
+    return None
+
+
+def _safe_opt_clamped_float(value: Any, *, lo: float, hi: float, digits: int = 4) -> float | None:
+    if value is None or isinstance(value, (bool, np.bool_)):
+        return None
+    if isinstance(value, (int, float, np.integer, np.floating)):
+        try:
+            num = float(value)
+        except (OverflowError, TypeError, ValueError):
+            return None
+        if math.isfinite(num):
+            return round(max(lo, min(hi, num)), digits)
     return None
 
 
@@ -446,7 +1039,9 @@ def summarize_trace_diagnostics(record: dict[str, Any]) -> dict[str, Any]:
         raw_ollama = diag.get("ollama_summary")
         raw_fault = diag.get("fault_recovery")
         raw_tg = diag.get("trajectory_guard")
-        raw_cg = diag.get("clipping_grounding")
+        raw_grounding = {spec.name: diag.get(spec.name) for spec in GROUNDING_SPECS}
+        raw_cr = diag.get("candidate_refinement")
+        raw_bt = diag.get("backtracked_trial")
     else:
         raw_per_turn = record.get("per_turn")
         raw_compaction = record.get("compaction")
@@ -454,7 +1049,9 @@ def summarize_trace_diagnostics(record: dict[str, Any]) -> dict[str, Any]:
         raw_ollama = record.get("ollama")
         raw_fault = record.get("fault_recovery")
         raw_tg = record.get("trajectory_guard")
-        raw_cg = record.get("clipping_grounding")
+        raw_grounding = {spec.name: record.get(spec.name) for spec in GROUNDING_SPECS}
+        raw_cr = record.get("candidate_refinement")
+        raw_bt = record.get("backtracked_trial")
 
     per_turn = _sanitize_per_turn_diagnostics(raw_per_turn)
     compaction = _allowlist_dict(raw_compaction, int_keys=_COMPACTION_SUMMARY_INT_KEYS)
@@ -500,25 +1097,75 @@ def summarize_trace_diagnostics(record: dict[str, Any]) -> dict[str, Any]:
                     for item in raw_list[:8]
                     if isinstance(item, str) and item.strip()
                 ]
-    clipping_grounding = _allowlist_dict(
-        raw_cg,
-        int_keys=_CLIPPING_GROUNDING_INT_KEYS,
-        float_keys=_CLIPPING_GROUNDING_FLOAT_KEYS,
-        str_keys=_CLIPPING_GROUNDING_STR_KEYS,
-    )
-    if clipping_grounding is not None:
-        for fkey in _CLIPPING_GROUNDING_FLOAT_KEYS:
-            if fkey in clipping_grounding:
-                clipping_grounding[fkey] = min(100.0, clipping_grounding[fkey])
-        wk = str(clipping_grounding.get("whole_clip_kind") or "")
-        clipping_grounding["whole_clip_kind"] = wk if wk in _VALID_CLIP_KINDS else "none"
-        for opt_kind in ("roi_clip_kind", "final_trial_clip_kind"):
-            if opt_kind in clipping_grounding:
-                val = str(clipping_grounding[opt_kind] or "")
-                if val in _VALID_CLIP_KINDS:
-                    clipping_grounding[opt_kind] = val
+    grounding_blocks = {
+        spec.name: sanitize_grounding_block(spec, raw_grounding[spec.name])
+        for spec in GROUNDING_SPECS
+    }
+
+    candidate_refinement: dict[str, Any] | None = None
+    if isinstance(raw_cr, dict):
+        steer_id = str(raw_cr.get("steer_id") or "")
+        if steer_id in _VALID_STEER_IDS:
+            within_scope = _safe_bool(raw_cr.get("within_scope"))
+            has_proposal = _safe_bool(raw_cr["has_proposal"]) if "has_proposal" in raw_cr else within_scope
+            cr_clean: dict[str, Any] = {
+                "steer_id": steer_id,
+                "selected_subset_only": _safe_bool(raw_cr.get("selected_subset_only")),
+                "has_proposal": has_proposal,
+                "within_scope": within_scope,
+            }
+            cr_tidx = _safe_opt_nonneg_int(raw_cr.get("trial_index"))
+            if cr_tidx is not None and 1 <= cr_tidx <= 32:
+                cr_clean["trial_index"] = cr_tidx
+            for lkey in ("changed", "out_of_scope", "magnitude_violations"):
+                raw_list = raw_cr.get(lkey)
+                if isinstance(raw_list, (list, tuple)):
+                    cleaned_items: list[str] = []
+                    for item in raw_list:
+                        if len(cleaned_items) >= 8:
+                            break
+                        if not isinstance(item, str):
+                            continue
+                        cleaned = _clean_bounded_str(item, 64).strip()
+                        root = cleaned.split(".", 1)[0].split(":", 1)[0].strip()
+                        if root in _STEER_ROOT_NAMES_EN_ZH:
+                            cleaned_items.append(cleaned)
+                    cr_clean[lkey] = cleaned_items
                 else:
-                    clipping_grounding.pop(opt_kind, None)
+                    cr_clean[lkey] = []
+            cr_clean["within_scope"] = bool(
+                within_scope
+                and has_proposal
+                and not cr_clean["out_of_scope"]
+                and not cr_clean["magnitude_violations"]
+            )
+            candidate_refinement = cr_clean
+
+    backtracked_trial: dict[str, Any] | None = None
+    if isinstance(raw_bt, dict):
+        to_idx = _safe_opt_nonneg_int(raw_bt.get("to_trial_index"))
+        if to_idx is not None and 1 <= to_idx <= 32:
+            raw_reason = raw_bt.get("reason")
+            bt_reason = (
+                raw_reason
+                if isinstance(raw_reason, str) and raw_reason in _VALID_BACKTRACK_REASONS
+                else "fallback_best_candidate"
+            )
+            bt_clean: dict[str, Any] = {
+                "to_trial_index": to_idx,
+                "reason": bt_reason,
+            }
+            from_idx = _safe_opt_nonneg_int(raw_bt.get("from_trial_index"))
+            if from_idx is not None and 1 <= from_idx <= 32 and from_idx != to_idx:
+                bt_clean["from_trial_index"] = from_idx
+            from_score = _safe_opt_clamped_float(raw_bt.get("from_score"), lo=0.0, hi=100.0, digits=1)
+            if from_score is not None:
+                bt_clean["from_score"] = from_score
+            to_score = _safe_opt_clamped_float(raw_bt.get("to_score"), lo=0.0, hi=100.0, digits=1)
+            if to_score is not None:
+                bt_clean["to_score"] = to_score
+            backtracked_trial = bt_clean
+
     summary = {
         "run_id": _clean_bounded_str(record.get("run_id"), 64),
         "protocol": _clean_bounded_str(record.get("protocol"), 32),
@@ -537,7 +1184,9 @@ def summarize_trace_diagnostics(record: dict[str, Any]) -> dict[str, Any]:
         "ollama": ollama,
         "fault_recovery": fault_recovery,
         "trajectory_guard": trajectory_guard,
-        "clipping_grounding": clipping_grounding,
+        **grounding_blocks,
+        "candidate_refinement": candidate_refinement,
+        "backtracked_trial": backtracked_trial,
         "per_turn": per_turn,
     }
     sanitized = sanitize_trace_value(summary)
@@ -890,67 +1539,89 @@ def _format_run_lines(summary: dict[str, Any], index: int, *, zh: bool) -> tuple
         if tg_parts:
             lines.append(("轨迹与风格防漂移：" if zh else "Trajectory guard: ") + " · ".join(tg_parts))
 
-    cg = summary.get("clipping_grounding")
-    if isinstance(cg, dict) and cg:
-        wk = str(cg.get("whole_clip_kind") or "none")
-        rk = str(cg.get("roi_clip_kind") or "")
-        fk = str(cg.get("final_trial_clip_kind") or "")
-        c_only = int(cg.get("chromatic_only_trials") or 0)
-        n_blow = int(cg.get("neutral_blowout_trials") or 0)
-        r_blow = int(cg.get("roi_blowout_trials") or 0)
-        if (
-            wk != "none"
-            or (rk and rk != "none")
-            or (fk and fk != "none")
-            or c_only > 0
-            or n_blow > 0
-            or r_blow > 0
-        ):
-            kind_zh = {
-                "none": "无明显溢出",
-                "single_channel": "单通道饱和",
-                "dual_channel": "双通道溢出",
-                "neutral_blowout": "三通道纯白死白",
-            }
-            cg_parts: list[str] = []
-            w_any = cg.get("whole_white_percent")
-            w_all = cg.get("whole_all_white_percent")
-            if zh:
-                pct_bit = (
-                    f" (任一 {w_any:.1f}%, 全通道 {w_all:.1f}%)"
-                    if w_any is not None and w_all is not None
-                    else ""
-                )
-                cg_parts.append(f"全图={kind_zh.get(wk, wk)}{pct_bit}")
-                if rk:
-                    cg_parts.append(f"选区={kind_zh.get(rk, rk)}")
-                if c_only > 0:
-                    cg_parts.append(f"单通道试调={c_only}")
-                if n_blow > 0:
-                    cg_parts.append(f"全通道死白试调={n_blow}")
-                if r_blow > 0:
-                    cg_parts.append(f"选区死白试调={r_blow}")
-                if fk:
-                    cg_parts.append(f"终版={kind_zh.get(fk, fk)}")
-                lines.append("高光溢出核验：" + " · ".join(cg_parts))
+    for spec in GROUNDING_SPECS:
+        g_line = format_grounding_diagnostics_line(spec, summary.get(spec.name), zh=zh)
+        if g_line is not None:
+            lines.append(g_line)
+
+    cr = summary.get("candidate_refinement")
+    if isinstance(cr, dict) and cr:
+        steer_id = str(cr.get("steer_id") or "")
+        if steer_id in _VALID_STEER_IDS:
+            steer_pair = _STEER_LABELS_EN_ZH.get(steer_id, (steer_id, steer_id))
+            steer_label = steer_pair[1 if zh else 0]
+            cr_parts: list[str] = [steer_label]
+            cr_tidx = cr.get("trial_index")
+            subset_only = bool(cr.get("selected_subset_only"))
+            if cr_tidx is not None:
+                if zh:
+                    cr_parts.append(f"试调 #{cr_tidx}" + ("（部分项）" if subset_only else ""))
+                else:
+                    cr_parts.append(f"Trial #{cr_tidx}" + (" (subset)" if subset_only else ""))
+            elif subset_only:
+                cr_parts.append("部分项" if zh else "subset")
+            if not cr.get("has_proposal"):
+                cr_parts.append("未返回可执行提案" if zh else "no executable proposal")
+            elif cr.get("within_scope"):
+                changed = [
+                    x for x in dict.fromkeys(_friendly_steer_token(t, zh) for t in (cr.get("changed") or ()))
+                    if x
+                ][:4]
+                if changed:
+                    changed_txt = ("、".join(changed) if zh else ", ".join(changed))
+                    cr_parts.append(f"范围合规（仅更新：{changed_txt}）" if zh else f"within scope (updated {changed_txt})")
+                else:
+                    cr_parts.append("范围合规" if zh else "within scope")
             else:
-                pct_bit = (
-                    f" (any {w_any:.1f}%, all {w_all:.1f}%)"
-                    if w_any is not None and w_all is not None
-                    else ""
+                issues: list[str] = []
+                oos = [
+                    x for x in dict.fromkeys(_friendly_steer_token(t, zh) for t in (cr.get("out_of_scope") or ()))
+                    if x
+                ][:4]
+                mag = [
+                    x for x in dict.fromkeys(_friendly_steer_token(t, zh) for t in (cr.get("magnitude_violations") or ()))
+                    if x
+                ][:4]
+                if oos:
+                    issues.append(("超出范围：" + "、".join(oos)) if zh else ("outside scope: " + ", ".join(oos)))
+                if mag:
+                    issues.append(("幅度/方向偏离：" + "、".join(mag)) if zh else ("magnitude/direction drift: " + ", ".join(mag)))
+                if not issues:
+                    issues.append("与原候选无变化" if zh else "no change from candidate")
+                sep = "；" if zh else "; "
+                cr_parts.append(
+                    f"风格偏移（{sep.join(issues)}）" if zh else f"style drift ({sep.join(issues)})"
                 )
-                cg_parts.append(f"whole={wk}{pct_bit}")
-                if rk:
-                    cg_parts.append(f"ROI={rk}")
-                if c_only > 0:
-                    cg_parts.append(f"chromatic-only trials={c_only}")
-                if n_blow > 0:
-                    cg_parts.append(f"neutral-blowout trials={n_blow}")
-                if r_blow > 0:
-                    cg_parts.append(f"ROI-blowout trials={r_blow}")
-                if fk:
-                    cg_parts.append(f"final={fk}")
-                lines.append("Clipping grounding: " + " · ".join(cg_parts))
+            lines.append(("候选微调：" if zh else "Candidate refinement: ") + " · ".join(cr_parts))
+
+    bt = summary.get("backtracked_trial")
+    if isinstance(bt, dict) and bt and bt.get("to_trial_index") is not None:
+        to_idx = int(bt["to_trial_index"])
+        from_idx = bt.get("from_trial_index")
+        bt_parts: list[str] = []
+        if from_idx is not None:
+            bt_parts.append(f"试调 #{from_idx} → #{to_idx}" if zh else f"Trial #{from_idx} -> #{to_idx}")
+        else:
+            bt_parts.append(f"回退至试调 #{to_idx}" if zh else f"to Trial #{to_idx}")
+        from_score = bt.get("from_score")
+        to_score = bt.get("to_score")
+        if to_score is not None:
+            if from_score is not None:
+                bt_parts.append(
+                    f"评分 {float(from_score):.1f} → {float(to_score):.1f}"
+                    if zh
+                    else f"score {float(from_score):.1f} -> {float(to_score):.1f}"
+                )
+            else:
+                bt_parts.append(
+                    f"评分 {float(to_score):.1f}/100"
+                    if zh
+                    else f"score {float(to_score):.1f}/100"
+                )
+        reason_raw = str(bt.get("reason") or "fallback_best_candidate")
+        reason_pair = _BACKTRACK_REASON_LABELS.get(reason_raw, (reason_raw, reason_raw))
+        bt_parts.append(reason_pair[1 if zh else 0])
+        lines.append(("试调回退：" if zh else "Trial backtrack: ") + " · ".join(bt_parts))
 
     per_turn = summary.get("per_turn") or []
     if not per_turn:
@@ -1110,7 +1781,24 @@ def format_run_diagnostics_html(records: Iterable[dict[str, Any]], *, zh: bool =
                 )
             elif line.startswith(("Aborted:", "中止原因：")):
                 row_html.append(f'<p style="margin:2px 0; color:#f08b8b;">{escape(line, quote=True)}</p>')
-            elif line.startswith(("Compaction:", "上下文压缩：", "Context budget:", "上下文预算：", "Ollama summary:", "Ollama 汇总：", "Trajectory guard:", "轨迹与风格防漂移：", "Clipping grounding:", "高光溢出核验：")):
+            elif line.startswith(("Trial backtrack:", "试调回退：")):
+                row_html.append(f'<p style="margin:2px 0; color:#f1c58c;">{escape(line, quote=True)}</p>')
+            elif line.startswith(("Candidate refinement:", "候选微调：")):
+                cr_color = (
+                    "#f1c58c"
+                    if any(
+                        m in line
+                        for m in (
+                            " · style drift (",
+                            " · 风格偏移（",
+                            " · no executable proposal",
+                            " · 未返回可执行提案",
+                        )
+                    )
+                    else "#9fc6ff"
+                )
+                row_html.append(f'<p style="margin:2px 0; color:{cr_color};">{escape(line, quote=True)}</p>')
+            elif line.startswith(("Compaction:", "上下文压缩：", "Context budget:", "上下文预算：", "Ollama summary:", "Ollama 汇总：", "Trajectory guard:", "轨迹与风格防漂移：", *GROUNDING_DIAG_PREFIXES)):
                 row_html.append(f'<p style="margin:2px 0; color:#9fc6ff;">{escape(line, quote=True)}</p>')
             else:
                 row_html.append(f'<p style="margin:2px 0; color:#dcdcdc;">{escape(line, quote=True)}</p>')
@@ -1183,22 +1871,52 @@ def export_otel_spans(
                         val = tb.get(key)
                         if isinstance(val, (int, float)) and not isinstance(val, bool):
                             span_attrs[f"budget.{key}"] = val
-                for c_key in (
-                    "highlight_clip_kind",
-                    "roi_highlight_clip_kind",
-                    "final_trial_clip_kind",
-                    "white_percent",
-                    "all_white_percent",
-                    "roi_all_white_percent",
-                    "chromatic_ceiling_only",
-                    "all_channels_ceiling_delta",
-                    "chromatic_only_trials",
-                    "neutral_blowout_trials",
-                    "roi_blowout_trials",
+                export_grounding_otel_attrs(detail, span_attrs)
+                if detail.get("has_candidate_refinement") is True:
+                    span_attrs["steering.active"] = True
+                for src_key, attr_name, expected_kind in (
+                    ("candidate_steer_id", "steer_id", "str"),
+                    ("candidate_trial_index", "trial_index", "int"),
+                    ("steering_within_scope", "within_scope", "bool"),
+                    ("candidate_refinement_within_scope", "final_within_scope", "bool"),
+                    ("candidate_refinement_has_proposal", "has_proposal", "bool"),
+                    ("candidate_refinement_drift_count", "drift_count", "int"),
                 ):
-                    c_val = detail.get(c_key)
-                    if isinstance(c_val, (str, int, float, bool)):
-                        span_attrs[f"clipping.{c_key}"] = c_val
+                    s_val = detail.get(src_key)
+                    if expected_kind == "str" and isinstance(s_val, str) and s_val in _VALID_STEER_IDS:
+                        span_attrs[f"steering.{attr_name}"] = s_val
+                    elif expected_kind == "bool" and isinstance(s_val, bool):
+                        span_attrs[f"steering.{attr_name}"] = s_val
+                    elif expected_kind == "int" and isinstance(s_val, int) and not isinstance(s_val, bool):
+                        if attr_name == "trial_index":
+                            if 1 <= s_val <= 32:
+                                span_attrs[f"steering.{attr_name}"] = s_val
+                        else:
+                            span_attrs[f"steering.{attr_name}"] = max(0, min(64, s_val))
+                if safe_node == "reflect" and safe_name == "backtrack_to_best":
+                    for b_key in ("from_trial_index", "to_trial_index"):
+                        b_val = detail.get(b_key)
+                        if isinstance(b_val, int) and not isinstance(b_val, bool) and 1 <= b_val <= 32:
+                            span_attrs[f"backtrack.{b_key}"] = b_val
+                    for b_key in ("from_score", "to_score"):
+                        b_val = detail.get(b_key)
+                        if isinstance(b_val, (int, float)) and not isinstance(b_val, bool) and math.isfinite(float(b_val)):
+                            span_attrs[f"backtrack.{b_key}"] = round(max(0.0, min(100.0, float(b_val))), 2)
+                    b_reason = detail.get("reason")
+                    if isinstance(b_reason, str) and b_reason in _VALID_BACKTRACK_REASONS:
+                        span_attrs["backtrack.reason"] = b_reason
+                if detail.get("backtracked") is True:
+                    span_attrs["backtrack.triggered"] = True
+                    for src_key, attr_name in (
+                        ("backtrack_from_trial_index", "from_trial_index"),
+                        ("backtrack_to_trial_index", "to_trial_index"),
+                    ):
+                        b_val = detail.get(src_key)
+                        if isinstance(b_val, int) and not isinstance(b_val, bool) and 1 <= b_val <= 32:
+                            span_attrs[f"backtrack.{attr_name}"] = b_val
+                    b_reason = detail.get("backtrack_reason")
+                    if isinstance(b_reason, str) and b_reason in _VALID_BACKTRACK_REASONS:
+                        span_attrs["backtrack.reason"] = b_reason
             with tracer.start_as_current_span(
                 f"photocoach.agent.{safe_node or 'step'}.{safe_name or 'op'}",
                 attributes=span_attrs,

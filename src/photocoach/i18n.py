@@ -185,13 +185,18 @@ def apply_workspace_language(window, lang: str) -> None:
         window._batch_dialog.set_language(lang)
     window.undo_button.setText("撤销" if zh else "Undo")
     window.redo_button.setText("重做" if zh else "Redo")
-    window.save_project_button.setText("保存" if zh else "Save")
-    window.photo_info_button.setText("信息" if zh else "Info")
-    window.export_button.setText("导出" if zh else "Export")
-    window.export_button.setToolTip(
-        "导出 JPEG 或 16 位 TIFF（可设置输出尺寸、质量与输出锐化）"
+    window.save_project_button.setText("保存工程" if zh else "Save project")
+    window.save_project_button.setToolTip(
+        "将无损编辑参数、快照与审计历史保存为 .photocoach 工程文件（Ctrl+S）。原始照片保持只读。"
         if zh
-        else "Export JPEG or 16-bit TIFF with output size, JPEG quality, and sharpening options"
+        else "Save non-destructive edits, snapshots, and audit history to a .photocoach project file (Ctrl+S). Originals stay read-only."
+    )
+    window.photo_info_button.setText("信息" if zh else "Info")
+    window.export_button.setText("导出成片" if zh else "Export image")
+    window.export_button.setToolTip(
+        "渲染并导出最终 JPEG 或 16 位 TIFF 成片至新文件（原始照片保持只读）"
+        if zh
+        else "Render and export a finished JPEG or 16-bit TIFF image to a new file (originals stay read-only)."
     )
     window.more_button.setText("更多" if zh else "More")
     if hasattr(window, "preview_details_action"):
@@ -203,7 +208,28 @@ def apply_workspace_language(window, lang: str) -> None:
     if not window.store.current or window.filename.text() in ("No photo open", "未打开照片"):
         window.filename.setText("未打开照片" if zh else "No photo open")
     if hasattr(window, "unsaved_label"):
-        window.unsaved_label.setText("未保存修改" if zh else "Unsaved changes")
+        window.unsaved_label.setText("● 未保存" if zh else "● Unsaved")
+        window.unsaved_label.setAccessibleName("存在未保存的工程修改" if zh else "Unsaved project changes")
+        window.unsaved_label.setToolTip(
+            "当前照片有未保存的工程修改，点击“保存工程”(Ctrl+S) 保存 .photocoach 工程文件。"
+            if zh
+            else "This photo has unsaved project changes. Click Save project (Ctrl+S) to save a .photocoach project file."
+        )
+    if hasattr(window, "coach_collapse"):
+        window.coach_collapse.setAccessibleName("切换右侧 AI 教练栏" if zh else "Toggle Coach side dock")
+        window.coach_collapse.setToolTip(
+            "展开或收起右侧 AI 教练停靠栏，不压缩照片高度。"
+            if zh
+            else "Open or hide the AI Coach right-side dock without shrinking photo height."
+        )
+    if hasattr(window, "coach_dock_close_button"):
+        window.coach_dock_close_button.setText("收起" if zh else "Hide")
+        window.coach_dock_close_button.setAccessibleName("收起右侧 AI 教练栏" if zh else "Hide Coach side dock")
+        window.coach_dock_close_button.setToolTip(
+            "收起右侧 AI 教练栏以释放更多照片显示空间。"
+            if zh
+            else "Collapse the Coach side dock to maximize photo space."
+        )
 
     # Canvas Toolbar
     fit_text = "适应窗口" if zh else "Fit"
@@ -232,6 +258,8 @@ def apply_workspace_language(window, lang: str) -> None:
         )
     if hasattr(window, "preview"):
         window.preview.setAccessibleName("照片画布" if zh else "Photo canvas")
+        if hasattr(window.preview, "set_language"):
+            window.preview.set_language(active)
     if hasattr(window, "loupe_label"):
         window.loupe_label.setAccessibleName("像素 RGB 与亮度读数" if zh else "Pixel RGB and luminance readout")
     if hasattr(window, "base_rendering"):
@@ -280,7 +308,12 @@ def apply_workspace_language(window, lang: str) -> None:
         "Reduced previews can miss small clipped regions. Not RAW clipping or recoverability. "
         "Overlays are never exported or sent to AI."
     )
-    window.compare.setText("原片基准" if zh else "Baseline")
+    if hasattr(window, "compare_group_label"):
+        window.compare_group_label.setText("对比" if zh else "Compare")
+    if hasattr(window, "compare_group"):
+        window.compare_group.setAccessibleName("前后对比工具组" if zh else "Before and After comparison controls")
+    window.compare.setText("原片" if zh else "Before")
+    window.compare.setAccessibleName("查看原片对比基准" if zh else "Show before reference")
     window.compare.setToolTip(
         "查看对比基准（默认显示拍照原片机内直出图，也可通过右侧下拉菜单切换为 RAW 初始显影或查看完整未裁剪原片）。"
         if zh
@@ -308,20 +341,23 @@ def apply_workspace_language(window, lang: str) -> None:
         window.compare_uncropped_action.setText(
             "查看完整未裁剪原片" if zh else "Full uncropped original"
         )
-    window.edited_button.setText("编辑效果" if zh else "Edited")
+    window.edited_button.setText("修后" if zh else "After")
+    window.edited_button.setAccessibleName("查看编辑后效果" if zh else "Show after edited photo")
+    window.edited_button.setToolTip("查看当前调色后的照片效果。" if zh else "Show your current edited photo (After).")
     if hasattr(window, "split_compare_button"):
-        window.split_compare_button.setText("分屏对比" if zh else "Split wipe")
+        window.split_compare_button.setText("分屏" if zh else "Split")
+        window.split_compare_button.setAccessibleName("分屏对比" if zh else "Split comparison")
         window.split_compare_button.setToolTip(
-            "在任意缩放下拖动分割线，实时对比原片基准（或当前快照）与编辑效果。"
+            "在任意缩放下拖动分割线，实时对比原片（或当前快照）与修后效果。"
             if zh
-            else "Drag the vertical divider on the photo to compare Baseline or an active A/B snapshot against Edited at any zoom."
+            else "Drag the vertical divider on the photo to compare Before (Baseline or active A/B snapshot) against After at any zoom."
         )
     if hasattr(window, "hold_before_button"):
         window.hold_before_button.setText("按住" if zh else "Hold")
         window.hold_before_button.setToolTip(
-            "按住按钮（或长按 \\ 键）临时查看原片基准或当前参考快照。"
+            "按住按钮（或长按 \\ 键）临时查看原片或当前参考快照。"
             if zh
-            else "Press and hold (or hold \\ key) to temporarily view Before (Baseline or active snapshot)."
+            else "Press and hold (or hold \\ key) to temporarily peek Before (Baseline or active snapshot)."
         )
     window.composition_button.setText("裁剪 / 拉直" if zh else "Crop / Straighten")
     window.composition_button.setAccessibleName("裁剪与拉直" if zh else "Crop and straighten")

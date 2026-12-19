@@ -1075,7 +1075,6 @@ def test_ollama_tool_turns_keep_native_thinking_strip_history_and_use_8192_budge
 
 def test_local_models_dialog_accessibility_tab_order_high_dpi_and_esc(tmp_path):
     from PySide6.QtCore import QPoint, Qt
-    from PySide6.QtGui import QFontDatabase
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QAbstractItemView, QAbstractSpinBox, QComboBox, QWidget
     from photocoach.i18n import set_global_language
@@ -1083,11 +1082,6 @@ def test_local_models_dialog_accessibility_tab_order_high_dpi_and_esc(tmp_path):
     from photocoach.theme import STYLE
 
     app = QApplication.instance() or QApplication([])
-    font_ids = [
-        fid
-        for path in ("C:/Windows/Fonts/segoeui.ttf", "C:/Windows/Fonts/msyh.ttc")
-        if (fid := QFontDatabase.addApplicationFont(path)) >= 0
-    ]
     assets_dir = (Path(__file__).resolve().parents[1] / "src/photocoach/assets").as_posix()
     store = runtime.LocalSettingsStore(tmp_path / "local.json")
     rt = runtime.LocalRuntime(store=store)
@@ -1188,8 +1182,6 @@ def test_local_models_dialog_accessibility_tab_order_high_dpi_and_esc(tmp_path):
                 dlg.deleteLater()
     finally:
         set_global_language("en")
-        for fid in font_ids:
-            QFontDatabase.removeApplicationFont(fid)
         app.processEvents()
 
 

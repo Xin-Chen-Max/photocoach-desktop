@@ -9,7 +9,7 @@ import numpy as np
 from .composition import output_size, sample_composition
 from .scratch import Scratch
 
-
+_DEFAULT_SAMPLE_COMPOSITION = sample_composition
 GEOMETRY_CACHE_BYTES = 64 * 1024 * 1024
 
 
@@ -66,15 +66,23 @@ class DetailGeometryCache:
                 break
             margin //= 2
         reserve(needed)
+        if cancel is not None and cancel.is_set():
+            raise CancelledError()
         try:
             pixels = np.empty((b-t, r-l, 3), dtype=np.float32)
-            scratch = Scratch()
-            for start in range(t, b, 128):
-                if cancel is not None and cancel.is_set():
-                    raise CancelledError()
-                end = min(start+128, b)
-                pixels[start-t:end-t] = sample_composition(
-                    linear, composition, rect=(l, start, r, end), scratch=scratch, distortion=distortion)
+            if sample_composition is _DEFAULT_SAMPLE_COMPOSITION:
+                sample_composition(
+                    linear, composition, rect=(l, t, r, b), distortion=distortion,
+                    out=pixels, cancel=cancel,
+                )
+            else:
+                scratch = Scratch()
+                for start in range(t, b, 128):
+                    if cancel is not None and cancel.is_set():
+                        raise CancelledError()
+                    end = min(start+128, b)
+                    pixels[start-t:end-t] = sample_composition(
+                        linear, composition, rect=(l, start, r, end), scratch=scratch, distortion=distortion)
         except MemoryError:
             # Reuse is optional; the original bounded strip renderer still works.
             return None

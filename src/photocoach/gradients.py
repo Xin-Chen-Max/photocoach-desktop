@@ -295,16 +295,26 @@ class RenderGeometry:
         out_x, out_y = (None, None) if out is None else out
         if scratch is not None and self.distortion:
             shape = (th, tw)
-            gx = scratch.get("map_gx", shape, np.float64)
-            gy = scratch.get("map_gy", shape, np.float64)
-            np.add((c * x)[None, :], (s * y)[:, None], out=gx)
-            gx += self.source_size[0] / 2
-            np.add((-s * x)[None, :], (c * y)[:, None], out=gy)
-            gy += self.source_size[1] / 2
-            return map_to_source(
-                gx, gy, self.source_size, self.distortion,
-                out_x=out_x, out_y=out_y, scratch=scratch,
-            )
+            if out_x is not None and out_y is not None:
+                np.add((c * x)[None, :], (s * y)[:, None], out=out_x)
+                out_x += self.source_size[0] / 2
+                np.add((-s * x)[None, :], (c * y)[:, None], out=out_y)
+                out_y += self.source_size[1] / 2
+                return map_to_source(
+                    out_x, out_y, self.source_size, self.distortion,
+                    out_x=out_x, out_y=out_y, scratch=scratch,
+                )
+            with scratch.stage():
+                gx = scratch.get("map_gx", shape, np.float64)
+                gy = scratch.get("map_gy", shape, np.float64)
+                np.add((c * x)[None, :], (s * y)[:, None], out=gx)
+                gx += self.source_size[0] / 2
+                np.add((-s * x)[None, :], (c * y)[:, None], out=gy)
+                gy += self.source_size[1] / 2
+                return map_to_source(
+                    gx, gy, self.source_size, self.distortion,
+                    scratch=scratch,
+                )
         if out is not None and not self.distortion:
             np.add((c * x)[None, :], (s * y)[:, None], out=out_x)
             out_x += self.source_size[0] / 2

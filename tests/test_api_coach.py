@@ -887,3 +887,198 @@ def test_api_coach_and_mock_surface_channel_clipping_grounding():
     assert roi_lines_neutral
     assert any("all-channel neutral 100.0%" in line for line in roi_lines_neutral)
 
+
+def test_api_coach_and_mock_surface_curve_diagnostics():
+    import json
+    import numpy as np
+    from dataclasses import replace
+    from pathlib import Path
+    from photocoach.api_coach import (
+        AGENT_INSTRUCTIONS,
+        COACH_INSTRUCTIONS,
+        RETOUCH_AGENT_INSTRUCTIONS,
+        _COACH_SCOPE_LIMITS,
+        _V1_TRIAL_RULES,
+        request_context,
+    )
+    from photocoach.coach import MockCoach, build_request
+    from photocoach.state import StateStore
+
+    assert "curve_diagnostics" in COACH_INSTRUCTIONS
+    assert "Curve Grounding Rule" in AGENT_INSTRUCTIONS
+    assert "curve_grounding" in AGENT_INSTRUCTIONS
+    assert "Curve Grounding Rule" in RETOUCH_AGENT_INSTRUCTIONS
+    assert _V1_TRIAL_RULES and _COACH_SCOPE_LIMITS
+
+    store = StateStore()
+    store.activate(Path("secret_curve_surface.arw"), "c" * 64)
+    st_id = store.current
+    assert st_id is not None
+    px = np.tile(np.linspace(12, 235, 64, dtype=np.uint8), (64, 1))[:, :, None].repeat(3, axis=2)
+
+    req_id = build_request(st_id, st_id, store.events, px, px, question="Analyze curve tones.", source_size=(64, 64))
+    ctx_id = request_context(req_id, include_before=False)
+    assert ctx_id["application_evidence"]["curve_diagnostics"]["status"] == "identity"
+
+    mock = MockCoach()
+    fb_id = mock.analyze(req_id)
+    assert not any("Observed (RGB curve):" in line for line in fb_id.evidence)
+
+    st_washed = replace(
+        st_id,
+        rgb_curve=((0.0, 0.14), (0.5, 0.52), (1.0, 1.0)),
+        contrast=0.20,
+    )
+    req_washed = build_request(st_washed, st_washed, store.events, px, px, question="Why do blacks look hazy?", source_size=(64, 64))
+    ctx_washed = request_context(req_washed, include_before=False)
+    cd = ctx_washed["application_evidence"]["curve_diagnostics"]
+    assert cd["status"] == "washed_black" and abs(cd["black_point_y"] - 0.14) < 1e-4
+    assert "secret_curve_surface" not in json.dumps(ctx_washed)
+
+    fb_washed = mock.analyze(req_washed)
+    assert any("Observed (RGB curve):" in line and "washed_black" in line for line in fb_washed.evidence)
+    fb_follow = mock.analyze(
+        build_request(st_washed, st_id, store.events, px, px, question="Did the haze go away?", source_size=(64, 64))
+    )
+    assert any("Observed (RGB curve):" in line and "washed_black" in line for line in fb_follow.evidence)
+
+
+def test_api_coach_and_mock_surface_shadow_crush_grounding():
+    """Verify prompt instructions, request_context shadow_grounding, secret redaction, and MockCoach ROI lines."""
+    from photocoach.coach import MockCoach, validate_coach_roi
+
+    assert "shadow_crush_kind" in api.COACH_INSTRUCTIONS
+    assert "shadow_chromatic_tone" in api.COACH_INSTRUCTIONS
+    assert "all_near_black_percent" in api.COACH_INSTRUCTIONS
+    assert "Shadow Grounding Rule" in api.AGENT_INSTRUCTIONS
+    assert "Shadow Grounding Rule" in api.RETOUCH_AGENT_INSTRUCTIONS
+    assert "blocked_blacks" in api.AGENT_INSTRUCTIONS
+    assert "near_black_crush" in api.AGENT_INSTRUCTIONS
+    assert "surviving_shadow_channels" in api.AGENT_INSTRUCTIONS
+    assert "No second\nmodel request or automatic retry occurs." in api._V1_TRIAL_RULES
+    assert "Never force numbers, a complete grading recipe or an edit." in api._COACH_SCOPE_LIMITS
+
+    store = StateStore()
+    store.activate(Path("C:/private/secret_shadow_surface/shot_" + ("s" * 32) + ".ARW"), "s" * 64)
+    base_px = np.full((80, 120, 3), 84, dtype=np.uint8)
+
+    warm_px = base_px.copy()
+    warm_px[24:56, 36:84] = [76, 38, 0]
+    roi = validate_coach_roi([0.3, 0.3, 0.7, 0.7])
+    req_warm = build_request(store.current, store.current, store.events, base_px, warm_px,
+                             roi=roi, question="Keep warm split-tone shadows?", source_size=(120, 80))
+    ctx_warm = api.request_context(req_warm, include_before=True)
+    ae_warm = ctx_warm["application_evidence"]
+    assert ae_warm["histogram_clipping"]["shadow_crush_kind"] in ("single_channel_shadow", "none")
+    assert ae_warm["roi_histogram_clipping"]["shadow_crush_kind"] == "single_channel_shadow"
+    assert ae_warm["roi_histogram_clipping"]["shadow_chromatic_tone"] == "warm_split_tone"
+    assert "before_histogram_clipping" in ae_warm
+    assert "secret_shadow_surface" not in json.dumps(ctx_warm)
+
+    mock = MockCoach()
+    fb_warm = mock.analyze(req_warm)
+    assert any("single channel shadow B=0 [warm split tone]; shadow tone in R/G" in line for line in fb_warm.evidence)
+
+    nb_px = base_px.copy()
+    nb_px[24:56, 36:84] = [3, 4, 2]
+    req_nb = build_request(store.current, store.current, store.events, base_px, nb_px,
+                           roi=roi, question="Check shadows", source_size=(120, 80))
+    assert any("near-black <=5 collapse" in line for line in mock.analyze(req_nb).evidence)
+
+    blk_px = base_px.copy()
+    blk_px[24:56, 36:84] = [0, 0, 0]
+    req_blk = build_request(store.current, store.current, store.events, base_px, blk_px,
+                            roi=roi, question="Check shadows", source_size=(120, 80))
+    assert any("all-channel black 0" in line for line in mock.analyze(req_blk).evidence)
+
+    req_clean = build_request(store.current, store.current, store.events, base_px, base_px,
+                              roi=roi, question="Check shadows", source_size=(120, 80))
+    assert any("floor 0.0%, halo risk" in line for line in mock.analyze(req_clean).evidence)
+
+
+def test_api_coach_and_mock_surface_color_balance_grounding():
+    """Verify prompt instructions, request_context color_balance, secret redaction, and MockCoach skin/cast ROI lines."""
+    from photocoach.coach import MockCoach, validate_coach_roi
+
+    assert "color_balance" in api.COACH_INSTRUCTIONS
+    assert "roi_color_balance" in api.COACH_INSTRUCTIONS
+    assert "Color Balance Grounding Rule" in api.AGENT_INSTRUCTIONS
+    assert "Color Balance Grounding Rule" in api.RETOUCH_AGENT_INSTRUCTIONS
+    assert "wb_grading_conflict" in api.AGENT_INSTRUCTIONS
+    assert "wb_grading_interaction" in api.AGENT_INSTRUCTIONS
+    assert "No second\nmodel request or automatic retry occurs." in api._V1_TRIAL_RULES
+    assert "Never force numbers, a complete grading recipe or an edit." in api._COACH_SCOPE_LIMITS
+
+    store = StateStore()
+    store.activate(Path("C:/private/secret_color_balance/shot_" + ("m" * 32) + ".ARW"), "m" * 64)
+    neutral_px = np.full((80, 120, 3), 120, dtype=np.uint8)
+    base_px = neutral_px.copy()
+    base_px[24:56, 36:84] = [218, 164, 135]
+    skin_px = base_px.copy()
+    skin_px[24:56, 36:84] = [208, 169, 136]
+    roi = validate_coach_roi([0.3, 0.3, 0.7, 0.7])
+    req_skin = build_request(store.current, store.current, store.events, base_px, skin_px,
+                             roi=roi, question="Preserve skin tone?", source_size=(120, 80))
+    ctx_skin = api.request_context(req_skin, include_before=True)
+    ae = ctx_skin["application_evidence"]
+    assert "color_balance" in ae and "before_color_balance" in ae
+    assert ae["roi_color_balance"]["skin_tone"]["available"] is True
+    assert "secret_color_balance" not in json.dumps(ctx_skin)
+
+    mock = MockCoach()
+    fb = mock.analyze(req_skin)
+    assert any("floor 0.0%, halo risk" in line and "skin-band Lab" in line for line in fb.evidence)
+
+    req_clean = build_request(store.current, store.current, store.events, neutral_px, neutral_px,
+                              roi=roi, question="Check neutral ROI", source_size=(120, 80))
+    ev_clean = mock.analyze(req_clean).evidence
+    assert any("floor 0.0%, halo risk" in line and "skin-band Lab" not in line and "color cast" not in line for line in ev_clean)
+
+
+def test_api_coach_and_mock_surface_mask_stack_grounding():
+    """Verify prompt instructions, request_context mask_stack, secret redaction, and MockCoach ROI local masks line."""
+    import dataclasses
+    from photocoach.coach import MockCoach, validate_coach_roi
+    from photocoach.gradients import RadialGradient
+
+    assert "mask_stack" in api.COACH_INSTRUCTIONS
+    assert "roi_mask_stack" in api.COACH_INSTRUCTIONS
+    assert "Local Mask Stack Grounding Rule" in api.AGENT_INSTRUCTIONS
+    assert "Local Mask Stack Grounding Rule" in api.RETOUCH_AGENT_INSTRUCTIONS
+    assert "No second\nmodel request or automatic retry occurs." in api._V1_TRIAL_RULES
+    assert "Never force numbers, a complete grading recipe or an edit." in api._COACH_SCOPE_LIMITS
+
+    store = StateStore()
+    st_clean = store.activate(Path("C:/private/secret_mask_stack/shot_" + ("n" * 32) + ".ARW"), "n" * 64)
+    g1 = RadialGradient(id="m1", name="Key", start=(0.25, 0.20), end=(0.75, 0.80), exposure_ev=0.55, edge_aware=True, luma_min=0.3)
+    store.set_parameter("local_gradients", (g1,))
+    st_masked = store.current
+    px = np.full((80, 120, 3), 110, dtype=np.uint8)
+    roi = validate_coach_roi([0.25, 0.20, 0.75, 0.80])
+    req_masked = build_request(st_masked, st_clean, store.events, px, px,
+                               roi=roi, question="Check local masks in ROI?", source_size=(120, 80))
+    ctx = api.request_context(req_masked, include_before=True)
+    ae = ctx["application_evidence"]
+    assert "mask_stack" in ae and "roi_mask_stack" in ae
+    assert ae["roi_mask_stack"]["active_mask_count_in_roi"] == 1
+    assert "secret_mask_stack" not in json.dumps(ctx)
+
+    mock = MockCoach()
+    ev_masked = mock.analyze(req_masked).evidence
+    assert any("floor 0.0%, halo risk" in line and "local masks 1" in line for line in ev_masked)
+
+    g_neg = RadialGradient(id="m_neg", name="Darken", start=(0.25, 0.20), end=(0.75, 0.80), exposure_ev=-0.50, edge_aware=True)
+    store.set_parameter("local_gradients", (g_neg,))
+    req_neg = build_request(store.current, st_clean, store.events, px, px,
+                            roi=roi, question="Check negative mask EV", source_size=(120, 80))
+    assert any("local masks 1 active" in line and "peak -0." in line for line in mock.analyze(req_neg).evidence)
+
+    req_nomask = build_request(st_clean, st_clean, store.events, px, px,
+                               roi=roi, question="No masks here", source_size=(120, 80))
+    ev_nomask = mock.analyze(req_nomask).evidence
+    assert any("floor 0.0%, halo risk" in line and "local masks" not in line for line in ev_nomask)
+
+
+
+
+

@@ -41,17 +41,32 @@ from .coach import CoachFeedback, CoachRequest, validate_candidate_refinement_co
 from .coach_actions import CANDIDATE_STEER_ORDER, analyze_scene_lighting, candidate_style_drift, values_after_action
 from .coach_agent import (
     _BACKTRACK_SCORE_MARGIN,
-    HIGHLIGHT_CLIP_KINDS,
     MAX_TRIAL_CANDIDATES,
     AgentReport,
     TrialCandidate,
     action_policy,
+    analyze_rgb_curve,
     evaluate_trial_candidate,
     score_trial_candidate,
 )
 from .ollama_client import DEFAULT_NUM_CTX
-from .state import EditState, EditValues
-from .telemetry import forbidden_trace_literals, sanitize_trace_value
+from .state import IDENTITY_CURVE, EditState, EditValues
+from .telemetry import (
+    GROUNDING_SPECS,
+    _VALID_BACKDROP_BLEED_KINDS,
+    _VALID_CLIP_KINDS,
+    _VALID_COLOR_BALANCE_KINDS,
+    _VALID_COLOR_CAST_DIRECTIONS,
+    _VALID_CURVE_STATUSES,
+    _VALID_MASK_STACK_KINDS,
+    _VALID_SHADOW_CHROMATIC_TONES,
+    _VALID_SHADOW_CRUSH_KINDS,
+    forbidden_trace_literals,
+    populate_grounding_finalize_detail,
+    sanitize_trace_value,
+    validate_grounding_block,
+    validate_replay_bounded_float,
+)
 
 
 _TRAJECTORY_GUARD_KEYS = frozenset({
@@ -128,6 +143,12 @@ _TRIAL_LEDGER_ENTRY_KEYS = frozenset({
     "score", "failed_checks", "warnings_count",
 })
 _BACKTRACKED_TRIAL_KEYS = frozenset({"from_trial_index", "to_trial_index", "from_score", "to_score", "reason"})
+_VALID_BACKTRACK_REASONS = frozenset({
+    "fallback_best_candidate",
+    "omitted_actions_recovered_best",
+    "final_blocked",
+    "final_score_regressed",
+})
 _FAULT_RECOVERY_KEYS = frozenset({
     "schema_drifts_recovered", "schema_drift_kinds", "repeated_tool_calls_blocked",
     "mask_bounds_rejected", "mask_coercions", "oscillations_detected", "forced_final_reason",
@@ -140,33 +161,7 @@ _VERIFICATION_GATE_KEYS = frozenset({
     "turn_policy", "max_llm_turns", "turns_used", "gate_rejections",
     "gate_rejection_reasons", "verified_count", "inferred_count", "unverified_count",
 })
-_VALID_CLIP_KINDS = frozenset(HIGHLIGHT_CLIP_KINDS)
-_CLIPPING_GROUNDING_KEYS = frozenset({
-    "whole_clip_kind",
-    "whole_white_percent",
-    "whole_all_white_percent",
-    "roi_clip_kind",
-    "roi_white_percent",
-    "roi_all_white_percent",
-    "chromatic_only_trials",
-    "neutral_blowout_trials",
-    "roi_blowout_trials",
-    "final_trial_clip_kind",
-})
-
-
-def _replay_bounded_float(value: Any, *, lo: float, hi: float, label: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"Invalid {label} in trace record.")
-    if isinstance(value, int) and (value < int(lo) - 1 or value > int(hi) + 1):
-        raise ValueError(f"Invalid {label} in trace record.")
-    try:
-        num = float(value)
-    except (OverflowError, TypeError, ValueError) as exc:
-        raise ValueError(f"Invalid {label} in trace record.") from exc
-    if not math.isfinite(num) or not lo <= num <= hi:
-        raise ValueError(f"Invalid {label} in trace record.")
-    return num
+_replay_bounded_float = validate_replay_bounded_float
 
 
 AUTO_LOCAL_MAX_TURNS = 8
@@ -318,6 +313,10 @@ class AgentRunResult:
     verification_gate: dict[str, Any] = field(default_factory=dict)
     trajectory_guard: dict[str, Any] | None = None
     clipping_grounding: dict[str, Any] | None = None
+    shadow_grounding: dict[str, Any] | None = None
+    curve_grounding: dict[str, Any] | None = None
+    color_balance_grounding: dict[str, Any] | None = None
+    mask_stack_grounding: dict[str, Any] | None = None
     forbidden_literals: tuple[str, ...] = field(default=(), repr=False, compare=False)
 
     def to_record(self, request: CoachRequest | None = None) -> dict[str, Any]:
@@ -417,7 +416,10 @@ class AgentRunResult:
                 "candidate_refinement": dict(self.candidate_refinement) if self.candidate_refinement else None,
                 "verification_gate": dict(self.verification_gate) if self.verification_gate else None,
                 "trajectory_guard": dict(self.trajectory_guard) if self.trajectory_guard else None,
-                "clipping_grounding": dict(self.clipping_grounding) if self.clipping_grounding else None,
+                **{
+                    spec.name: (dict(v) if (v := getattr(self, spec.name)) else None)
+                    for spec in GROUNDING_SPECS
+                },
             },
         }
         lits = self.forbidden_literals or forbidden_trace_literals(None, request)
@@ -457,7 +459,7 @@ def replay_run_record(record: dict[str, Any]) -> dict[str, Any]:
     candidate_refinement: dict[str, Any] | None = None
     verification_gate: dict[str, Any] | None = None
     trajectory_guard: dict[str, Any] | None = None
-    clipping_grounding: dict[str, Any] | None = None
+    grounding_replayed: dict[str, dict[str, Any] | None] = {spec.name: None for spec in GROUNDING_SPECS}
     if "diagnostics" in record:
         diag = record["diagnostics"]
         if not isinstance(diag, dict):
@@ -552,6 +554,20 @@ def replay_run_record(record: dict[str, Any]) -> dict[str, Any]:
             raw_bt = diag["backtracked_trial"]
             if not isinstance(raw_bt, dict) or not (set(raw_bt) <= _BACKTRACKED_TRIAL_KEYS):
                 raise ValueError("Invalid backtracked_trial in trace record.")
+            to_idx = raw_bt.get("to_trial_index")
+            if type(to_idx) is not int or not 1 <= to_idx <= 32:
+                raise ValueError("Invalid backtracked_trial.to_trial_index in trace record.")
+            if "from_trial_index" in raw_bt and raw_bt["from_trial_index"] is not None:
+                from_idx = raw_bt["from_trial_index"]
+                if type(from_idx) is not int or not 1 <= from_idx <= 32 or from_idx == to_idx:
+                    raise ValueError("Invalid backtracked_trial.from_trial_index in trace record.")
+            for skey in ("to_score", "from_score"):
+                if skey in raw_bt and raw_bt[skey] is not None:
+                    _replay_bounded_float(raw_bt[skey], lo=0.0, hi=100.0, label=f"backtracked_trial.{skey}")
+            if "reason" in raw_bt and (
+                not isinstance(raw_bt["reason"], str) or raw_bt["reason"] not in _VALID_BACKTRACK_REASONS
+            ):
+                raise ValueError("Invalid backtracked_trial.reason in trace record.")
             backtracked_trial = raw_bt
         if "fault_recovery" in diag and diag["fault_recovery"] is not None:
             raw_fr = diag["fault_recovery"]
@@ -617,25 +633,9 @@ def replay_run_record(record: dict[str, Any]) -> dict[str, Any]:
                     ):
                         raise ValueError(f"Invalid trajectory_guard.{lkey} in trace record.")
             trajectory_guard = raw_tg
-        if "clipping_grounding" in diag and diag["clipping_grounding"] is not None:
-            raw_cg = diag["clipping_grounding"]
-            if not isinstance(raw_cg, dict) or not (set(raw_cg) <= _CLIPPING_GROUNDING_KEYS):
-                raise ValueError("Invalid clipping_grounding in trace record.")
-            if raw_cg.get("whole_clip_kind") not in _VALID_CLIP_KINDS:
-                raise ValueError("Invalid clipping_grounding.whole_clip_kind in trace record.")
-            for opt_kind in ("roi_clip_kind", "final_trial_clip_kind"):
-                if raw_cg.get(opt_kind) is not None and raw_cg.get(opt_kind) not in _VALID_CLIP_KINDS:
-                    raise ValueError(f"Invalid clipping_grounding.{opt_kind} in trace record.")
-            for pct_key in ("whole_white_percent", "whole_all_white_percent"):
-                _replay_bounded_float(raw_cg.get(pct_key), lo=0.0, hi=100.0, label=f"clipping_grounding.{pct_key}")
-            for opt_pct in ("roi_white_percent", "roi_all_white_percent"):
-                if raw_cg.get(opt_pct) is not None:
-                    _replay_bounded_float(raw_cg.get(opt_pct), lo=0.0, hi=100.0, label=f"clipping_grounding.{opt_pct}")
-            for cnt_key in ("chromatic_only_trials", "neutral_blowout_trials", "roi_blowout_trials"):
-                val = raw_cg.get(cnt_key)
-                if type(val) is not int or not 0 <= val <= 10_000:
-                    raise ValueError(f"Invalid clipping_grounding.{cnt_key} in trace record.")
-            clipping_grounding = raw_cg
+        for spec in GROUNDING_SPECS:
+            if spec.name in diag and diag[spec.name] is not None:
+                grounding_replayed[spec.name] = validate_grounding_block(spec, diag[spec.name])
     return {
         "valid": True,
         "nodes": [s["node"] for s in spans],
@@ -655,7 +655,7 @@ def replay_run_record(record: dict[str, Any]) -> dict[str, Any]:
         "candidate_refinement": candidate_refinement,
         "verification_gate": verification_gate,
         "trajectory_guard": trajectory_guard,
-        "clipping_grounding": clipping_grounding,
+        **grounding_replayed,
     }
 
 
@@ -749,6 +749,14 @@ def _summarize_tool_call(call: ToolCall) -> tuple[dict[str, Any], str]:
             for item in raw_actions:
                 if isinstance(item, dict):
                     param = item.get("parameter")
+                    if not isinstance(param, str) or not param:
+                        op = item.get("operation")
+                        if op == "set_curve":
+                            param = "rgb_curve"
+                        elif op == "set_wb":
+                            param = "white_balance"
+                        elif op == "create_mask":
+                            param = "local_gradients"
                     if isinstance(param, str) and param and param not in params:
                         params.append(param)
                         if len(params) >= 4:
@@ -1118,14 +1126,83 @@ class AgentRuntime:
             whole_clip_kind = "none"
         whole_white_pct = round(float(hist_clip_obs.get("white_percent") or 0.0), 2)
         whole_all_white_pct = round(float(hist_clip_obs.get("all_white_percent") or 0.0), 2)
+        whole_shadow_kind = str(hist_clip_obs.get("shadow_crush_kind") or "none")
+        if whole_shadow_kind not in _VALID_SHADOW_CRUSH_KINDS:
+            whole_shadow_kind = "none"
+        whole_shadow_tone = str(hist_clip_obs.get("shadow_chromatic_tone") or "neutral")
+        if whole_shadow_tone not in _VALID_SHADOW_CHROMATIC_TONES:
+            whole_shadow_tone = "neutral"
+        whole_black_pct = round(max(0.0, min(100.0, _safe_float(hist_clip_obs.get("black_percent"), 0.0))), 2)
+        whole_any_black_pct = round(
+            max(0.0, min(100.0, _safe_float(hist_clip_obs.get("any_channel_black_percent"), 0.0))), 2
+        )
+        whole_all_near_black_pct = round(
+            max(0.0, min(100.0, _safe_float(hist_clip_obs.get("all_near_black_percent"), 0.0))), 2
+        )
         roi_clip_kind: str | None = None
         roi_white_pct: float | None = None
         roi_all_white_pct: float | None = None
+        roi_shadow_kind: str | None = None
+        roi_shadow_tone: str | None = None
+        roi_black_pct: float | None = None
+        roi_any_black_pct: float | None = None
+        roi_all_near_black_pct: float | None = None
         if isinstance(roi_clip_obs, dict):
             rk = str(roi_clip_obs.get("highlight_clip_kind") or "none")
             roi_clip_kind = rk if rk in _VALID_CLIP_KINDS else "none"
             roi_white_pct = round(float(roi_clip_obs.get("white_percent") or 0.0), 2)
             roi_all_white_pct = round(float(roi_clip_obs.get("all_white_percent") or 0.0), 2)
+            rsk = str(roi_clip_obs.get("shadow_crush_kind") or "none")
+            roi_shadow_kind = rsk if rsk in _VALID_SHADOW_CRUSH_KINDS else "none"
+            rst = str(roi_clip_obs.get("shadow_chromatic_tone") or "neutral")
+            roi_shadow_tone = rst if rst in _VALID_SHADOW_CHROMATIC_TONES else "neutral"
+            roi_black_pct = round(max(0.0, min(100.0, _safe_float(roi_clip_obs.get("black_percent"), 0.0))), 2)
+            roi_any_black_pct = round(
+                max(0.0, min(100.0, _safe_float(roi_clip_obs.get("any_channel_black_percent"), 0.0))), 2
+            )
+            roi_all_near_black_pct = round(
+                max(0.0, min(100.0, _safe_float(roi_clip_obs.get("all_near_black_percent"), 0.0))), 2
+            )
+        curve_obs = app_ev.get("curve_diagnostics") or {}
+        baseline_curve_status = str(curve_obs.get("status") or "identity")
+        if baseline_curve_status not in _VALID_CURVE_STATUSES:
+            baseline_curve_status = "identity"
+        baseline_black_y = round(max(0.0, min(1.0, _safe_float(curve_obs.get("black_point_y"), 0.0))), 4)
+        baseline_mid_slope = round(max(-10_000.0, min(10_000.0, _safe_float(curve_obs.get("midtone_max_slope"), 1.0))), 4)
+        cb_obs = app_ev.get("color_balance") or {}
+        roi_cb_obs = app_ev.get("roi_color_balance")
+        whole_balance_kind = str(cb_obs.get("color_balance_kind") or "neutral")
+        if whole_balance_kind not in _VALID_COLOR_BALANCE_KINDS:
+            whole_balance_kind = "neutral"
+        whole_dominant_cast = str(cb_obs.get("dominant_cast") or "neutral")
+        if whole_dominant_cast not in _VALID_COLOR_CAST_DIRECTIONS:
+            whole_dominant_cast = "neutral"
+        cb_zones_obs = cb_obs.get("zones") or {}
+        cb_mid_obs = cb_zones_obs.get("midtones") if isinstance(cb_zones_obs, dict) else {}
+        cb_ng_obs = cb_obs.get("neutral_gray") if isinstance(cb_obs.get("neutral_gray"), dict) else {}
+        whole_midtone_chroma = round(max(0.0, min(300.0, _safe_float((cb_mid_obs or {}).get("chroma"), 0.0))), 2)
+        whole_neutral_chroma = round(max(0.0, min(300.0, _safe_float(cb_ng_obs.get("chroma"), 0.0))), 2)
+        roi_balance_kind: str | None = None
+        roi_dominant_cast: str | None = None
+        if isinstance(roi_cb_obs, dict):
+            rbk = str(roi_cb_obs.get("color_balance_kind") or "neutral")
+            roi_balance_kind = rbk if rbk in _VALID_COLOR_BALANCE_KINDS else "neutral"
+            rdc = str(roi_cb_obs.get("dominant_cast") or "neutral")
+            roi_dominant_cast = rdc if rdc in _VALID_COLOR_CAST_DIRECTIONS else "neutral"
+        ms_obs = app_ev.get("mask_stack") or {}
+        baseline_stack_kind = str(ms_obs.get("mask_stack_kind") or "none")
+        if baseline_stack_kind not in _VALID_MASK_STACK_KINDS:
+            baseline_stack_kind = "none"
+        baseline_active_masks = max(0, min(4, _safe_int(ms_obs.get("active_mask_count"), 0)))
+        baseline_isolated_masks = max(0, min(4, _safe_int(ms_obs.get("isolated_mask_count"), 0)))
+        baseline_overlap_pct = round(
+            max(0.0, min(100.0, _safe_float(ms_obs.get("overlap_fraction"), 0.0) * 100.0)), 2
+        )
+        ms_pos_b = _safe_float(ms_obs.get("peak_positive_ev"), 0.0)
+        ms_neg_b = _safe_float(ms_obs.get("peak_negative_ev"), 0.0)
+        baseline_peak_ev = round(
+            max(-12.0, min(12.0, ms_neg_b if abs(ms_neg_b) > abs(ms_pos_b) else ms_pos_b)), 2
+        )
 
         obs_detail: dict[str, Any] = {
             "include_before": include_before,
@@ -1140,10 +1217,36 @@ class AgentRuntime:
             "highlight_clip_kind": whole_clip_kind,
             "white_percent": whole_white_pct,
             "all_white_percent": whole_all_white_pct,
+            "shadow_crush_kind": whole_shadow_kind,
+            "shadow_chromatic_tone": whole_shadow_tone,
+            "black_percent": whole_black_pct,
+            "all_near_black_percent": whole_all_near_black_pct,
         }
+        if baseline_curve_status != "identity":
+            obs_detail["curve_status"] = baseline_curve_status
+            obs_detail["curve_black_point_y"] = baseline_black_y
+            obs_detail["curve_midtone_max_slope"] = baseline_mid_slope
         if roi_clip_kind is not None:
             obs_detail["roi_highlight_clip_kind"] = roi_clip_kind
             obs_detail["roi_all_white_percent"] = roi_all_white_pct
+        if roi_shadow_kind is not None:
+            obs_detail["roi_shadow_crush_kind"] = roi_shadow_kind
+            obs_detail["roi_shadow_chromatic_tone"] = roi_shadow_tone
+            obs_detail["roi_all_near_black_percent"] = roi_all_near_black_pct
+        if whole_balance_kind != "neutral" or whole_dominant_cast != "neutral":
+            obs_detail["color_balance_kind"] = whole_balance_kind
+            obs_detail["dominant_cast"] = whole_dominant_cast
+            obs_detail["midtone_chroma"] = whole_midtone_chroma
+            obs_detail["neutral_chroma"] = whole_neutral_chroma
+        if roi_balance_kind is not None:
+            obs_detail["roi_balance_kind"] = roi_balance_kind
+            obs_detail["roi_dominant_cast"] = roi_dominant_cast
+        if baseline_active_masks > 0 or baseline_stack_kind != "none":
+            obs_detail["mask_stack_kind"] = baseline_stack_kind
+            obs_detail["active_mask_count"] = baseline_active_masks
+            obs_detail["isolated_mask_count"] = baseline_isolated_masks
+            obs_detail["mask_overlap_percent"] = baseline_overlap_pct
+            obs_detail["mask_peak_ev"] = baseline_peak_ev
         if traj_digest is not None:
             obs_detail["trajectory_risk"] = traj_digest["risk_level"]
             obs_detail["trajectory_warnings"] = len(traj_digest.get("warnings") or ())
@@ -1195,6 +1298,30 @@ class AgentRuntime:
         chromatic_only_trials = 0
         neutral_blowout_trials = 0
         roi_blowout_trials = 0
+        chromatic_shadow_only_trials = 0
+        blocked_black_trials = 0
+        near_black_crush_trials = 0
+        roi_shadow_crush_trials = 0
+        moody_intent_trials = 0
+        curve_trials = 0
+        curve_guard_triggered_trials = 0
+        non_monotonic_trials = 0
+        washed_black_trials = 0
+        crushed_shadow_trials = 0
+        steep_midtone_trials = 0
+        matte_intent_trials = 0
+        neutral_shift_trials = 0
+        midtone_cast_trials = 0
+        skin_shift_trials = 0
+        wb_conflict_trials = 0
+        roi_balance_shift_trials = 0
+        creative_grade_trials = 0
+        mask_trials = 0
+        stack_overfill_trials = 0
+        backdrop_bleed_trials = 0
+        isolation_dropped_trials = 0
+        feather_hard_trials = 0
+        isolated_stack_trials = 0
         schema_chars_cache: dict[bool, int] = {}
 
         def _schema_chars(is_final: bool) -> int:
@@ -1585,6 +1712,165 @@ class AgentRuntime:
                                 ref_detail["chromatic_ceiling_only"] = bool(m_delta["chromatic_ceiling_only"])
                             if isinstance(all_d, (int, float)) and not isinstance(all_d, bool):
                                 ref_detail["all_channels_ceiling_delta"] = round(float(all_d), 5)
+                            sh_doc = m_delta.get("shadow_grounding")
+                            sh_guard = bool(sh_doc.get("guard_triggered")) if isinstance(sh_doc, dict) else False
+                            if m_delta.get("chromatic_shadow_only") is True and not sh_guard:
+                                chromatic_shadow_only_trials += 1
+                            all_fd_raw = m_delta.get("all_channels_floor_delta")
+                            near_fd_raw = m_delta.get("all_channels_near_floor_delta")
+                            has_shadow_activity = (
+                                m_delta.get("shadow_crush_kind") not in (None, "none")
+                                or m_delta.get("chromatic_shadow_only") is True
+                                or (
+                                    isinstance(all_fd_raw, (int, float))
+                                    and not isinstance(all_fd_raw, bool)
+                                    and math.isfinite(float(all_fd_raw))
+                                    and float(all_fd_raw) > 0.0
+                                )
+                                or (
+                                    isinstance(near_fd_raw, (int, float))
+                                    and not isinstance(near_fd_raw, bool)
+                                    and math.isfinite(float(near_fd_raw))
+                                    and float(near_fd_raw) > 0.0
+                                )
+                            )
+                            if m_delta.get("moody_shadow_intent") is True and not sh_guard and has_shadow_activity:
+                                moody_intent_trials += 1
+                            if isinstance(sh_doc, dict) and sh_guard:
+                                sh_issues = tuple(sh_doc.get("triggered_issues") or ())
+                                if "blocked_blacks" in sh_issues or "roi_blocked_blacks" in sh_issues:
+                                    blocked_black_trials += 1
+                                if "near_black_crush" in sh_issues or "roi_near_black_crush" in sh_issues:
+                                    near_black_crush_trials += 1
+                            roi_sh_d = m_delta.get("roi_shadow_crush")
+                            if isinstance(roi_sh_d, dict):
+                                r_all_f = roi_sh_d.get("all_channels_floor_delta")
+                                r_near_f = roi_sh_d.get("all_channels_near_floor_delta")
+                                r_moody = bool(m_delta.get("moody_shadow_intent"))
+                                r_all_lim = 0.06 if r_moody else 0.02
+                                r_near_lim = 0.12 if r_moody else 0.06
+                                r_all_hit = isinstance(r_all_f, (int, float)) and not isinstance(r_all_f, bool) and r_all_f > r_all_lim
+                                r_near_hit = isinstance(r_near_f, (int, float)) and not isinstance(r_near_f, bool) and r_near_f > r_near_lim
+                                if r_all_hit or r_near_hit:
+                                    roi_shadow_crush_trials += 1
+                                r_after_kind = roi_sh_d.get("after_kind")
+                                if isinstance(r_after_kind, str) and r_after_kind in _VALID_SHADOW_CRUSH_KINDS:
+                                    ref_detail["roi_shadow_crush_kind"] = r_after_kind
+                                r_after_tone = roi_sh_d.get("after_chromatic_tone")
+                                if isinstance(r_after_tone, str) and r_after_tone in _VALID_SHADOW_CHROMATIC_TONES:
+                                    ref_detail["roi_shadow_chromatic_tone"] = r_after_tone
+                                r_after_nb = roi_sh_d.get("after_all_near_black_percent")
+                                if isinstance(r_after_nb, (int, float)) and not isinstance(r_after_nb, bool) and math.isfinite(float(r_after_nb)):
+                                    ref_detail["roi_all_near_black_percent"] = round(max(0.0, min(100.0, float(r_after_nb))), 2)
+                            sk = m_delta.get("shadow_crush_kind")
+                            if isinstance(sk, str) and sk in _VALID_SHADOW_CRUSH_KINDS:
+                                ref_detail["shadow_crush_kind"] = sk
+                            st_sh = m_delta.get("shadow_chromatic_tone")
+                            if isinstance(st_sh, str) and st_sh in _VALID_SHADOW_CHROMATIC_TONES:
+                                ref_detail["shadow_chromatic_tone"] = st_sh
+                            if "chromatic_shadow_only" in m_delta:
+                                ref_detail["chromatic_shadow_only"] = bool(m_delta["chromatic_shadow_only"])
+                            if isinstance(sh_doc, dict):
+                                ref_detail["shadow_guard_triggered"] = sh_guard
+                            all_fd = m_delta.get("all_channels_floor_delta")
+                            if isinstance(all_fd, (int, float)) and not isinstance(all_fd, bool) and math.isfinite(float(all_fd)):
+                                ref_detail["all_channels_floor_delta"] = round(float(all_fd), 5)
+                            near_fd = m_delta.get("all_channels_near_floor_delta")
+                            if isinstance(near_fd, (int, float)) and not isinstance(near_fd, bool) and math.isfinite(float(near_fd)):
+                                ref_detail["all_channels_near_floor_delta"] = round(float(near_fd), 5)
+                            crv_doc = m_delta.get("curve_grounding")
+                            if isinstance(crv_doc, dict):
+                                c_st = str(crv_doc.get("status") or "identity")
+                                if c_st not in _VALID_CURVE_STATUSES:
+                                    c_st = "identity"
+                                ref_detail["curve_status"] = c_st
+                                ref_detail["curve_guard_triggered"] = bool(crv_doc.get("guard_triggered"))
+                                by_v = crv_doc.get("black_point_y")
+                                if isinstance(by_v, (int, float)) and not isinstance(by_v, bool) and math.isfinite(float(by_v)):
+                                    ref_detail["curve_black_point_y"] = round(max(0.0, min(1.0, float(by_v))), 4)
+                                ms_v = crv_doc.get("midtone_max_slope")
+                                if isinstance(ms_v, (int, float)) and not isinstance(ms_v, bool) and math.isfinite(float(ms_v)):
+                                    ref_detail["curve_midtone_max_slope"] = round(max(-10_000.0, min(10_000.0, float(ms_v))), 4)
+                                if crv_doc.get("curve_changed") or crv_doc.get("guard_triggered"):
+                                    curve_trials += 1
+                                    if crv_doc.get("guard_triggered"):
+                                        curve_guard_triggered_trials += 1
+                                        for issue in (crv_doc.get("triggered_issues") or crv_doc.get("issues") or ()):
+                                            if issue == "non_monotonic":
+                                                non_monotonic_trials += 1
+                                            elif issue == "washed_black":
+                                                washed_black_trials += 1
+                                            elif issue == "crushed_shadows":
+                                                crushed_shadow_trials += 1
+                                            elif issue == "steep_midtone_slope":
+                                                steep_midtone_trials += 1
+                                    elif crv_doc.get("matte_film_intent") is True:
+                                        matte_intent_trials += 1
+                            cb_doc = m_delta.get("color_balance_grounding")
+                            if isinstance(cb_doc, dict):
+                                cb_kind_t = str(cb_doc.get("color_balance_kind") or "neutral")
+                                if cb_kind_t not in _VALID_COLOR_BALANCE_KINDS:
+                                    cb_kind_t = "neutral"
+                                cb_cast_t = str(cb_doc.get("dominant_cast") or "neutral")
+                                if cb_cast_t not in _VALID_COLOR_CAST_DIRECTIONS:
+                                    cb_cast_t = "neutral"
+                                cb_guard = bool(cb_doc.get("guard_triggered"))
+                                ref_detail["color_balance_kind"] = cb_kind_t
+                                ref_detail["dominant_cast"] = cb_cast_t
+                                ref_detail["color_balance_guard_triggered"] = cb_guard
+                                if cb_guard:
+                                    for cb_issue in (cb_doc.get("triggered_issues") or cb_doc.get("issues") or ()):
+                                        if cb_issue == "neutral_gray_shift":
+                                            neutral_shift_trials += 1
+                                        elif cb_issue == "midtone_cast":
+                                            midtone_cast_trials += 1
+                                        elif cb_issue == "skin_tone_shift":
+                                            skin_shift_trials += 1
+                                        elif cb_issue == "wb_grading_conflict":
+                                            wb_conflict_trials += 1
+                                        elif cb_issue in ("roi_neutral_gray_shift", "roi_skin_tone_shift"):
+                                            roi_balance_shift_trials += 1
+                                elif cb_doc.get("creative_grade_intent") and cb_doc.get("color_balance_changed"):
+                                    creative_grade_trials += 1
+                            ms_doc = m_delta.get("mask_stack_grounding")
+                            if isinstance(ms_doc, dict):
+                                ms_kind_t = str(ms_doc.get("mask_stack_kind") or "none")
+                                if ms_kind_t not in _VALID_MASK_STACK_KINDS:
+                                    ms_kind_t = "none"
+                                ms_bleed_t = str(ms_doc.get("backdrop_bleed_kind") or "none")
+                                if ms_bleed_t not in _VALID_BACKDROP_BLEED_KINDS:
+                                    ms_bleed_t = "none"
+                                ms_guard = bool(ms_doc.get("guard_triggered"))
+                                ms_active_t = max(0, min(4, _safe_int(ms_doc.get("active_mask_count"), 0)))
+                                ms_ov_t = round(
+                                    max(0.0, min(100.0, _safe_float(ms_doc.get("overlap_fraction"), 0.0) * 100.0)), 2
+                                )
+                                ms_pos_t = _safe_float(ms_doc.get("peak_positive_ev"), 0.0)
+                                ms_neg_t = _safe_float(ms_doc.get("peak_negative_ev"), 0.0)
+                                ms_peak_t = round(
+                                    max(-12.0, min(12.0, ms_neg_t if abs(ms_neg_t) > abs(ms_pos_t) else ms_pos_t)), 2
+                                )
+                                if ms_active_t > 0 or ms_guard or ms_doc.get("masks_changed"):
+                                    ref_detail["mask_stack_kind"] = ms_kind_t
+                                    ref_detail["active_mask_count"] = ms_active_t
+                                    ref_detail["mask_overlap_percent"] = ms_ov_t
+                                    ref_detail["mask_peak_ev"] = ms_peak_t
+                                    ref_detail["backdrop_bleed_kind"] = ms_bleed_t
+                                    ref_detail["mask_guard_triggered"] = ms_guard
+                                if ms_doc.get("masks_changed") or ms_guard:
+                                    mask_trials += 1
+                                    if ms_guard:
+                                        for ms_issue in (ms_doc.get("triggered_issues") or ms_doc.get("issues") or ()):
+                                            if ms_issue == "stack_overfill":
+                                                stack_overfill_trials += 1
+                                            elif ms_issue == "backdrop_halo_bleed":
+                                                backdrop_bleed_trials += 1
+                                            elif ms_issue == "isolation_guard_dropped":
+                                                isolation_dropped_trials += 1
+                                            elif ms_issue == "feather_too_hard":
+                                                feather_hard_trials += 1
+                                    elif ms_kind_t == "isolated_stack":
+                                        isolated_stack_trials += 1
                         comp_doc = result.payload.get("comparison")
                         if isinstance(comp_doc, dict):
                             ref_detail["comparison_label"] = comp_doc.get("comparison_label", "")
@@ -1955,6 +2241,8 @@ class AgentRuntime:
             )
 
         if final_feedback is None:
+            if any(s.node == "abort" and s.name == "budget_exhausted" for s in spans):
+                raise BudgetExceeded(aborted_reason or "Session budget limit reached.")
             raise ApiError("invalid_response")
 
         # Ensure final feedback carries a verified AgentReport matching its exact actions,
@@ -2278,25 +2566,28 @@ class AgentRuntime:
                 "style_drift_parameters": list(fin_guard["style_drift_parameters"])[:8],
             }
 
-        final_trial_clip_kind: str | None = None
+        final_cand_match: TrialCandidate | None = None
         if final_feedback.actions:
             if synthesized_fallback or backtracked_info is not None:
-                if best_cand is not None:
-                    hk = best_cand.metrics_delta.get("highlight_clip_kind")
-                    if isinstance(hk, str) and hk in _VALID_CLIP_KINDS:
-                        final_trial_clip_kind = hk
+                final_cand_match = best_cand
             else:
                 active_sig = sig_fn(final_feedback.actions)
-                cand_match = next(
+                final_cand_match = next(
                     (c for c in reversed(ctx.trial_ledger.candidates) if sig_fn(c.actions) == active_sig),
                     None,
                 )
-                if cand_match is None and extra_rendered:
-                    cand_match = extra_rendered[-1]
-                if cand_match is not None:
-                    hk = cand_match.metrics_delta.get("highlight_clip_kind")
-                    if isinstance(hk, str) and hk in _VALID_CLIP_KINDS:
-                        final_trial_clip_kind = hk
+                if final_cand_match is None and extra_rendered:
+                    final_cand_match = extra_rendered[-1]
+        final_policy_blocked = bool(final_feedback.action_notice) or (
+            final_feedback.agent_plan is not None and final_feedback.agent_plan.decision != "recommend"
+        )
+        unblocked_cand_match = None if final_policy_blocked else final_cand_match
+
+        final_trial_clip_kind: str | None = None
+        if final_cand_match is not None:
+            hk = final_cand_match.metrics_delta.get("highlight_clip_kind")
+            if isinstance(hk, str) and hk in _VALID_CLIP_KINDS:
+                final_trial_clip_kind = hk
 
         clipping_grounding_diag: dict[str, Any] = {
             "whole_clip_kind": whole_clip_kind,
@@ -2311,6 +2602,153 @@ class AgentRuntime:
             "final_trial_clip_kind": final_trial_clip_kind,
         }
 
+        final_trial_shadow_kind: str | None = None
+        final_trial_shadow_tone: str | None = None
+        if final_cand_match is not None:
+            sk_f = final_cand_match.metrics_delta.get("shadow_crush_kind")
+            if isinstance(sk_f, str) and sk_f in _VALID_SHADOW_CRUSH_KINDS:
+                final_trial_shadow_kind = sk_f
+            st_f = final_cand_match.metrics_delta.get("shadow_chromatic_tone")
+            if isinstance(st_f, str) and st_f in _VALID_SHADOW_CHROMATIC_TONES:
+                final_trial_shadow_tone = st_f
+
+        shadow_grounding_diag: dict[str, Any] = {
+            "whole_shadow_kind": whole_shadow_kind,
+            "whole_shadow_tone": whole_shadow_tone,
+            "whole_black_percent": whole_black_pct,
+            "whole_any_black_percent": whole_any_black_pct,
+            "whole_all_near_black_percent": whole_all_near_black_pct,
+            "roi_shadow_kind": roi_shadow_kind,
+            "roi_shadow_tone": roi_shadow_tone,
+            "roi_black_percent": roi_black_pct,
+            "roi_any_black_percent": roi_any_black_pct,
+            "roi_all_near_black_percent": roi_all_near_black_pct,
+            "chromatic_shadow_only_trials": int(chromatic_shadow_only_trials),
+            "blocked_black_trials": int(blocked_black_trials),
+            "near_black_crush_trials": int(near_black_crush_trials),
+            "roi_shadow_crush_trials": int(roi_shadow_crush_trials),
+            "moody_intent_trials": int(moody_intent_trials),
+            "final_trial_shadow_kind": final_trial_shadow_kind,
+            "final_trial_shadow_tone": final_trial_shadow_tone,
+        }
+
+        final_curve_status: str | None = None
+        final_black_y: float | None = None
+        final_mid_slope: float | None = None
+        if final_feedback.actions and not final_policy_blocked:
+            matched_crv_doc = (
+                unblocked_cand_match.metrics_delta.get("curve_grounding")
+                if unblocked_cand_match is not None
+                and isinstance(unblocked_cand_match.metrics_delta.get("curve_grounding"), dict)
+                else None
+            )
+            if matched_crv_doc is not None:
+                st_f = matched_crv_doc.get("status")
+                if isinstance(st_f, str) and st_f in _VALID_CURVE_STATUSES:
+                    final_curve_status = st_f
+                by_f = matched_crv_doc.get("black_point_y")
+                if isinstance(by_f, (int, float)) and not isinstance(by_f, bool) and math.isfinite(float(by_f)):
+                    final_black_y = round(max(0.0, min(1.0, float(by_f))), 4)
+                ms_f = matched_crv_doc.get("midtone_max_slope")
+                if isinstance(ms_f, (int, float)) and not isinstance(ms_f, bool) and math.isfinite(float(ms_f)):
+                    final_mid_slope = round(max(-10_000.0, min(10_000.0, float(ms_f))), 4)
+            else:
+                final_ev = _values_after_actions(live_ev, tuple(final_feedback.actions))
+                if final_ev.rgb_curve != IDENTITY_CURVE or curve_trials > 0 or baseline_curve_status != "identity":
+                    fin_diag = analyze_rgb_curve(
+                        final_ev.rgb_curve,
+                        contrast=final_ev.contrast,
+                        goal=request.goal,
+                        question=getattr(request, "question", ""),
+                    )
+                    final_curve_status = fin_diag["status"]
+                    final_black_y = fin_diag["black_point_y"]
+                    final_mid_slope = fin_diag["midtone_max_slope"]
+
+        curve_grounding_diag: dict[str, Any] = {
+            "baseline_status": baseline_curve_status,
+            "baseline_black_point_y": baseline_black_y,
+            "baseline_midtone_max_slope": baseline_mid_slope,
+            "curve_trials": int(curve_trials),
+            "guard_triggered_trials": int(curve_guard_triggered_trials),
+            "non_monotonic_trials": int(non_monotonic_trials),
+            "washed_black_trials": int(washed_black_trials),
+            "crushed_shadow_trials": int(crushed_shadow_trials),
+            "steep_midtone_trials": int(steep_midtone_trials),
+            "matte_intent_trials": int(matte_intent_trials),
+            "final_curve_status": final_curve_status,
+            "final_black_point_y": final_black_y,
+            "final_midtone_max_slope": final_mid_slope,
+        }
+
+        final_trial_balance_kind: str | None = None
+        final_trial_dominant_cast: str | None = None
+        if unblocked_cand_match is not None and isinstance(unblocked_cand_match.metrics_delta.get("color_balance_grounding"), dict):
+            cb_fdoc = unblocked_cand_match.metrics_delta["color_balance_grounding"]
+            fk_cb = cb_fdoc.get("color_balance_kind")
+            if isinstance(fk_cb, str) and fk_cb in _VALID_COLOR_BALANCE_KINDS:
+                final_trial_balance_kind = fk_cb
+            fc_cb = cb_fdoc.get("dominant_cast")
+            if isinstance(fc_cb, str) and fc_cb in _VALID_COLOR_CAST_DIRECTIONS:
+                final_trial_dominant_cast = fc_cb
+
+        color_balance_grounding_diag: dict[str, Any] = {
+            "whole_balance_kind": whole_balance_kind,
+            "whole_dominant_cast": whole_dominant_cast,
+            "whole_midtone_chroma": whole_midtone_chroma,
+            "whole_neutral_chroma": whole_neutral_chroma,
+            "roi_balance_kind": roi_balance_kind,
+            "roi_dominant_cast": roi_dominant_cast,
+            "neutral_shift_trials": int(neutral_shift_trials),
+            "midtone_cast_trials": int(midtone_cast_trials),
+            "skin_shift_trials": int(skin_shift_trials),
+            "wb_conflict_trials": int(wb_conflict_trials),
+            "roi_balance_shift_trials": int(roi_balance_shift_trials),
+            "creative_grade_trials": int(creative_grade_trials),
+            "final_trial_balance_kind": final_trial_balance_kind,
+            "final_trial_dominant_cast": final_trial_dominant_cast,
+        }
+
+        final_stack_kind: str | None = None
+        final_active_masks: int | None = None
+        final_overlap_pct: float | None = None
+        final_peak_ev: float | None = None
+        final_backdrop_bleed_kind: str | None = None
+        if unblocked_cand_match is not None and isinstance(unblocked_cand_match.metrics_delta.get("mask_stack_grounding"), dict):
+            ms_fdoc = unblocked_cand_match.metrics_delta["mask_stack_grounding"]
+            f_sk = ms_fdoc.get("mask_stack_kind")
+            if isinstance(f_sk, str) and f_sk in _VALID_MASK_STACK_KINDS:
+                final_stack_kind = f_sk
+            final_active_masks = max(0, min(4, _safe_int(ms_fdoc.get("active_mask_count"), 0)))
+            final_overlap_pct = round(
+                max(0.0, min(100.0, _safe_float(ms_fdoc.get("overlap_fraction"), 0.0) * 100.0)), 2
+            )
+            f_pos = _safe_float(ms_fdoc.get("peak_positive_ev"), 0.0)
+            f_neg = _safe_float(ms_fdoc.get("peak_negative_ev"), 0.0)
+            final_peak_ev = round(max(-12.0, min(12.0, f_neg if abs(f_neg) > abs(f_pos) else f_pos)), 2)
+            f_bk = ms_fdoc.get("backdrop_bleed_kind")
+            if isinstance(f_bk, str) and f_bk in _VALID_BACKDROP_BLEED_KINDS:
+                final_backdrop_bleed_kind = f_bk
+
+        mask_stack_grounding_diag: dict[str, Any] = {
+            "baseline_stack_kind": baseline_stack_kind,
+            "baseline_active_masks": int(baseline_active_masks),
+            "baseline_isolated_masks": int(baseline_isolated_masks),
+            "baseline_overlap_percent": baseline_overlap_pct,
+            "baseline_peak_ev": baseline_peak_ev,
+            "mask_trials": int(mask_trials),
+            "stack_overfill_trials": int(stack_overfill_trials),
+            "backdrop_bleed_trials": int(backdrop_bleed_trials),
+            "isolation_dropped_trials": int(isolation_dropped_trials),
+            "feather_hard_trials": int(feather_hard_trials),
+            "isolated_stack_trials": int(isolated_stack_trials),
+            "final_stack_kind": final_stack_kind,
+            "final_active_masks": final_active_masks,
+            "final_overlap_percent": final_overlap_pct,
+            "final_peak_ev": final_peak_ev,
+            "final_backdrop_bleed_kind": final_backdrop_bleed_kind,
+        }
+
         finalize_detail: dict[str, Any] = {
             "can_apply": bool(final_feedback.agent_report and final_feedback.agent_report.can_apply),
             "trial_candidates": len(final_feedback.trial_candidates),
@@ -2321,23 +2759,28 @@ class AgentRuntime:
         if cand_ref_diag is not None:
             finalize_detail["candidate_steer_id"] = cand_ref_diag["steer_id"]
             finalize_detail["candidate_refinement_within_scope"] = cand_ref_diag["within_scope"]
+            finalize_detail["candidate_refinement_has_proposal"] = bool(cand_ref_diag["has_proposal"])
+            finalize_detail["candidate_refinement_drift_count"] = (
+                len(cand_ref_diag["out_of_scope"]) + len(cand_ref_diag["magnitude_violations"])
+            )
+        if backtracked_info is not None:
+            finalize_detail["backtrack_to_trial_index"] = int(backtracked_info["to_trial_index"])
+            finalize_detail["backtrack_reason"] = str(backtracked_info["reason"])
+            if backtracked_info.get("from_trial_index") is not None:
+                finalize_detail["backtrack_from_trial_index"] = int(backtracked_info["from_trial_index"])
         if trajectory_guard_diag is not None:
             finalize_detail["trajectory_within_guard"] = trajectory_guard_diag["final_within_guard"]
             finalize_detail["trajectory_guard_triggers"] = trajectory_guard_diag["guard_triggers"]
-        if (
-            whole_clip_kind != "none"
-            or (roi_clip_kind not in (None, "none"))
-            or chromatic_only_trials > 0
-            or neutral_blowout_trials > 0
-            or roi_blowout_trials > 0
-        ):
-            finalize_detail["highlight_clip_kind"] = whole_clip_kind
-            finalize_detail["all_white_percent"] = whole_all_white_pct
-            finalize_detail["chromatic_only_trials"] = int(chromatic_only_trials)
-            finalize_detail["neutral_blowout_trials"] = int(neutral_blowout_trials)
-            finalize_detail["roi_blowout_trials"] = int(roi_blowout_trials)
-            if final_trial_clip_kind:
-                finalize_detail["final_trial_clip_kind"] = final_trial_clip_kind
+        populate_grounding_finalize_detail(
+            finalize_detail,
+            {
+                "clipping_grounding": clipping_grounding_diag,
+                "shadow_grounding": shadow_grounding_diag,
+                "curve_grounding": curve_grounding_diag,
+                "color_balance_grounding": color_balance_grounding_diag,
+                "mask_stack_grounding": mask_stack_grounding_diag,
+            },
+        )
         add_span("finalize", "ready_for_user", fin_start, "ok", detail=finalize_detail)
         final_feedback = replace(
             final_feedback,
@@ -2375,5 +2818,9 @@ class AgentRuntime:
             verification_gate=verification_gate_summary,
             trajectory_guard=trajectory_guard_diag,
             clipping_grounding=clipping_grounding_diag,
+            shadow_grounding=shadow_grounding_diag,
+            curve_grounding=curve_grounding_diag,
+            color_balance_grounding=color_balance_grounding_diag,
+            mask_stack_grounding=mask_stack_grounding_diag,
             forbidden_literals=forbidden_trace_literals(state, request),
         )

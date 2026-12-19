@@ -752,7 +752,10 @@ def build_workspace(self) -> None:
     self.open_project_button = open_menu.addAction("Open project…", self.choose_project)
     self.open_button.setMenu(open_menu)
     self.open_button.clicked.connect(self.choose_raw)
-    self.save_project_button = QPushButton("Save")
+    self.save_project_button = QPushButton("Save project")
+    self.save_project_button.setToolTip(
+        "Save non-destructive edits, snapshots, and audit history to a .photocoach project file (Ctrl+S). Originals stay read-only."
+    )
     self.save_project_button.clicked.connect(self.save_project)
     self.batch_button = QPushButton("Batch…")
     self.batch_button.setObjectName("batchRetouchButton")
@@ -761,16 +764,23 @@ def build_workspace(self) -> None:
         "Select a folder or multiple photos for automated verified AI retouching and auto-saving (originals stay read-only)."
     )
     self.batch_button.clicked.connect(self.open_batch_retouch)
-    self.export_button = QPushButton("Export")
+    self.export_button = QPushButton("Export image")
     self.export_button.setObjectName("exportAction")
+    self.export_button.setToolTip(
+        "Render and export a finished JPEG or 16-bit TIFF image to a new file (originals stay read-only)."
+    )
     self.export_button.clicked.connect(self.choose_export)
     for button in (self.open_button, self.save_project_button, self.batch_button):
         toolbar.addWidget(button)
     self.filename = ElidedLabel()
     self.filename.setText("No photo open")
     toolbar.addWidget(self.filename, 1)
-    self.unsaved_label = QLabel("Unsaved changes")
-    self.unsaved_label.setStyleSheet("color:#efc886")
+    self.unsaved_label = QLabel("● Unsaved")
+    self.unsaved_label.setObjectName("unsavedBadge")
+    self.unsaved_label.setAccessibleName("Unsaved project changes")
+    self.unsaved_label.setToolTip(
+        "This photo has unsaved project changes. Click Save project (Ctrl+S) to save a .photocoach project file."
+    )
     self.unsaved_label.hide()
     toolbar.addWidget(self.unsaved_label)
     self.photo_info_button = QPushButton("Info")
@@ -782,6 +792,13 @@ def build_workspace(self) -> None:
     self.lang_button.setToolTip("Switch interface language between Chinese and English (切换中英双语界面)")
     self.lang_button.clicked.connect(self.toggle_language)
     toolbar.addWidget(self.lang_button)
+    self.coach_collapse = QPushButton("Open coach")
+    self.coach_collapse.setObjectName("coachToggleButton")
+    self.coach_collapse.setCheckable(True)
+    self.coach_collapse.setAccessibleName("Toggle Coach side dock")
+    self.coach_collapse.setToolTip("Open or hide the AI Coach right-side dock without shrinking photo height.")
+    self.coach_collapse.toggled.connect(self._set_coach_collapsed)
+    toolbar.addWidget(self.coach_collapse)
     toolbar.addWidget(self.export_button)
     self.more_button = QToolButton()
     self.more_button.setText("More")
@@ -799,7 +816,7 @@ def build_workspace(self) -> None:
     top_divider.setFrameShape(QFrame.Shape.HLine)
     top_divider.setStyleSheet("color:#343434;")
     layout.addWidget(top_divider)
-    self.workspace_splitter = QSplitter(Qt.Orientation.Vertical)
+    self.workspace_splitter = QSplitter(Qt.Orientation.Horizontal)
     self.workspace_splitter.setObjectName("workspaceSplitter")
     self.workspace_splitter.setChildrenCollapsible(False)
     self.workspace_splitter.setHandleWidth(8)
@@ -816,10 +833,15 @@ def build_workspace(self) -> None:
         group = QWidget()
         row = QHBoxLayout(group)
         row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(3)
+        row.setSpacing(2)
         return group, row
     navigation, nav_row = toolbar_group()
-    comparison, compare_row = toolbar_group()
+    comparison = self.compare_group = QFrame()
+    comparison.setObjectName("compareGroup")
+    comparison.setAccessibleName("Before and After comparison controls")
+    compare_row = QHBoxLayout(comparison)
+    compare_row.setContentsMargins(5, 2, 3, 2)
+    compare_row.setSpacing(2)
     quality, quality_row = toolbar_group()
     self.fit_button = QPushButton("Fit")
     self.fit_button.clicked.connect(self.preview.fit)
@@ -882,9 +904,13 @@ def build_workspace(self) -> None:
     self.retry_detail_button.hide()
     for widget in (self.fit_button, self.actual_size_button, self.zoom_label, self.zoom_preset_button):
         nav_row.addWidget(widget)
-    self.compare = QPushButton("Baseline")
+    self.compare_group_label = QLabel("Compare")
+    self.compare_group_label.setObjectName("compareGroupLabel")
+    self.compare_group_label.setTextFormat(Qt.TextFormat.PlainText)
+    compare_row.addWidget(self.compare_group_label)
+    self.compare = QPushButton("Before")
     self.compare.setCheckable(True)
-    self.compare.setAccessibleName("Show baseline")
+    self.compare.setAccessibleName("Show before reference")
     self.compare.setToolTip(
         "View the Before reference (Camera as-shot embedded JPEG by default, or RAW initial development). "
         "Use the arrow menu to switch reference or view the full uncropped original."
@@ -894,7 +920,7 @@ def build_workspace(self) -> None:
     self.compare_ref_button.setObjectName("compareRefButton")
     self.compare_ref_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
     self.compare_ref_button.setArrowType(Qt.ArrowType.DownArrow)
-    self.compare_ref_button.setFixedWidth(20)
+    self.compare_ref_button.setFixedWidth(18)
     self.compare_ref_button.setAccessibleName("Comparison reference options")
     self.compare_ref_button.setToolTip(
         "Switch Before reference between Camera as-shot (embedded JPEG) and RAW initial development, "
@@ -917,26 +943,27 @@ def build_workspace(self) -> None:
     self.compare_uncropped_action.setChecked(False)
     self.compare_uncropped_action.toggled.connect(self.set_compare_uncropped)
     self.compare_ref_button.setMenu(compare_ref_menu)
-    self.edited_button = QPushButton("Edited")
+    self.edited_button = QPushButton("After")
     self.edited_button.setCheckable(True)
     self.edited_button.setChecked(True)
-    self.edited_button.setAccessibleName("Show edited photo")
+    self.edited_button.setAccessibleName("Show after edited photo")
+    self.edited_button.setToolTip("Show your current edited photo (After).")
     self.edited_button.clicked.connect(lambda: self.change_compare(False))
     compare_row.addWidget(self.compare)
     compare_row.addWidget(self.compare_ref_button)
     compare_row.addWidget(self.edited_button)
-    self.split_compare_button = QPushButton("Split wipe")
+    self.split_compare_button = QPushButton("Split")
     self.split_compare_button.setCheckable(True)
     self.split_compare_button.setAccessibleName("Split wipe comparison")
     self.split_compare_button.setToolTip(
-        "Drag the vertical divider on the photo to compare Baseline or an active A/B snapshot against Edited at any zoom."
+        "Drag the vertical divider on the photo to compare Before (Baseline or active A/B snapshot) against After at any zoom."
     )
     self.split_compare_button.toggled.connect(self.set_split_compare)
     self.hold_before_button = QPushButton("Hold")
     self.hold_before_button.setObjectName("holdBeforeButton")
     self.hold_before_button.setAccessibleName("Hold to peek Before")
     self.hold_before_button.setToolTip(
-        "Press and hold (or hold \\ key) to temporarily view Before (Baseline or active snapshot)."
+        "Press and hold (or hold \\ key) to temporarily peek Before (Baseline or active snapshot)."
     )
     self.hold_before_button.pressed.connect(lambda: self._set_hold_before(True))
     self.hold_before_button.released.connect(lambda: self._set_hold_before(False))
@@ -946,7 +973,6 @@ def build_workspace(self) -> None:
     self.composition_button.setAccessibleName("Crop and straighten")
     self.composition_button.setToolTip("Crop and straighten (rotate up to ±15°). Non-destructive; the original RAW is never modified.")
     self.composition_button.clicked.connect(self.open_composition)
-    compare_row.addWidget(self.composition_button)
     self.detail_busy = QProgressBar()
     self.detail_busy.setRange(0, 0)
     self.detail_busy.setTextVisible(False)
@@ -955,14 +981,14 @@ def build_workspace(self) -> None:
     busy_policy.setRetainSizeWhenHidden(True)
     self.detail_busy.setSizePolicy(busy_policy)
     self.detail_busy.hide()
-    for widget in (self.clipping, self.detail_busy, self.detail_label, self.retry_detail_button):
+    for widget in (self.composition_button, self.clipping, self.detail_busy, self.detail_label, self.retry_detail_button):
         quality_row.addWidget(widget)
     self.photo_toolbar = PhotoToolbar(navigation, comparison, quality)
     image_layout.addWidget(self.photo_toolbar)
     image_layout.addWidget(self.preview, 1)
     hint = self.canvas_hint_label = ElidedLabel()
     hint.setText("Ctrl + wheel: zoom · Space + drag: pan · Hold \\: peek Before · Double-click: Fit / 100%")
-    hint.setStyleSheet("color:#ababab;font-size:12px")
+    hint.setStyleSheet("color:#c4c4c4;font-size:12px")
     hints = QHBoxLayout()
     hints.setSpacing(10)
     hints.addWidget(hint, 1)
@@ -979,7 +1005,7 @@ def build_workspace(self) -> None:
     self.loupe_label.setObjectName("loupeLabel")
     self.loupe_label.setTextFormat(Qt.TextFormat.PlainText)
     self.loupe_label.setAccessibleName("Pixel RGB and luminance readout")
-    self.loupe_label.setStyleSheet("color:#d4d4d4;font-size:12px;")
+    self.loupe_label.setStyleSheet("color:#ebebeb;font-size:12px;")
     loupe_row.addWidget(self.loupe_swatch)
     loupe_row.addWidget(self.loupe_label)
     self.loupe_container.hide()
@@ -1334,10 +1360,10 @@ def build_workspace(self) -> None:
     self.workspace_splitter.addWidget(splitter)
     self.coach_panel = self._build_coach_panel()
     self.workspace_splitter.addWidget(self.coach_panel)
-    self.workspace_splitter.handle(1).setToolTip("Drag to resize the coach area.")
+    self.workspace_splitter.handle(1).setToolTip("Drag to resize the Coach side dock.")
     self.workspace_splitter.setStretchFactor(0, 1)
     self.workspace_splitter.setStretchFactor(1, 0)
-    self.workspace_splitter.setSizes([470, self._expanded_coach_height])
+    self.workspace_splitter.setSizes([920, self._expanded_coach_width])
     layout.addWidget(self.workspace_splitter, 1)
     footer = QHBoxLayout()
     self.status = QLabel("Ready · Originals are read-only. Outputs require a new filename.")
@@ -1368,6 +1394,7 @@ def _configure_tab_order(self) -> None:
         self.redo_button,
         self.photo_info_button,
         self.lang_button,
+        self.coach_collapse,
         self.export_button,
         self.more_button,
         self.fit_button,
@@ -1497,9 +1524,9 @@ def _configure_tab_order(self) -> None:
         self.snapshots_panel.restore_button,
         self.snapshots_panel.delete_button,
         self.history_list,
-        self.coach_selector,
         self.coach_menu_button,
-        self.coach_collapse,
+        self.coach_dock_close_button,
+        self.coach_selector,
         self.coach_response.apply_button,
         self.coach_response.trial_button,
         self.coach_response.select_actions_button,
@@ -1521,20 +1548,18 @@ def _configure_tab_order(self) -> None:
 def build_coach(self) -> QWidget:
     coach_panel = QWidget()
     coach_panel.setObjectName("coachPanel")
+    coach_panel.setMinimumWidth(280)
+    coach_panel.setMaximumWidth(560)
     coach_layout = QVBoxLayout(coach_panel)
-    coach_layout.setContentsMargins(10, 5, 10, 5)
-    coach_layout.setSpacing(4)
+    coach_layout.setContentsMargins(10, 8, 10, 8)
+    coach_layout.setSpacing(6)
     header = QHBoxLayout()
+    header.setContentsMargins(0, 0, 0, 0)
+    header.setSpacing(6)
     self.coach_title_label = QLabel("Coach")
-    self.coach_title_label.setStyleSheet("font-weight:600")
+    self.coach_title_label.setStyleSheet("font-weight:600; font-size:14px;")
     header.addWidget(self.coach_title_label)
-    self.coach_selector = QPushButton("Choose coach")
-    self.coach_selector.setMaximumWidth(320)
-    self.coach_selector.clicked.connect(self._show_coach_selection)
-    header.addWidget(self.coach_selector)
-    self.coach_summary = ElidedLabel()
-    self.coach_summary.setProperty("secondary", True)
-    header.addWidget(self.coach_summary, 1)
+    header.addStretch(1)
     self.coach_menu_button = QToolButton()
     self.coach_menu_button.setText("More")
     self.coach_menu_button.setProperty("compact", True)
@@ -1546,17 +1571,31 @@ def build_coach(self) -> QWidget:
     self.coach_usage_action = coach_menu.addAction("Usage and diagnostics", self._show_coach_details)
     self.coach_menu_button.setMenu(coach_menu)
     header.addWidget(self.coach_menu_button)
-    self.coach_collapse = QPushButton("Collapse")
-    self.coach_collapse.setProperty("compact", True)
-    self.coach_collapse.setCheckable(True)
-    self.coach_collapse.toggled.connect(self._set_coach_collapsed)
-    header.addWidget(self.coach_collapse)
+    self.coach_dock_close_button = QPushButton("Hide")
+    self.coach_dock_close_button.setProperty("compact", True)
+    self.coach_dock_close_button.setAccessibleName("Hide Coach side dock")
+    self.coach_dock_close_button.setToolTip("Collapse the Coach side dock to maximize photo space.")
+    self.coach_dock_close_button.clicked.connect(lambda: self.coach_collapse.setChecked(True))
+    header.addWidget(self.coach_dock_close_button)
     coach_layout.addLayout(header)
+
+    selector_row = QHBoxLayout()
+    selector_row.setContentsMargins(0, 0, 0, 0)
+    selector_row.setSpacing(6)
+    self.coach_selector = QPushButton("Choose coach")
+    self.coach_selector.setProperty("compact", True)
+    self.coach_selector.setMaximumWidth(210)
+    self.coach_selector.clicked.connect(self._show_coach_selection)
+    selector_row.addWidget(self.coach_selector)
+    self.coach_summary = ElidedLabel()
+    self.coach_summary.setProperty("secondary", True)
+    selector_row.addWidget(self.coach_summary, 1)
+    coach_layout.addLayout(selector_row)
 
     self.coach_body = QWidget()
     body = QVBoxLayout(self.coach_body)
     body.setContentsMargins(0, 0, 0, 0)
-    body.setSpacing(4)
+    body.setSpacing(6)
     self.coach_response = CoachResponsePanel()
     self.coach_text = self.coach_response.output
     self.coach_text.feedbackAvailable.connect(self._coach_feedback_changed)
@@ -1571,9 +1610,11 @@ def build_coach(self) -> QWidget:
     self.coach_text.setPlainText("Open a photo to ask your coach.")
     body.addWidget(self.coach_response, 1)
     self.goal_panel = QWidget()
-    goal_row = QHBoxLayout(self.goal_panel)
+    goal_row = QVBoxLayout(self.goal_panel)
     goal_row.setContentsMargins(0, 0, 0, 0)
+    goal_row.setSpacing(3)
     self.goal_form_label = QLabel("Editing goal")
+    self.goal_form_label.setProperty("secondary", True)
     self.goal = QLineEdit()
     self.goal.setAccessibleName("Editing goal")
     self.goal.setMaxLength(2000)
@@ -1581,21 +1622,21 @@ def build_coach(self) -> QWidget:
     self.goal.editingFinished.connect(self.change_goal)
     self.goal.textEdited.connect(self._cancel_auto_coach)
     goal_row.addWidget(self.goal_form_label)
-    goal_row.addWidget(self.goal, 1)
+    goal_row.addWidget(self.goal)
     self.goal_panel.hide()
     body.addWidget(self.goal_panel)
-    composer = QHBoxLayout()
+    composer = QVBoxLayout()
+    composer.setContentsMargins(0, 0, 0, 0)
+    composer.setSpacing(5)
     self.question = QuestionInput()
     self.question.setPlaceholderText("Ask about this photo, or leave blank for a review. Ctrl+Enter to analyze.")
     self.question.submitRequested.connect(self._coach_primary_action)
     self.question.textChanged.connect(self._question_changed)
-    composer.addWidget(self.question, 1)
-    buttons = QVBoxLayout()
-    buttons.setSpacing(4)
+    composer.addWidget(self.question)
     self.analyze_button = QPushButton("Analyze photo")
     self.analyze_button.setObjectName("askCoach")
     self.analyze_button.clicked.connect(self._coach_primary_action)
-    buttons.addWidget(self.analyze_button)
+    composer.addWidget(self.analyze_button)
     roi_row = QHBoxLayout()
     roi_row.setContentsMargins(0, 0, 0, 0)
     roi_row.setSpacing(4)
@@ -1618,7 +1659,7 @@ def build_coach(self) -> QWidget:
     self.coach_roi_clear_button.clicked.connect(self.clear_coach_roi)
     self.coach_roi_clear_button.hide()
     roi_row.addWidget(self.coach_roi_clear_button)
-    buttons.addLayout(roi_row)
+    composer.addLayout(roi_row)
     secondary_row = QHBoxLayout()
     secondary_row.setContentsMargins(0, 0, 0, 0)
     secondary_row.setSpacing(4)
@@ -1629,7 +1670,7 @@ def build_coach(self) -> QWidget:
         "Ask the coach whether your adjustments since its last advice helped. Requires prior advice and a subsequent edit or Undo."
     )
     self.followup_button.clicked.connect(self.ask_follow_up)
-    secondary_row.addWidget(self.followup_button)
+    secondary_row.addWidget(self.followup_button, 1)
     self.coach_questions_button = QToolButton()
     self.coach_questions_button.setText("Common questions")
     self.coach_questions_button.setProperty("compact", True)
@@ -1652,9 +1693,8 @@ def build_coach(self) -> QWidget:
         )
         self.coach_question_actions.append(action)
     self.coach_questions_button.setMenu(questions)
-    secondary_row.addWidget(self.coach_questions_button)
-    buttons.addLayout(secondary_row)
-    composer.addLayout(buttons)
+    secondary_row.addWidget(self.coach_questions_button, 1)
+    composer.addLayout(secondary_row)
     body.addLayout(composer)
     coach_layout.addWidget(self.coach_body, 1)
 

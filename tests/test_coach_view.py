@@ -182,14 +182,14 @@ def test_collapse_restores_dragged_height_and_keeps_editing_visible(application,
     window.coach_collapse.click()
     application.processEvents()
     assert window.coach_body.isHidden()
-    assert window.coach_panel.height() < 85
+    assert window.coach_panel.isHidden()
     assert window.workspace_splitter.sizes()[0] > before[0]
     window.coach_text.show_feedback(feedback(next_step_or_stop="1. Increase exposure slightly.\n2. Compare with Undo."))
     application.processEvents()
     assert "Increase exposure" in window.coach_text.toPlainText()
     assert "New reply" in window.coach_collapse.text()
     assert "\n" not in window.coach_summary.toolTip()
-    assert window.coach_panel.height() < 85
+    assert window.coach_panel.isHidden()
     assert window.coach_body.isHidden()  # New feedback does not defeat the user's photo space choice.
     assert "New reply" in window.coach_collapse.text()
     window.coach_collapse.click()
@@ -326,7 +326,7 @@ def test_reader_is_modeless_retains_size_and_follows_question_and_state(applicat
 def test_reader_disclosure_scroll_and_navigation_are_local(application):
     panel = CoachResponsePanel()
     try:
-        panel.output.show_feedback(feedback(answer="A long answer. " * 120, next_step_or_stop="Use the RGB curve."))
+        panel.output.show_feedback(feedback(answer="A long answer. " * 300, next_step_or_stop="Use the RGB curve."))
         panel.reader_button.trigger()
         application.processEvents()
         panel.reader_sections[2].click()
@@ -1194,15 +1194,8 @@ def test_secondary_coach_dialogs_accessibility_tab_order_high_dpi_and_trial_keyb
                 tp.deleteLater()
 
             panel = CoachResponsePanel()
-            font_ids = []
             try:
-                from PySide6.QtGui import QFontDatabase
                 from photocoach.theme import STYLE
-                font_ids = [
-                    fid
-                    for path in ("C:/Windows/Fonts/segoeui.ttf", "C:/Windows/Fonts/msyh.ttc")
-                    if (fid := QFontDatabase.addApplicationFont(path)) >= 0
-                ]
                 assets_dir = (Path(__file__).resolve().parents[1] / "src/photocoach/assets").as_posix()
                 panel.setStyleSheet(STYLE.replace("@assets@", assets_dir))
                 panel.set_language(lang)
@@ -1318,8 +1311,6 @@ def test_secondary_coach_dialogs_accessibility_tab_order_high_dpi_and_trial_keyb
                 panel.reader.close()
                 panel.close()
                 panel.deleteLater()
-                for fid in font_ids:
-                    QFontDatabase.removeApplicationFont(fid)
     finally:
         set_global_language("en")
         application.processEvents()
@@ -1656,14 +1647,8 @@ def test_selective_coach_action_checklist_bidirectional_sync_and_accessibility(a
         application.processEvents()
 
     # 2. Bidirectional checklist sync, preview emissions, cache, EN/ZH switching, Tab chain & High-DPI bounds.
-    from PySide6.QtGui import QFontDatabase
     from photocoach.theme import STYLE
 
-    font_ids = [
-        fid
-        for path in ("C:/Windows/Fonts/segoeui.ttf", "C:/Windows/Fonts/msyh.ttc")
-        if (fid := QFontDatabase.addApplicationFont(path)) >= 0
-    ]
     assets_dir = (Path(__file__).resolve().parents[1] / "src/photocoach/assets").as_posix()
     set_global_language("en")
     panel = CoachResponsePanel()
@@ -1818,14 +1803,11 @@ def test_selective_coach_action_checklist_bidirectional_sync_and_accessibility(a
         panel.reader.close()
         panel.close()
         panel.deleteLater()
-        for fid in font_ids:
-            QFontDatabase.removeApplicationFont(fid)
         application.processEvents()
 
 
 def test_trial_dialog_multi_candidate_switcher_compact_layout_bilingual_tab_chain_and_isolation(application):
     import numpy as np
-    from PySide6.QtGui import QFontDatabase
     from photocoach.coach import CoachAction
     from photocoach.coach_actions import resolve_actions
     from photocoach.coach_agent import AgentPlan, AgentReport, TrialCandidate, TrialScore
@@ -1833,11 +1815,6 @@ def test_trial_dialog_multi_candidate_switcher_compact_layout_bilingual_tab_chai
     from photocoach.state import EditValues
     from photocoach.theme import STYLE
 
-    font_ids = [
-        fid
-        for path in ("C:/Windows/Fonts/segoeui.ttf", "C:/Windows/Fonts/msyh.ttc")
-        if (fid := QFontDatabase.addApplicationFont(path)) >= 0
-    ]
     assets_dir = (Path(__file__).resolve().parents[1] / "src/photocoach/assets").as_posix()
     panel = CoachResponsePanel()
     panel.setStyleSheet(STYLE.replace("@assets@", assets_dir))
@@ -1996,8 +1973,6 @@ def test_trial_dialog_multi_candidate_switcher_compact_layout_bilingual_tab_chai
         panel.reader.close()
         panel.close()
         panel.deleteLater()
-        for fid in font_ids:
-            QFontDatabase.removeApplicationFont(fid)
         application.processEvents()
 
 
@@ -2062,7 +2037,6 @@ def test_round31_trace_step_and_diagnostics_formatting():
 
 def test_round35_trial_dialog_refine_candidate_ui_and_drift_notice(application):
     import numpy as np
-    from PySide6.QtGui import QFontDatabase
     from photocoach.agent_runtime import TraceSpan
     from photocoach.coach_actions import CANDIDATE_STEER_ORDER, resolve_actions
     from photocoach.coach_agent import AgentPlan, AgentReport, TrialCandidate, TrialScore
@@ -2070,11 +2044,6 @@ def test_round35_trial_dialog_refine_candidate_ui_and_drift_notice(application):
     from photocoach.state import EditValues
     from photocoach.theme import STYLE
 
-    font_ids = [
-        fid
-        for path in ("C:/Windows/Fonts/segoeui.ttf", "C:/Windows/Fonts/msyh.ttc")
-        if (fid := QFontDatabase.addApplicationFont(path)) >= 0
-    ]
     assets_dir = (Path(__file__).resolve().parents[1] / "src/photocoach/assets").as_posix()
     panel = CoachResponsePanel()
     panel.setStyleSheet(STYLE.replace("@assets@", assets_dir))
@@ -2232,6 +2201,129 @@ def test_round35_trial_dialog_refine_candidate_ui_and_drift_notice(application):
         panel.reader.close()
         panel.close()
         panel.deleteLater()
-        for fid in font_ids:
-            QFontDatabase.removeApplicationFont(fid)
+        application.processEvents()
+
+
+def test_round41_run_diagnostics_surfaces_steering_and_backtrack_in_reader(application):
+    from PySide6.QtWidgets import QApplication
+    from photocoach.i18n import set_global_language
+    from photocoach.telemetry import summarize_trace_diagnostics
+    from photocoach.theme import STYLE
+
+    assets_dir = (Path(__file__).resolve().parents[1] / "src/photocoach/assets").as_posix()
+    records = [
+        summarize_trace_diagnostics({
+            "run_id": "r41-clean",
+            "protocol": "ollama",
+            "model": "qwen3.6:27b",
+            "turns_used": 3,
+            "tool_calls_used": 2,
+            "trial_renders_used": 2,
+            "decision": "recommend",
+            "can_apply": True,
+            "diagnostics": {
+                "per_turn": [{"turn": 1, "status": "final"}],
+                "candidate_refinement": {
+                    "steer_id": "protect_highlights",
+                    "trial_index": 2,
+                    "selected_subset_only": True,
+                    "has_proposal": True,
+                    "within_scope": True,
+                    "changed": ["highlights", "whites"],
+                    "out_of_scope": [],
+                    "magnitude_violations": [],
+                    "secret_path": r"C:\Users\alice\r41_secret.ARW",
+                },
+                "backtracked_trial": {
+                    "from_trial_index": 2,
+                    "to_trial_index": 1,
+                    "from_score": 68.4,
+                    "to_score": 91.2,
+                    "reason": "final_score_regressed",
+                },
+            },
+        }),
+        summarize_trace_diagnostics({
+            "run_id": "r41-drift",
+            "protocol": "gemini",
+            "model": "gemini-3.8-flash",
+            "turns_used": 2,
+            "tool_calls_used": 1,
+            "trial_renders_used": 1,
+            "decision": "recommend",
+            "can_apply": False,
+            "diagnostics": {
+                "per_turn": [{"turn": 1, "status": "final"}],
+                "candidate_refinement": {
+                    "steer_id": "keep_colors",
+                    "trial_index": 1,
+                    "selected_subset_only": False,
+                    "has_proposal": True,
+                    "within_scope": False,
+                    "changed": ["saturation", "exposure_ev"],
+                    "out_of_scope": ["saturation"],
+                    "magnitude_violations": ["exposure_ev"],
+                },
+            },
+        }),
+        summarize_trace_diagnostics({
+            "run_id": "r41-plain",
+            "protocol": "ollama",
+            "model": "qwen3.6:27b",
+            "turns_used": 1,
+            "decision": "stop",
+            "can_apply": False,
+            "diagnostics": {"per_turn": [{"turn": 1, "status": "final"}]},
+        }),
+    ]
+    panel = CoachResponsePanel(diagnostics_provider=lambda: records)
+    panel.setStyleSheet(STYLE.replace("@assets@", assets_dir))
+    try:
+        panel.resize(440, 740)
+        panel.show()
+        panel.open_reader()
+        panel.open_diagnostics()
+        panel.reader.resize(620, 480)
+        application.processEvents()
+
+        en_html = panel.reader_diagnostics_view.toHtml()
+        en_plain = panel.reader_diagnostics_view.toPlainText()
+        assert panel.reader_diagnostics_view.horizontalScrollBar().maximum() == 0
+        assert "Candidate refinement:" in en_plain
+        assert "Trial backtrack:" in en_plain
+        assert "More nuanced highlights" in en_plain
+        assert "style drift" in en_plain
+        assert "#9fc6ff" in en_html and "#f1c58c" in en_html
+        for bad in ("r41_secret", "exposure_ev", "protect_highlights", "keep_colors"):
+            assert bad not in en_plain and bad not in en_html
+
+        panel.copy_diagnostics()
+        copied_en = QApplication.clipboard().text()
+        assert "Candidate refinement:" in copied_en and "Trial backtrack:" in copied_en
+        assert panel.reader_diagnostics_copy.text() == "Copied"
+
+        set_global_language("zh")
+        panel.set_language("zh")
+        application.processEvents()
+        zh_html = panel.reader_diagnostics_view.toHtml()
+        zh_plain = panel.reader_diagnostics_view.toPlainText()
+        assert panel.reader_diagnostics_view.horizontalScrollBar().maximum() == 0
+        assert "候选微调：" in zh_plain
+        assert "试调回退：" in zh_plain
+        assert "高光层次更细腻" in zh_plain
+        assert "风格偏移" in zh_plain
+        assert "#9fc6ff" in zh_html and "#f1c58c" in zh_html
+        for bad in ("r41_secret", "exposure_ev", "protect_highlights", "keep_colors"):
+            assert bad not in zh_plain and bad not in zh_html
+
+        panel.copy_diagnostics()
+        copied_zh = QApplication.clipboard().text()
+        assert "候选微调：" in copied_zh and "试调回退：" in copied_zh
+        assert panel.reader_diagnostics_copy.text() == "已复制"
+    finally:
+        set_global_language("en")
+        panel.trial.close()
+        panel.reader.close()
+        panel.close()
+        panel.deleteLater()
         application.processEvents()

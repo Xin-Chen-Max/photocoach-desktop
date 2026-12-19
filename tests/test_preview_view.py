@@ -722,14 +722,9 @@ def test_mainwindow_split_wipe_baseline_snapshot_live_edit_and_tool_mutual_exclu
 
 
 def test_photo_toolbar_single_row_at_1280x800_en_zh(tmp_path, application):
-    from PySide6.QtGui import QFontDatabase, QPalette, QIcon
+    from PySide6.QtGui import QPalette, QIcon
     from photocoach.settings import SettingsStore
     from photocoach.i18n import set_global_language
-    font_ids = [
-        fid
-        for path in ("C:/Windows/Fonts/segoeui.ttf", "C:/Windows/Fonts/msyh.ttc")
-        if (fid := QFontDatabase.addApplicationFont(path)) >= 0
-    ]
     previous = (
         application.styleSheet(),
         application.style().objectName(),
@@ -741,7 +736,7 @@ def test_photo_toolbar_single_row_at_1280x800_en_zh(tmp_path, application):
     try:
         win.resize(1280, 800)
         win.show()
-        for lang, expected_split, expected_hold in (("en", "Split wipe", "Hold"), ("zh", "分屏对比", "按住")):
+        for lang, expected_split, expected_hold in (("en", "Split", "Hold"), ("zh", "分屏", "按住")):
             win.set_language(lang)
             for _ in range(4):
                 application.processEvents()
@@ -766,17 +761,13 @@ def test_photo_toolbar_single_row_at_1280x800_en_zh(tmp_path, application):
         application.setStyle(previous[1])
         application.setPalette(previous[2])
         application.setWindowIcon(previous[3])
-        for font_id in font_ids:
-            QFontDatabase.removeApplicationFont(font_id)
         application.processEvents()
 
 
 def test_photo_toolbar_keeps_controls_visible_with_wider_edit_panel(tmp_path, application):
-    from PySide6.QtGui import QFontDatabase, QIcon, QPalette
+    from PySide6.QtGui import QIcon, QPalette
     from photocoach.settings import SettingsStore
 
-    fonts = [QFontDatabase.addApplicationFont(f"C:/Windows/Fonts/{name}")
-             for name in ("segoeui.ttf", "msyh.ttc")]
     previous = (application.styleSheet(), application.style().objectName(),
                 QPalette(application.palette()), QIcon(application.windowIcon()))
     desktop.configure_appearance(application)
@@ -821,9 +812,6 @@ def test_photo_toolbar_keeps_controls_visible_with_wider_edit_panel(tmp_path, ap
         application.setStyleSheet(previous[0])
         application.setPalette(previous[2])
         application.setWindowIcon(previous[3])
-        for font_id in fonts:
-            if font_id >= 0:
-                QFontDatabase.removeApplicationFont(font_id)
         application.processEvents()
 
 

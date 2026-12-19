@@ -127,8 +127,7 @@ def test_analyze_color_zones_and_registry_validation():
 
 @pytest.mark.real_raw
 def test_real_raw_active_inspection_is_strictly_readonly():
-    from os import environ
-    raw_path = Path(environ.get("PHOTOCOACH_TEST_RAW", "tests/fixtures/sample.ARW"))
+    raw_path = Path(r"sample.ARW")
     if not raw_path.is_file():
         pytest.skip("Real Sony A7C II sample not present.")
     try:
@@ -507,6 +506,7 @@ def test_analyze_region_diagnostics_metrics_and_edge_cases():
 
 
 def test_inspect_region_diagnostics_tool_contract_and_overlay():
+    from dataclasses import replace
     from pathlib import Path
     import numpy as np
 
@@ -563,6 +563,7 @@ def test_inspect_region_diagnostics_tool_contract_and_overlay():
 
 
 def test_propose_trial_mask_bounds_guard_and_safe_coercion():
+    from dataclasses import replace
     from pathlib import Path
     import numpy as np
 
@@ -656,6 +657,7 @@ def test_propose_trial_mask_bounds_guard_and_safe_coercion():
 
 def test_inspect_presets_and_snapshots_read_only_redaction_and_filtering():
     import json
+    from dataclasses import replace
     from pathlib import Path
     import numpy as np
 
@@ -721,6 +723,7 @@ def test_inspect_presets_and_snapshots_read_only_redaction_and_filtering():
 def test_inspect_region_diagnostics_channel_clipping_and_before_deltas():
     import json
     import numpy as np
+    from dataclasses import replace
     from pathlib import Path
     from photocoach.agent_tools import (
         ToolCall,
@@ -805,4 +808,316 @@ def test_inspect_region_diagnostics_channel_clipping_and_before_deltas():
     assert nc["surviving_texture_channels"] == []
     assert res_neutral.payload["before_delta"]["all_channels_ceiling_delta"] > 0.9
     assert store.current is state and store.current.revision == rev_before
+
+
+def test_curve_diagnostics_and_invalid_curve_tool_validation():
+    import json
+    import numpy as np
+    from dataclasses import replace
+    from pathlib import Path
+    from photocoach.adjustments import render_edit
+    from photocoach.imaging import quantize_srgb
+    from photocoach.agent_tools import (
+        ToolCall,
+        ToolContext,
+        analyze_curve_diagnostics,
+        build_default_tool_registry,
+    )
+    from photocoach.coach import build_request
+    from photocoach.state import StateStore
+
+    base_diag = analyze_curve_diagnostics(
+        [[0.0, 0.14], [0.5, 0.52], [1.0, 1.0]],
+        baseline_points=[[0.0, 0.0], [1.0, 1.0]],
+        goal="Crisp tone curve punch.",
+    )
+    assert base_diag["status"] == "washed_black"
+    assert base_diag["before_delta"]["status_changed"] is True
+    assert abs(base_diag["before_delta"]["black_point_y_delta"] - 0.14) < 1e-4
+
+    matte_diag = analyze_curve_diagnostics(
+        [[0.0, 0.11], [0.25, 0.26], [0.75, 0.76], [1.0, 0.96]],
+        goal="Faded film matte look",
+    )
+    assert matte_diag["status"] == "matte_film_intent" and matte_diag["matte_film_intent"] is True
+
+    reg = build_default_tool_registry()
+    trial_spec = next(s for s in reg.specs() if s.name == "propose_and_preview_trial")
+    assert "rgb curve" in trial_spec.description.lower()
+    assert "monotonicity" in trial_spec.description.lower()
+
+    store = StateStore()
+    store.activate(Path(r"C:\Users\bob\SecretCurve_991.arw"), "c" * 64)
+    state = store.current
+    assert state is not None
+    lin_px = np.tile(np.linspace(0.02, 0.85, 64, dtype=np.float32), (64, 1))[:, :, None].repeat(3, axis=2)
+    px = quantize_srgb(render_edit(lin_px, state.values))
+    req = replace(
+        build_request(state, state, store.events, px, px, question="Clean S-curve punch.", source_size=(64, 64)),
+        goal="Clean S-curve punch.",
+    )
+    ctx = ToolContext(request=req, state=state, render_trial=lambda vals: quantize_srgb(render_edit(lin_px, vals)))
+
+    wf_visual = {
+        "version": 1, "decision": "recommend", "objective": "Test curve validation.",
+        "findings": [{"region": "whole", "observation": "Ramp.", "interpretation": "Curve.", "category": "technical", "confidence": "high"}],
+        "checks": [{"region": "whole", "metric": "visual", "direction": "visual", "expectation": "Balanced tone."}],
+        "uncertainty": "Reduced preview.",
+    }
+
+    bad_x = reg.execute(
+        ToolCall("bad_crv_1", "propose_and_preview_trial", {
+            "actions": [{"operation": "set_curve", "points": [[0.0, 0.0], [0.6, 0.5], [0.4, 0.8], [1.0, 1.0]]}],
+            "workflow": wf_visual,
+        }),
+        ctx,
+    )
+    assert not bad_x.ok
+    assert bad_x.payload["validation_field"] == "actions[0].points"
+    assert bad_x.payload["validation_reason"] == "invalid_curve"
+    assert ctx.trial_count == 0
+
+    bad_end = reg.execute(
+        ToolCall("bad_crv_2", "propose_and_preview_trial", {
+            "actions": [{"operation": "set_curve", "points": [[0.1, 0.0], [1.0, 1.0]]}],
+            "workflow": wf_visual,
+        }),
+        ctx,
+    )
+    assert not bad_end.ok
+    assert bad_end.payload["validation_field"] == "actions[0].points"
+    assert bad_end.payload["validation_reason"] == "invalid_curve"
+    assert ctx.trial_count == 0
+
+    washed_res = reg.execute(
+        ToolCall("wash_crv", "propose_and_preview_trial", {
+            "actions": [{"operation": "set_curve", "points": [[0.0, 0.14], [0.5, 0.52], [1.0, 1.0]]}],
+            "workflow": wf_visual,
+        }),
+        ctx,
+    )
+    assert washed_res.ok and ctx.trial_count == 1
+    assert washed_res.payload["curve_grounding"]["status"] == "washed_black"
+    assert washed_res.payload["curve_grounding"]["guard_triggered"] is True
+
+    clean_res = reg.execute(
+        ToolCall("clean_crv", "propose_and_preview_trial", {
+            "actions": [{"operation": "set_curve", "points": [[0.0, 0.0], [0.25, 0.22], [0.75, 0.78], [1.0, 1.0]]}],
+            "workflow": wf_visual,
+        }),
+        ctx,
+    )
+    assert clean_res.ok and ctx.trial_count == 2
+    assert clean_res.payload["curve_grounding"]["status"] == "clean"
+    assert clean_res.payload["curve_grounding"]["guard_triggered"] is False
+    blob = json.dumps({"b": bad_x.payload, "w": washed_res.payload, "c": clean_res.payload})
+    assert "SecretCurve_991" not in blob and ("c" * 32) not in blob
+
+
+def test_inspect_region_diagnostics_shadow_crush_and_before_deltas():
+    """Verify Round 43 inspect_region_diagnostics shadow crush metrics, histogram parity, before_delta, and redaction."""
+    import json
+    from photocoach.agent_tools import analyze_region_diagnostics
+
+    reg = build_default_tool_registry()
+    spec = {s.name: s for s in reg.specs()}["inspect_region_diagnostics"]
+    assert "shadow near-black/floor crush" in spec.description.lower()
+    assert "surviving channels" in spec.description.lower()
+
+    base_px = np.full((120, 160, 3), 92, dtype=np.uint8)
+    blue_px = base_px.copy()
+    blue_px[36:84, 48:112] = [0, 14, 52]
+    nb_px = base_px.copy()
+    nb_px[36:84, 48:112] = [3, 4, 2]
+    blk_px = base_px.copy()
+    blk_px[36:84, 48:112] = [0, 0, 0]
+
+    box = [0.3, 0.3, 0.7, 0.7]
+    diag_blue = analyze_region_diagnostics(blue_px, box, before_pixels=base_px)
+    cc_b = diag_blue["channel_clipping"]
+    assert cc_b["shadow_crush_kind"] == "single_channel_shadow"
+    assert cc_b["shadow_chromatic_tone"] == "cool_blue_hour"
+    assert cc_b["crushed_shadow_channels"] == ["r"]
+    assert cc_b["surviving_shadow_channels"] == ["g", "b"]
+    assert cc_b["histogram_percent"]["black_percent"] == 0.0
+    assert cc_b["histogram_percent"]["single_channel_black_percent"] > 90.0
+
+    diag_nb = analyze_region_diagnostics(nb_px, box, before_pixels=base_px)
+    assert diag_nb["channel_clipping"]["shadow_crush_kind"] == "near_black_crush"
+    assert diag_nb["channel_clipping"]["histogram_percent"]["black_percent"] == 0.0
+    assert diag_nb["channel_clipping"]["histogram_percent"]["all_near_black_percent"] > 90.0
+    assert diag_nb["before_delta"]["all_channels_floor_delta"] == 0.0
+    assert diag_nb["before_delta"]["all_channels_near_floor_delta"] > 0.04
+
+    store = StateStore()
+    secret_path = Path("C:/private/SecretShadow_99/shoot_" + ("s" * 32) + ".ARW")
+    store.activate(secret_path, "h" * 64)
+    req = build_request(store.current, store.current, store.events, base_px, blk_px, source_size=(160, 120))
+    ctx = ToolContext(request=req, state=store.current, max_trials=6)
+    res = reg.execute(ToolCall("roi_sh", "inspect_region_diagnostics", {"box": box}), ctx)
+    assert res.ok
+    assert res.payload["channel_clipping"]["shadow_crush_kind"] == "blocked_blacks"
+    assert res.payload["before_delta"]["all_channels_floor_delta"] > 0.02
+    blob = json.dumps(res.payload)
+    assert "SecretShadow_99" not in blob and ("s" * 32) not in blob
+
+
+def test_inspect_region_diagnostics_color_balance_skin_neutral_and_trial_payload():
+    """Verify inspect_region_diagnostics color_balance + before_delta and propose_and_preview_trial color_balance_grounding."""
+    import json
+    from photocoach.adjustments import render_edit
+    from photocoach.agent_tools import analyze_region_diagnostics
+    from photocoach.color_grading import ColorGrading, ColorWheel
+    from photocoach.imaging import quantize_srgb
+    from photocoach.state import EditValues
+
+    reg = build_default_tool_registry()
+    specs = {s.name: s for s in reg.specs()}
+    assert "3-zone color balance" in specs["inspect_region_diagnostics"].description.lower()
+    assert "3-way color grading" in specs["propose_and_preview_trial"].description.lower()
+
+    lin_scene = np.full((120, 160, 3), (0.14, 0.14, 0.14), dtype=np.float32)
+    lin_scene[36:84, 48:112] = (0.38, 0.20, 0.13)  # skin patch inside [0.3, 0.3, 0.7, 0.7]
+    before_px = quantize_srgb(render_edit(lin_scene, EditValues(base_rendering="natural_v1")))
+    green_vals = EditValues(
+        base_rendering="natural_v1",
+        color_grading=ColorGrading(midtones=ColorWheel(150.0, 0.42, 0.0)),
+    )
+    after_px = quantize_srgb(render_edit(lin_scene, green_vals))
+
+    box = [0.3, 0.3, 0.7, 0.7]
+    diag = analyze_region_diagnostics(after_px, box, before_pixels=before_px)
+    cb = diag["color_balance"]
+    assert cb["skin_tone"]["available"] is True
+    assert cb["skin_tone"]["delta_a"] < -3.0
+    assert diag["before_delta"]["skin_shift_ab"] > 4.0
+    assert diag["before_delta"]["skin_delta_a"] < -3.0
+
+    store = StateStore()
+    secret_path = Path("C:/private/SecretColor_77/portrait_" + ("c" * 32) + ".ARW")
+    store.activate(secret_path, "k" * 64, base_rendering="natural_v1")
+    store.set_parameter("goal", "Preserve natural portrait skin tones")
+    req = build_request(store.current, store.current, store.events, before_px, before_px, roi=tuple(box), source_size=(160, 120))
+    ctx = ToolContext(
+        request=req,
+        state=store.current,
+        render_trial=lambda ev: quantize_srgb(render_edit(lin_scene, ev)),
+        max_trials=4,
+    )
+
+    diag_res = reg.execute(ToolCall("roi_cb", "inspect_region_diagnostics", {}), ctx)
+    assert diag_res.ok and diag_res.payload["color_balance"]["skin_tone"]["available"] is True
+
+    # Parity between inspect_region_diagnostics and evidence_context.roi_color_balance under creative grading + goal
+    from photocoach.coach_agent import evidence_context as _evidence_ctx
+
+    base_st = store.current
+    store.set_parameter("goal", "Cinematic split-tone shadows and warm highlights")
+    store.set_parameter(
+        "color_grading",
+        ColorGrading(shadows=ColorWheel(200.0, 0.25, 0.0), highlights=ColorWheel(36.0, 0.25, 0.0)),
+    )
+    cg_st = store.current
+    cg_after = quantize_srgb(render_edit(lin_scene, cg_st.values))
+    req_cg = build_request(cg_st, base_st, store.events, before_px, cg_after, roi=tuple(box), source_size=(160, 120))
+    ctx_cg = ToolContext(request=req_cg, state=cg_st, max_trials=4)
+    res_cg = reg.execute(ToolCall("roi_cg", "inspect_region_diagnostics", {}), ctx_cg)
+    ev_cg = _evidence_ctx(req_cg, include_before=False)
+    assert res_cg.ok
+    assert ev_cg["roi_color_balance"]["color_balance_kind"] == "creative_grade_intent"
+    assert res_cg.payload["color_balance"]["color_balance_kind"] == "creative_grade_intent"
+
+    wf_vis = {
+        "version": 1, "decision": "recommend", "objective": "Preserve skin tones.",
+        "findings": [{"region": "center", "observation": "Portrait ROI.", "interpretation": "Keep skin clean.", "category": "technical", "confidence": "high"}],
+        "checks": [{"region": "center", "metric": "visual", "direction": "visual", "expectation": "Skin stays natural."}],
+        "uncertainty": "Reduced preview.",
+    }
+    bad_trial = reg.execute(ToolCall("tr_bad", "propose_and_preview_trial", {
+        "actions": [
+            {"operation": "set", "parameter": "color_grading.midtones.hue", "value": 150.0},
+            {"operation": "set", "parameter": "color_grading.midtones.saturation", "value": 0.42},
+        ],
+        "workflow": wf_vis,
+    }), ctx)
+    assert bad_trial.ok
+    assert bad_trial.payload["color_balance_grounding"]["guard_triggered"] is True
+    assert "skin_tone_shift" in bad_trial.payload["color_balance_grounding"]["triggered_issues"]
+    assert bad_trial.payload["reflexion"]["needs_repair"] is True
+
+    blob = json.dumps({"d": diag_res.payload, "t": bad_trial.payload})
+    assert "SecretColor_77" not in blob and ("c" * 32) not in blob
+
+
+def test_tools_expose_roi_mask_stack_and_trial_stack_grounding():
+    import json
+    from photocoach.adjustments import render_edit
+    from photocoach.agent_tools import ToolCall, ToolContext, build_default_tool_registry
+    from photocoach.coach import build_request
+    from photocoach.gradients import RadialGradient, RenderGeometry
+    from photocoach.imaging import quantize_srgb
+    from photocoach.state import StateStore
+
+    def _render_spatial(lin: np.ndarray, ev) -> np.ndarray:
+        h, w = lin.shape[:2]
+        geom = RenderGeometry.full((w, h), ev.composition, (w, h), ev.lens_corrections.distortion)
+        return quantize_srgb(render_edit(lin, ev, geometry=geom))
+
+    store = StateStore()
+    store.activate(Path("C:/private/SecretMask_88/shot_" + ("m" * 32) + ".ARW"), "m" * 64, base_rendering="natural_v1")
+    lin_dark = np.full((140, 210, 3), (0.018, 0.020, 0.024), dtype=np.float32)
+    lin_dark[42:98, 76:134] = (0.17, 0.145, 0.125)
+    before_px = _render_spatial(lin_dark, store.current.values)
+    base_st = store.current
+    iso_g = RadialGradient(
+        id="m0", name="Subject Iso", start=(0.30, 0.22), end=(0.70, 0.78),
+        exposure_ev=0.40, feather=0.82, luma_min=0.28, luma_max=1.0, luma_feather=0.06, edge_aware=True,
+    )
+    store.set_parameter("local_gradients", (iso_g,))
+    cur_st = store.current
+    cur_px = _render_spatial(lin_dark, cur_st.values)
+    req = build_request(cur_st, base_st, store.events, before_px, cur_px, roi=(0.30, 0.22, 0.70, 0.78), source_size=(210, 140))
+
+    reg = build_default_tool_registry()
+    assert "mask stack" in reg.get("inspect_region_diagnostics").description.lower()
+    assert "stack overfill" in reg.get("propose_and_preview_trial").description.lower()
+
+    ctx = ToolContext(
+        request=req, state=cur_st,
+        render_trial=lambda ev: _render_spatial(lin_dark, ev),
+        max_trials=4,
+    )
+    diag = reg.execute(ToolCall("roi_ms", "inspect_region_diagnostics", {}), ctx)
+    assert diag.ok and diag.payload["mask_stack"]["mask_stack_kind"] == "isolated_stack"
+    assert diag.payload["mask_stack"]["roi_stack"]["active_mask_count_in_roi"] == 1
+
+    wf = {
+        "version": 1, "decision": "recommend", "objective": "Relight subject cleanly.",
+        "findings": [{"region": "center", "observation": "Subject sits on dark backdrop.", "interpretation": "Keep backdrop dark.", "category": "technical", "confidence": "high"}],
+        "checks": [{"region": "center", "metric": "visual", "direction": "visual", "expectation": "Backdrop stays clean."}],
+        "uncertainty": "Reduced preview.",
+    }
+    bad = reg.execute(ToolCall("ms_bad", "propose_and_preview_trial", {
+        "actions": [{
+            "operation": "create_mask", "kind": "radial", "name": "Unisolated Key",
+            "start": [0.16, 0.10], "end": [0.84, 0.90], "exposure_ev": 0.95,
+            "warmth": 0.28, "highlights": 0.08, "shadows": 0.50,
+            "inverted": False, "angle": 0.0, "feather": 0.72,
+            "luma_min": 0.0, "luma_max": 1.0, "luma_feather": 0.15, "edge_aware": False,
+        }],
+        "workflow": wf,
+    }), ctx)
+    assert bad.ok
+    ms_tr = bad.payload["mask_stack_grounding"]
+    assert ms_tr["guard_triggered"] is True
+    assert "backdrop_halo_bleed" in ms_tr["triggered_issues"]
+    assert ms_tr["backdrop_bleed_kind"] == "low_luma_backdrop"
+    assert bad.payload["reflexion"]["needs_repair"] is True
+
+    blob = json.dumps({"d": diag.payload, "b": bad.payload})
+    assert "SecretMask_88" not in blob and ("m" * 32) not in blob
+
+
+
+
 

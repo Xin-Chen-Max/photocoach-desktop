@@ -961,7 +961,7 @@ class CoachOutput(QTextBrowser):
         self.document().setDocumentMargin(18 if reading else 6)
         self.setMinimumHeight(110)
         self.setStyleSheet(
-            "QTextBrowser { background:#252525; color:#e4e4e4; border:1px solid #3d3d3d; border-radius:4px; }"
+            "QTextBrowser { background:#252525; color:#f2f2f2; border:1px solid #454545; border-radius:4px; }"
             "QTextBrowser:focus { border-color:#79afff; }"
         )
         self.setAccessibleName("Photo coach response")
@@ -1004,9 +1004,9 @@ class CoachOutput(QTextBrowser):
         prev_scroll = vsb.value()
         headline_html = f'<p style="margin:3px 0 4px;"><b>{_text(headline)}</b></p>' if headline else ""
         tree_html = _render_trace_tree_html(spans, zh, active_step_line=active_step, stage_hint=stage_hint)
-        notice_html = f'<p style="color:#bcbcbc; margin-top:8px;">{_text(notice)}</p>' if notice else ""
+        notice_html = f'<p style="color:#d0d4da; margin-top:8px;">{_text(notice)}</p>' if notice else ""
         self.setHtml(
-            "<style>body, p { color:#e4e4e4; margin:2px 0 4px; }</style>"
+            "<style>body, p { color:#f2f2f2; margin:2px 0 4px; }</style>"
             f"{headline_html}{tree_html}{notice_html}"
         )
         new_vsb = self.verticalScrollBar()
@@ -1202,7 +1202,7 @@ class CoachOutput(QTextBrowser):
             f'<p style="color:#9fc6ff; font-size:12px;"><b>{_text(follow_up_banner)}</b></p>'
             if follow_up_banner else ""
         )
-        question = (f'<p style="color:#bcbcbc;">{_text(feedback.question)}</p>'
+        question = (f'<p style="color:#cfd4da;">{_text(feedback.question)}</p>'
                     if feedback.question and (self._reading or not feedback.agent_plan) else "")
         answer = (f'<a name="answer"></a><p style="font-size:14px;">{_body(feedback.answer)}</p>'
                   if feedback.answer else "")
@@ -1242,8 +1242,8 @@ class CoachOutput(QTextBrowser):
             prior_html = f'<p style="color:#9fc6ff;">{_text(prior_line)}</p>' if prior_line else ""
             details = (f'<a name="why"></a>{prior_html}<p>{_body(feedback.reason)}</p>'
                        f'<p>{_body(feedback.main_change)}</p>'
-                       + "".join(f'<p style="color:#bcbcbc;">{_body(item)}</p>' for item in feedback.evidence)
-                       + f'<p style="color:#9a9a9a;">{_text(feedback.source)} · v{feedback.state_version}</p>')
+                       + "".join(f'<p style="color:#cfd4da;">{_body(item)}</p>' for item in feedback.evidence)
+                       + f'<p style="color:#b8bec6;">{_text(feedback.source)} · v{feedback.state_version}</p>')
             if feedback.agent_plan:
                 details += "".join(f'<p>{_text(f.region)} · {_text(f.category)} · {_text(f.confidence)}: '
                                    f'{_body(f.interpretation)}</p>' for f in feedback.agent_plan.findings)
@@ -1294,7 +1294,7 @@ class CoachOutput(QTextBrowser):
         toggle = label("Hide evidence and reasoning", "收起依据与推断") if self.evidence_expanded else label("Evidence and reasoning", "依据与推断")
         p_margin = "3px 0 6px" if self._reading else "2px 0 3px"
         self.setHtml(f"""
-            <style>body, p {{ color:#e4e4e4; margin:{p_margin}; }} a {{ color:#9fc6ff; text-decoration:none; }}
+            <style>body, p {{ color:#f2f2f2; margin:{p_margin}; }} a {{ color:#a8d1ff; text-decoration:none; }}
             ul {{ margin-top:2px; margin-bottom:4px; }}</style>
             {notice}{question}{agent_badge}{follow_up_html}{answer}{workflow}
             <a name="steps"></a><p style="color:#9fc6ff;"><b>{label("Suggestion", "调整建议")}</b></p>
@@ -1697,9 +1697,6 @@ class CoachResponsePanel(QWidget):
         self.select_actions_button.toggled.connect(self._toggle_action_selector)
         self.select_actions_button.hide()
         actions.addWidget(self.select_actions_button)
-        self.changes_label = ElidedLabel()
-        self.changes_label.setAccessibleName("Suggested edit targets")
-        actions.addWidget(self.changes_label, 1)
         self._actions_filler = QWidget()
         self._actions_filler.setFixedHeight(1)
         actions.addWidget(self._actions_filler, 1)
@@ -1715,6 +1712,11 @@ class CoachResponsePanel(QWidget):
         self.more_button.setMenu(more)
         actions.addWidget(self.more_button)
         layout.addLayout(actions)
+        self.changes_label = ElidedLabel()
+        self.changes_label.setAccessibleName("Suggested edit targets")
+        self.changes_label.setProperty("secondary", True)
+        self.changes_label.hide()
+        layout.addWidget(self.changes_label)
 
         self.action_selector_panel = QFrame()
         self.action_selector_panel.setObjectName("coachActionSelectorPanel")
@@ -2559,7 +2561,7 @@ class CoachResponsePanel(QWidget):
         action_texts = [_display_action_label(action.label, zh) for action in actions]
         self.changes_label.setText(" · ".join(action_texts))
         self.changes_label.setVisible(bool(actions))
-        self._actions_filler.setVisible(available and not bool(actions))
+        self._actions_filler.setVisible(available)
         self.more_button.setVisible(available)
         self.changes_action.setEnabled(bool(actions))
         applied = output.is_suggestion_applied()

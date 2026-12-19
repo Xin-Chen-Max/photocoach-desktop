@@ -53,7 +53,7 @@ def cache_bytes(engine):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("source", type=Path, help="Path to a local Sony ARW file")
+    parser.add_argument("source", type=Path, nargs="?", default=Path("sample.ARW"))
     parser.add_argument("--output", type=Path, required=True, help="New directory; its parent must exist")
     parser.add_argument("--dpr2", action="store_true", help="1828 x 1372 native ROI instead of 914 x 686")
     parser.add_argument("--compare", type=Path, help="Earlier report.json; require identical output hashes")

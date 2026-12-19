@@ -791,19 +791,20 @@ def quantize_srgb(
     lo = work_dtype(0.0)
     hi = work_dtype(1.0)
     maximum = work_dtype((1 << bits) - 1)
-    block_rows = 32 if source.shape[1] > 2048 else 128
+    block_rows = max(1, min(128, 32_768 // max(1, source.shape[1])))
 
     def quantize_range(y0: int, y1: int, sc: Scratch) -> None:
-        for start in range(y0, y1, block_rows):
-            end = min(y1, start + block_rows)
-            block = source[start:end]
-            if not (np.isfinite(block.min()) and np.isfinite(block.max())):
-                raise ValueError("The image contains non-finite values.")
-            tmp = sc.get("quant_tmp", block.shape, work_dtype)
-            np.clip(block, lo, hi, out=tmp)
-            tmp *= maximum
-            np.rint(tmp, out=tmp)
-            np.copyto(result[start:end], tmp, casting="unsafe")
+        with sc.stage():
+            for start in range(y0, y1, block_rows):
+                end = min(y1, start + block_rows)
+                block = source[start:end]
+                if not (np.isfinite(block.min()) and np.isfinite(block.max())):
+                    raise ValueError("The image contains non-finite values.")
+                tmp = sc.get("quant_tmp", block.shape, work_dtype)
+                np.clip(block, lo, hi, out=tmp)
+                tmp *= maximum
+                np.rint(tmp, out=tmp)
+                np.copyto(result[start:end], tmp, casting="unsafe")
 
     height, width = source.shape[:2]
     if height * width < 1_000_000 or resolved_workers <= 1 or height <= 1 or in_strip_worker():

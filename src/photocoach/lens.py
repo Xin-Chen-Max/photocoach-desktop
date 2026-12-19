@@ -10,6 +10,7 @@ if TYPE_CHECKING:
 
 CA_LIMIT = 100.0
 CA_MAX_SCALE = 0.005  # +/- 0.5% radial R/B magnification relative to Green at sensor corners.
+_MAP_BLOCK_PX = 32_768
 _LENS_FIELDS = (("distortion", 100), ("vignetting_ev", 2), ("ca_red", 100), ("ca_blue", 100))
 _LENS_KEYS = frozenset(name for name, _ in _LENS_FIELDS)
 
@@ -321,29 +322,44 @@ def map_to_source(x, y, size, distortion, *, out_x=None, out_y=None, scratch=Non
     if scratch is not None and getattr(x, "ndim", 0) > 0 and getattr(y, "ndim", 0) > 0:
         import numpy as np
         shape = np.broadcast_shapes(x.shape, y.shape)
-        u = scratch.get("map_u", shape, np.float64)
-        v = scratch.get("map_v", shape, np.float64)
-        factor = scratch.get("map_f", shape, np.float64)
-        tmp = scratch.get("map_t", shape, np.float64)
-        np.subtract(x, w / 2, out=u)
-        u /= radius
-        u *= scale
-        np.subtract(y, h / 2, out=v)
-        v /= radius
-        v *= scale
-        np.multiply(u, u, out=factor)
-        np.multiply(v, v, out=tmp)
-        factor += tmp
-        factor *= k
-        factor += 1.
         rx = np.empty(shape, dtype=np.float64) if out_x is None else out_x
         ry = np.empty(shape, dtype=np.float64) if out_y is None else out_y
-        np.multiply(radius, u, out=rx)
-        rx *= factor
-        rx += w / 2
-        np.multiply(radius, v, out=ry)
-        ry *= factor
-        ry += h / 2
+        if not shape or 0 in shape:
+            return rx, ry
+        half_w = w / 2
+        half_h = h / 2
+
+        def _eval_map_block(xb, yb, rxb, ryb, ch_shape) -> None:
+            u = scratch.get("map_u", ch_shape, np.float64)
+            v = scratch.get("map_v", ch_shape, np.float64)
+            factor = scratch.get("map_f", ch_shape, np.float64)
+            tmp = scratch.get("map_t", ch_shape, np.float64)
+            np.subtract(xb, half_w, out=u)
+            u /= radius
+            u *= scale
+            np.subtract(yb, half_h, out=v)
+            v /= radius
+            v *= scale
+            np.multiply(u, u, out=factor)
+            np.multiply(v, v, out=tmp)
+            factor += tmp
+            factor *= k
+            factor += 1.
+            np.multiply(radius, u, out=rxb)
+            rxb *= factor
+            rxb += half_w
+            np.multiply(radius, v, out=ryb)
+            ryb *= factor
+            ryb += half_h
+
+        with scratch.stage():
+            if x.ndim == 2 and y.ndim == 2 and x.shape == shape and y.shape == shape and x.size > _MAP_BLOCK_PX:
+                sub_h = max(1, _MAP_BLOCK_PX // max(1, shape[1]))
+                for st in range(0, shape[0], sub_h):
+                    en = min(shape[0], st + sub_h)
+                    _eval_map_block(x[st:en], y[st:en], rx[st:en], ry[st:en], (en - st, shape[1]))
+            else:
+                _eval_map_block(x, y, rx, ry, shape)
         return rx, ry
     u = (x - w/2) / radius * scale
     v = (y - h/2) / radius * scale
@@ -417,28 +433,29 @@ def apply_vignetting(linear, geometry, ev, *, grid=None, scratch=None, out=None)
     inv_r2_norm = (w * w + h * h) / 4
     dst = np.empty(linear.shape, dtype=np.float32) if out is None else out
     if scratch is not None:
-        sub_h = 64
-        for st in range(0, x.shape[0], sub_h):
-            en = min(x.shape[0], st + sub_h)
-            ch_shape = (en - st, x.shape[1])
-            r2 = scratch.get("vig_r2", ch_shape, np.float64)
-            tmp = scratch.get("vig_tmp", ch_shape, np.float64)
-            g32 = scratch.get("vig_g32", ch_shape, np.float32)
-            np.subtract(x[st:en], w / 2, out=r2)
-            r2 *= r2
-            np.subtract(y[st:en], h / 2, out=tmp)
-            tmp *= tmp
-            r2 += tmp
-            r2 /= inv_r2_norm
-            np.clip(r2, 0, 1, out=r2)
-            r2 *= r2
-            r2 *= ev
-            np.exp2(r2, out=r2)
-            np.copyto(g32, r2, casting="unsafe")
-            lin_s = linear[st:en]
-            dst_s = dst[st:en]
-            for ch in range(3):
-                np.multiply(lin_s[..., ch], g32, out=dst_s[..., ch])
+        with scratch.stage():
+            sub_h = 64
+            for st in range(0, x.shape[0], sub_h):
+                en = min(x.shape[0], st + sub_h)
+                ch_shape = (en - st, x.shape[1])
+                r2 = scratch.get("vig_r2", ch_shape, np.float64)
+                tmp = scratch.get("vig_tmp", ch_shape, np.float64)
+                g32 = scratch.get("vig_g32", ch_shape, np.float32)
+                np.subtract(x[st:en], w / 2, out=r2)
+                r2 *= r2
+                np.subtract(y[st:en], h / 2, out=tmp)
+                tmp *= tmp
+                r2 += tmp
+                r2 /= inv_r2_norm
+                np.clip(r2, 0, 1, out=r2)
+                r2 *= r2
+                r2 *= ev
+                np.exp2(r2, out=r2)
+                np.copyto(g32, r2, casting="unsafe")
+                lin_s = linear[st:en]
+                dst_s = dst[st:en]
+                for ch in range(3):
+                    np.multiply(lin_s[..., ch], g32, out=dst_s[..., ch])
         return dst
     r2 = ((x - w / 2) ** 2 + (y - h / 2) ** 2) / inv_r2_norm
     np.clip(r2, 0, 1, out=r2)

@@ -1461,3 +1461,280 @@ def test_round34_tiled_color_grading_curve_tone_memory_and_strip_roi_parity():
     roi_u8 = render_region(lin, full_vals, DetailRequest(3, sz, roi, step=1), workers=4)
     np.testing.assert_array_equal(roi_u8, full_u8[roi[1] : roi[3], roi[0] : roi[2]])
 
+
+def test_round40_scratch_stage_detail_composition_parallel_and_parity(monkeypatch):
+    from concurrent.futures import CancelledError
+    import threading
+    import photocoach.composition as comp_mod
+    import photocoach.detail as detail_mod
+    import photocoach.lens as lens_mod
+    import photocoach.preview as prev_mod
+    from photocoach.detail_cache import DetailGeometryCache
+    from photocoach.gradients import RenderGeometry
+    from photocoach.lens import LensCorrections, map_to_source
+    from photocoach.scratch import (
+        Scratch,
+        ScratchPool,
+        _MAX_FREE_BUFFERS,
+        _MAX_FREE_BYTES,
+        _MIN_RECYCLE_BYTES,
+        strip_worker_scope,
+    )
+
+    # 1. Scratch.stage(): nested ownership, grown-key preservation, pool caps & alignment
+    sc = Scratch()
+    keep = sc.get("keep", (64, 64), np.float32)  # 16 KiB >= _MIN_RECYCLE_BYTES
+    keep.fill(1.0)
+    with sc.stage():
+        outer_tmp = sc.get("outer_tmp", (128, 64), np.float32)
+        outer_tmp.fill(2.0)
+        grown_keep = sc.get("keep", (128, 64), np.float32)
+        grown_keep.fill(3.0)
+        assert ("keep", np.dtype(np.float32)) in sc._buffers
+        with sc.stage():
+            inner_tmp = sc.get("inner_tmp", (96, 64), np.float32)
+            inner_tmp.fill(4.0)
+            small_tmp = sc.get("small_tmp", (16, 16), np.float32)  # 1024 B < _MIN_RECYCLE_BYTES
+            assert ("inner_tmp", np.dtype(np.float32)) in sc._buffers
+        assert ("inner_tmp", np.dtype(np.float32)) not in sc._buffers
+        assert ("small_tmp", np.dtype(np.float32)) not in sc._buffers
+        assert ("outer_tmp", np.dtype(np.float32)) in sc._buffers
+        assert len(sc._free) == 1 and sc._free[0].nbytes == 96 * 64 * 4
+    assert ("outer_tmp", np.dtype(np.float32)) not in sc._buffers
+    assert len(sc._free) == 2
+    assert ("keep", np.dtype(np.float32)) in sc._buffers
+    assert sc._buffers[("keep", np.dtype(np.float32))].size == 128 * 64
+    assert np.all(sc.get("keep", (128, 64), np.float32) == 3.0)
+    # Reuse best-fit from _free without unbounded growth, keeping 8-byte (int64) alignment
+    nbytes_before_reuse = sc.nbytes
+    with sc.stage():
+        reused = sc.get("reused_tmp", (64, 64), np.float32)
+        assert reused.ctypes.data % 8 == 0
+    assert sc.nbytes <= nbytes_before_reuse
+    # Cap enforcement (> _MAX_FREE_BUFFERS and > _MAX_FREE_BYTES)
+    sc_cap = Scratch()
+    for i in range(_MAX_FREE_BUFFERS + 12):
+        with sc_cap.stage():
+            sc_cap.get(f"blk_{i}", (128, 128), np.float32)  # 64 KiB each
+    assert len(sc_cap._free) <= _MAX_FREE_BUFFERS
+    assert sc_cap._free_bytes <= _MAX_FREE_BYTES
+    assert sc_cap._free_bytes >= _MIN_RECYCLE_BYTES
+
+    # 2. sample_composition parallel vs serial 0-ULP parity, validation & cancel
+    rng = np.random.default_rng(4040)
+    src = rng.uniform(0.02, 0.95, (720, 960, 3)).astype(np.float32)
+    src.setflags(write=False)
+    for comp_case, dist_case in (
+        (Composition((0.05, 0.05, 0.95, 0.95), angle=2.5), 12.0),
+        (Composition((0.06, 0.04, 0.94, 0.96), angle=0.0), 0.0),
+    ):
+        par = sample_composition(
+            src, comp_case, source_size=(960, 720), target_size=(640, 480), distortion=dist_case, workers=4
+        )
+        ser1 = sample_composition(
+            src, comp_case, source_size=(960, 720), target_size=(640, 480), distortion=dist_case, workers=1
+        )
+        with strip_worker_scope():
+            ser_nested = sample_composition(
+                src, comp_case, source_size=(960, 720), target_size=(640, 480), distortion=dist_case, workers=4
+            )
+        out_buf = np.empty_like(par)
+        ret_out = sample_composition(
+            src, comp_case, source_size=(960, 720), target_size=(640, 480), distortion=dist_case, out=out_buf, workers=4
+        )
+        assert ret_out is out_buf
+        np.testing.assert_array_equal(par.view(np.uint32), ser1.view(np.uint32))
+        np.testing.assert_array_equal(par.view(np.uint32), ser_nested.view(np.uint32))
+        np.testing.assert_array_equal(out_buf.view(np.uint32), ser1.view(np.uint32))
+
+    for bad_w in (0, -2, True):
+        with pytest.raises(ValueError, match="positive integer"):
+            sample_composition(src, Composition(), target_size=(120, 90), workers=bad_w)
+    ev_pre = threading.Event()
+    ev_pre.set()
+    with pytest.raises(CancelledError):
+        sample_composition(src, Composition(), target_size=(640, 480), cancel=ev_pre, workers=4)
+
+    class _AfterOneCheck:
+        def __init__(self, limit: int = 2) -> None:
+            self.calls = 0
+            self.limit = limit
+            self._lock = threading.Lock()
+
+        def is_set(self) -> bool:
+            with self._lock:
+                self.calls += 1
+                return self.calls > self.limit
+
+    for cancel_w in (1, 4):
+        with pytest.raises(CancelledError):
+            sample_composition(
+                src, Composition((0.05, 0.05, 0.95, 0.95), angle=2.0),
+                target_size=(640, 480), distortion=10.0, cancel=_AfterOneCheck(), workers=cancel_w,
+            )
+
+    # 3. DetailGeometryCache.region direct parallel build + monkeypatch fallback + cancel
+    gc = DetailGeometryCache()
+    comp_rot = Composition((0.03, 0.03, 0.97, 0.97), angle=2.0)
+    rect_big = (80, 60, 620, 600)  # 540x540 >= 250k px
+    got_gc = gc.region(src, "r40_gc", comp_rot, rect_big, max_bytes=16 * 1024 * 1024, reserve=lambda _: None, distortion=8.0)
+    ref_gc = sample_composition(src, comp_rot, rect=rect_big, distortion=8.0, workers=1)
+    np.testing.assert_array_equal(got_gc.view(np.uint32), ref_gc.view(np.uint32))
+    with pytest.raises(CancelledError):
+        DetailGeometryCache().region(
+            src, "r40_gc_c", comp_rot, rect_big, max_bytes=16 * 1024 * 1024, reserve=lambda _: None, cancel=ev_pre
+        )
+    # Monkeypatch fallback triggers 128-row strip loop cleanly
+    import photocoach.detail_cache as dc_mod
+    orig_sc = dc_mod.sample_composition
+    calls_mp: list[tuple[float, float, float, float]] = []
+
+    def _wrapped_sc(linear, composition, *, rect=None, distortion=0.0, out=None, scratch=None, cancel=None, **kw):
+        if rect is not None:
+            calls_mp.append(rect)
+        return orig_sc(linear, composition, rect=rect, distortion=distortion, out=out, scratch=scratch, cancel=cancel, **kw)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(dc_mod, "sample_composition", _wrapped_sc)
+        gc_mp = DetailGeometryCache().region(src, "r40_mp", comp_rot, rect_big, max_bytes=16 * 1024 * 1024, reserve=lambda _: None, distortion=8.0)
+    assert len(calls_mp) >= 2 and all((r[3] - r[1]) <= 128 for r in calls_mp)
+    np.testing.assert_array_equal(gc_mp.view(np.uint32), ref_gc.view(np.uint32))
+
+    # 4. Wide-chunked _detail_patch & _guided_filter_pair 0-ULP parity + degenerate shapes
+    wide_patch = rng.uniform(0.05, 0.95, (260, 2200, 3)).astype(np.float32)  # 572,000 px > _DETAIL_WIDE_CHUNK_PX
+    sharp_mask = DetailControls(sharpening=40.0, masking=10.0)
+    heavy = DetailControls(60.0, 45.0, 55.0, 50.0)
+    g_lum = rng.uniform(0.05, 0.95, (260, 2200)).astype(np.float32)
+    s1 = rng.uniform(0.05, 0.95, (260, 2200)).astype(np.float32)
+    s2 = rng.uniform(0.05, 0.95, (260, 2200)).astype(np.float32)
+    eps_2d = rng.uniform(0.002, 0.05, (260, 2200)).astype(np.float32)
+    eps_1d_row = rng.uniform(0.002, 0.05, (1, 2200)).astype(np.float32)
+
+    orig_wide_px = detail_mod._DETAIL_WIDE_CHUNK_PX
+    orig_blk_px = detail_mod._DETAIL_BLOCK_PX
+    refs_dp = {}
+    try:
+        detail_mod._DETAIL_WIDE_CHUNK_PX = 10_000_000
+        detail_mod._DETAIL_BLOCK_PX = 10_000_000
+        for name, d_c in (("sharp_mask", sharp_mask), ("cam_raw", CAMERA_RAW_DETAIL), ("heavy", heavy)):
+            refs_dp[name] = _detail_patch(wide_patch, d_c, scratch=Scratch())
+        ref_gf_sc = _guided_filter_pair(g_lum, s1, s2, 6, 0.01, scratch=Scratch())
+        ref_gf_2d = _guided_filter_pair(g_lum, s1, None, 6, eps_2d, scratch=Scratch())
+        ref_gf_row = _guided_filter_pair(g_lum, s1, None, 6, eps_1d_row, scratch=Scratch())
+    finally:
+        detail_mod._DETAIL_WIDE_CHUNK_PX = orig_wide_px
+        detail_mod._DETAIL_BLOCK_PX = orig_blk_px
+
+    for name, d_c in (("sharp_mask", sharp_mask), ("cam_raw", CAMERA_RAW_DETAIL), ("heavy", heavy)):
+        got_none = _detail_patch(wide_patch, d_c, scratch=Scratch())
+        got_inplace = wide_patch.copy()
+        _detail_patch(got_inplace, d_c, scratch=Scratch(), out=got_inplace)
+        np.testing.assert_array_equal(got_none.view(np.uint32), refs_dp[name].view(np.uint32))
+        np.testing.assert_array_equal(got_inplace.view(np.uint32), refs_dp[name].view(np.uint32))
+
+    got_gf_sc = _guided_filter_pair(g_lum, s1, s2, 6, 0.01, scratch=Scratch())
+    got_gf_2d = _guided_filter_pair(g_lum, s1, None, 6, eps_2d, scratch=Scratch())
+    got_gf_row = _guided_filter_pair(g_lum, s1, None, 6, eps_1d_row, scratch=Scratch())
+    np.testing.assert_array_equal(got_gf_sc[0].view(np.uint32), ref_gf_sc[0].view(np.uint32))
+    np.testing.assert_array_equal(got_gf_sc[1].view(np.uint32), ref_gf_sc[1].view(np.uint32))
+    np.testing.assert_array_equal(got_gf_2d[0].view(np.uint32), ref_gf_2d[0].view(np.uint32))
+    np.testing.assert_array_equal(got_gf_row[0].view(np.uint32), ref_gf_row[0].view(np.uint32))
+
+    for deg_shape in ((1, 20, 3), (20, 1, 3)):
+        deg = rng.uniform(0.05, 0.95, deg_shape).astype(np.float32)
+        out_deg = _detail_patch(deg, heavy, scratch=Scratch())
+        assert out_deg.shape == deg_shape and np.all(np.isfinite(out_deg))
+    # Shallow ultra-wide (hh < 32 and hh * ww > _DETAIL_WIDE_CHUNK_PX): bh must not inflate above hh.
+    shallow_wide = rng.uniform(0.05, 0.95, (1, 600_000, 3)).astype(np.float32)
+    sc_shallow = Scratch()
+    out_shallow = _detail_patch(shallow_wide, heavy, scratch=sc_shallow)
+    assert out_shallow.shape == shallow_wide.shape and np.all(np.isfinite(out_shallow))
+    assert max(arr.size for arr in sc_shallow._buffers.values()) <= 15 * 600_000
+    assert sc_shallow.nbytes < 200 * 1024 * 1024
+
+    # 5. apply_detail parallel vs serial vs _detail_patch 0-ULP parity, cancel & read-only guard
+    ad_src = rng.uniform(0.05, 0.95, (1024, 600, 3)).astype(np.float32)  # >= 500k px & > 256+40 rows
+    ad_ref = _detail_patch(ad_src, CAMERA_RAW_DETAIL, scratch=Scratch())
+    ad_par = apply_detail(ad_src.copy(), CAMERA_RAW_DETAIL, workers=4)
+    ad_ser = apply_detail(ad_src.copy(), CAMERA_RAW_DETAIL, workers=1)
+    with strip_worker_scope():
+        ad_nested = apply_detail(ad_src.copy(), CAMERA_RAW_DETAIL, workers=4)
+    np.testing.assert_array_equal(ad_par.view(np.uint32), ad_ref.view(np.uint32))
+    np.testing.assert_array_equal(ad_ser.view(np.uint32), ad_ref.view(np.uint32))
+    np.testing.assert_array_equal(ad_nested.view(np.uint32), ad_ref.view(np.uint32))
+
+    ro = ad_src.copy()
+    ro.setflags(write=False)
+    with pytest.raises(ValueError, match="writeable"):
+        apply_detail(ro, CAMERA_RAW_DETAIL, workers=4)
+    with pytest.raises(CancelledError):
+        apply_detail(ad_src.copy(), CAMERA_RAW_DETAIL, cancel=ev_pre, workers=4)
+    with pytest.raises(CancelledError):
+        apply_detail(ad_src.copy(), CAMERA_RAW_DETAIL, cancel=_AfterOneCheck(), workers=4)
+
+    # 6. lens.map_to_source L2 chunking parity (same-shape 2D + broadcast) & RenderGeometry.source_grid out= parity
+    my = np.linspace(0.0, 399.0, 400, dtype=np.float64)[:, None]
+    mx = np.linspace(0.0, 399.0, 400, dtype=np.float64)[None, :]
+    mx_full, my_full = np.broadcast_arrays(mx, my)
+    orig_map_px = lens_mod._MAP_BLOCK_PX
+    try:
+        lens_mod._MAP_BLOCK_PX = 1_000_000
+        ref_mx, ref_my = map_to_source(mx_full, my_full, (400, 400), 14.0, scratch=Scratch())
+    finally:
+        lens_mod._MAP_BLOCK_PX = orig_map_px
+    sc_chunk = Scratch()
+    sc_bcast = Scratch()
+    got_mx, got_my = map_to_source(mx_full, my_full, (400, 400), 14.0, scratch=sc_chunk)
+    bcast_mx, bcast_my = map_to_source(mx, my, (400, 400), 14.0, scratch=sc_bcast)
+    assert max(arr.nbytes for arr in sc_chunk._free) <= max(1, orig_map_px // 400) * 400 * 8
+    assert max(arr.nbytes for arr in sc_bcast._free) == 400 * 400 * 8
+    np.testing.assert_array_equal(got_mx.view(np.uint64), ref_mx.view(np.uint64))
+    np.testing.assert_array_equal(got_my.view(np.uint64), ref_my.view(np.uint64))
+    np.testing.assert_array_equal(bcast_mx.view(np.uint64), ref_mx.view(np.uint64))
+    np.testing.assert_array_equal(bcast_my.view(np.uint64), ref_my.view(np.uint64))
+
+    rg = RenderGeometry((960, 720), comp_rot, (20.0, 30.0, 420.0, 430.0), (400, 400), distortion=12.0)
+    gx_ref, gy_ref = rg.source_grid(scratch=Scratch())
+    ox = np.empty((400, 400), dtype=np.float64)
+    oy = np.empty((400, 400), dtype=np.float64)
+    gx_out, gy_out = rg.source_grid(scratch=Scratch(), out=(ox, oy))
+    assert gx_out is ox and gy_out is oy
+    np.testing.assert_array_equal(ox.view(np.uint64), gx_ref.view(np.uint64))
+    np.testing.assert_array_equal(oy.view(np.uint64), gy_ref.view(np.uint64))
+
+    # 7. render_photo(..., workers=1) propagates workers=1 into apply_detail while keeping monkeypatch compatibility
+    import photocoach.adjustments as adj_mod
+    from photocoach.adjustments import render_photo
+    seen_ad_workers: list[int | None] = []
+    orig_adj_ad = adj_mod.apply_detail
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            adj_mod,
+            "apply_detail",
+            lambda srgb, det, **kw: (seen_ad_workers.append(kw.get("workers")) or orig_adj_ad(srgb, det, **kw)),
+        )
+        rp_src = rng.uniform(0.05, 0.90, (900, 1200, 3)).astype(np.float32)
+        rp_vals = EditValues(detail=CAMERA_RAW_DETAIL, composition=comp_rot)
+        out_w1 = render_photo(rp_src, rp_vals, max_edge=900, workers=1)
+        out_w4 = render_photo(rp_src, rp_vals, max_edge=900, workers=4)
+    assert seen_ad_workers == [1, 4]
+    np.testing.assert_array_equal(out_w1.view(np.uint32), out_w4.view(np.uint32))
+
+    # 8. ScratchPool stage recycling memory cap on HEAVY_DETAIL 1280x800 ROI w=4
+    big_src = rng.uniform(0.05, 0.90, (2400, 3200, 3)).astype(np.float32)
+    big_src.setflags(write=False)
+    sz_big = output_size((3200, 2400), comp_rot)
+    roi_big = (sz_big[0] // 2 - 640, sz_big[1] // 2 - 400, sz_big[0] // 2 + 640, sz_big[1] // 2 + 400)
+    vals_hvy = EditValues(
+        base_rendering="natural_v1",
+        exposure_ev=0.25,
+        composition=comp_rot,
+        lens_corrections=LensCorrections(distortion=12.0, vignetting_ev=0.3),
+        detail=heavy,
+    )
+    pools: list[ScratchPool] = []
+    orig_pool = prev_mod.ScratchPool
+    monkeypatch.setattr(prev_mod, "ScratchPool", lambda: (pools.append(orig_pool()) or pools[-1]))
+    render_region(big_src, vals_hvy, DetailRequest(1, sz_big, roi_big, step=1), workers=4)
+    assert pools and pools[-1].nbytes < 200 * 1024 * 1024
+

@@ -980,4 +980,958 @@ def test_trial_scoring_single_channel_chromatic_vs_neutral_and_roi_blowout():
     assert md_mixed["chromatic_ceiling_only"] is False
 
 
+def test_curve_tonal_grounding_presets_matte_and_trial_scoring():
+    import numpy as np
+    from dataclasses import replace
+    from pathlib import Path
+    from photocoach.adjustments import render_edit
+    from photocoach.agent_eval import _FULL_RETOUCH_PASS2
+    from photocoach.coach import build_request
+    from photocoach.coach_actions import resolve_actions
+    from photocoach.imaging import quantize_srgb
+    from photocoach.coach_agent import (
+        AgentReport,
+        CheckResult,
+        analyze_rgb_curve,
+        build_reflexion_prompt_summary,
+        evaluate_trial_candidate,
+        evidence_context,
+        has_faded_matte_goal,
+        parse_plan,
+        score_trial_candidate,
+    )
+    from photocoach.presets import builtin_presets, preset_description
+    from photocoach.state import EditValues, StateStore
 
+    # 1. Negation-aware EN/ZH matte intent detector (P1/P2 hardened against splits, bare tokens & scoped verbs)
+    assert has_faded_matte_goal(goal="Give it a faded film matte look with lifted shadows.") is True
+    assert has_faded_matte_goal(question="想要一点复古胶片褪色感和灰雾阴影") is True
+    assert has_faded_matte_goal(goal="Give me a non-harsh faded film look") is True
+    assert has_faded_matte_goal(goal="Fix the exposure and give it a vintage film look") is True
+    assert has_faded_matte_goal(question="改善曝光并做出复古胶片感") is True
+    assert has_faded_matte_goal(goal="Add punchy contrast without faded blacks.") is False
+    assert has_faded_matte_goal(goal="Give me crisp contrast rather than faded blacks.") is False
+    assert has_faded_matte_goal(goal="Give me crisp contrast instead of faded blacks.") is False
+    assert has_faded_matte_goal(question="我要通透对比度，而非灰雾黑位") is False
+    assert has_faded_matte_goal(goal="Add a smooth radial gradient fade on the sky") is False
+    assert has_faded_matte_goal(goal="Pick neutral white balance on this matte gray wall") is False
+    assert has_faded_matte_goal(goal="Export for matte paper print") is False
+    assert has_faded_matte_goal(goal="My photo already has faded blacks, make it punchy") is False
+    assert has_faded_matte_goal(goal="I dislike the faded look") is False
+    assert has_faded_matte_goal(question="不要灰雾或褪色黑位，保持扎实纯黑") is False
+    assert has_faded_matte_goal(goal="Fix washed out blacks and anchor blacks cleanly.") is False
+    assert has_faded_matte_goal(goal="Darkroom curve punch without matte shadows.") is False
+
+    # 2. Built-in presets and _FULL_RETOUCH_PASS2 curve must produce zero false-positive issues
+    collinear = analyze_rgb_curve([(0.0, 0.0), (0.25, 0.25), (0.75, 0.75), (1.0, 1.0)])
+    assert collinear["status"] == "identity" and collinear["issues"] == []
+    assert analyze_rgb_curve(EditValues().rgb_curve)["status"] == "identity"
+
+    for preset in builtin_presets():
+        diag = analyze_rgb_curve(
+            preset.values.rgb_curve,
+            contrast=preset.values.contrast,
+            goal=preset_description(preset),
+        )
+        assert diag["status"] in ("identity", "clean"), f"Preset {preset.name} flagged: {diag}"
+        assert diag["issues"] == [], f"Preset {preset.name} had false issues: {diag}"
+
+    retouch_pts = next(a["points"] for a in _FULL_RETOUCH_PASS2 if a.get("operation") == "set_curve")
+    retouch_diag = analyze_rgb_curve(retouch_pts, contrast=0.06)
+    assert retouch_diag["status"] == "clean" and retouch_diag["issues"] == []
+
+    # 3. Classify washed_black, matte_film_intent, crushed_shadows, steep_midtone_slope, non_monotonic
+    washed = analyze_rgb_curve([[0.0, 0.14], [0.5, 0.52], [1.0, 1.0]], goal="Clean crisp punch")
+    assert washed["status"] == "washed_black" and abs(washed["black_point_y"] - 0.14) < 1e-4
+
+    matte = analyze_rgb_curve(
+        [[0.0, 0.11], [0.25, 0.26], [0.75, 0.76], [1.0, 0.96]],
+        goal="Subtle faded film matte look",
+    )
+    assert matte["status"] == "matte_film_intent" and matte["matte_film_intent"] is True and matte["issues"] == []
+
+    excessive_matte = analyze_rgb_curve([[0.0, 0.25], [0.5, 0.56], [1.0, 0.96]], goal="Faded film matte look")
+    assert excessive_matte["status"] == "washed_black"
+
+    crushed = analyze_rgb_curve([[0.0, 0.0], [0.18, 0.0], [0.55, 0.55], [1.0, 1.0]])
+    assert crushed["status"] == "crushed_shadows" and crushed["shadow_crush_x"] >= 0.18
+
+    steep = analyze_rgb_curve([[0.0, 0.0], [0.32, 0.10], [0.68, 0.92], [1.0, 1.0]])
+    assert steep["status"] == "steep_midtone_slope" and steep["midtone_max_slope"] > 2.0
+
+    stacked = analyze_rgb_curve([[0.0, 0.0], [0.25, 0.14], [0.75, 0.86], [1.0, 1.0]], contrast=0.80)
+    assert stacked["status"] == "steep_midtone_slope" and stacked["effective_midtone_slope"] > 2.35
+
+    non_mono = analyze_rgb_curve([[0.0, 0.0], [0.30, 0.65], [0.60, 0.35], [1.0, 1.0]])
+    assert non_mono["status"] == "non_monotonic" and non_mono["is_monotonic"] is False
+
+    eps_crush = analyze_rgb_curve([[0.0, 0.01], [0.5, 0.01 + 1e-13], [1.0, 1.0]])
+    assert eps_crush["status"] == "crushed_shadows" and abs(eps_crush["shadow_crush_x"] - 0.5) < 1e-4
+    eps_clip = analyze_rgb_curve([[0.0, 0.0], [0.5, 0.99 - 1e-13], [1.0, 0.99]])
+    assert abs(eps_clip["highlight_clip_span"] - 0.5) < 1e-4
+
+    ramp = np.tile(np.linspace(0, 255, 64, dtype=np.uint8), (64, 1))[:, :, None].repeat(3, axis=2)
+    with_px = analyze_rgb_curve([[0.0, 0.14], [0.5, 0.52], [1.0, 1.0]], pixels=ramp)
+    assert with_px["preview_tonal_stats"] is not None
+    assert "empty_midtone_bin_fraction" in with_px["preview_tonal_stats"]
+
+    # 4. Evaluate trial blocking, warnings, score penalties, matte exemption, and untouched baseline safety
+    store = StateStore()
+    store.activate(Path("synthetic_curve_01.arw"), "c" * 64)
+    st = store.current
+    assert st is not None
+    lin_ramp = np.tile(np.linspace(0.02, 0.85, 64, dtype=np.float32), (64, 1))[:, :, None].repeat(3, axis=2)
+    before_ramp = quantize_srgb(render_edit(lin_ramp, st.values))
+    render_fn = lambda vals: quantize_srgb(render_edit(lin_ramp, vals))
+    wf = parse_plan({
+        "version": 1, "decision": "recommend", "objective": "Shape tone curve cleanly.",
+        "findings": [{"region": "whole", "observation": "Ramp.", "interpretation": "Add clean S-curve.", "category": "technical", "confidence": "high"}],
+        "checks": [{"region": "whole", "metric": "visual", "direction": "visual", "expectation": "Balanced tones."}],
+        "uncertainty": "Reduced preview.",
+    })
+    st_goal = replace(st, goal="Add clean S-curve punch.")
+    req = build_request(st_goal, st_goal, store.events, before_ramp, before_ramp, question="Add clean S-curve punch.", source_size=(64, 64))
+
+    acts_bad = resolve_actions([{"operation": "set_curve", "points": [[0.0, 0.0], [0.30, 0.65], [0.60, 0.35], [1.0, 1.0]]}], st.values)
+    rep_bad, md_bad = evaluate_trial_candidate(req, wf, acts_bad, render_fn)
+    assert rep_bad.can_apply is False
+    assert "curve_non_monotonic" in md_bad["failed_checks"]
+    assert rep_bad.score is not None and rep_bad.score.curve_penalty == 25.0 and rep_bad.score.total <= 45.0
+
+    acts_wash = resolve_actions([{"operation": "set_curve", "points": [[0.0, 0.14], [0.5, 0.52], [1.0, 1.0]]}], st.values)
+    rep_wash, md_wash = evaluate_trial_candidate(req, wf, acts_wash, render_fn)
+    assert md_wash["curve_grounding"]["guard_triggered"] is True
+    assert rep_wash.score is not None and rep_wash.score.curve_penalty >= 14.0
+    ref_wash = build_reflexion_prompt_summary(rep_wash, md_wash, score=rep_wash.score)
+    assert ref_wash["needs_repair"] is True and ref_wash["curve_grounding"] == "washed_black"
+
+    acts_ok = resolve_actions([{"operation": "set_curve", "points": [[0.0, 0.0], [0.25, 0.22], [0.75, 0.78], [1.0, 1.0]]}], st.values)
+    rep_ok, md_ok = evaluate_trial_candidate(req, wf, acts_ok, render_fn)
+    assert md_ok["curve_grounding"]["guard_triggered"] is False
+    assert rep_ok.score is not None and rep_ok.score.curve_penalty == 0.0
+    assert rep_ok.score.total > rep_wash.score.total
+
+    st_matte = replace(st, goal="Subtle faded film matte look.")
+    req_matte = build_request(st_matte, st_matte, store.events, before_ramp, before_ramp, question="Subtle faded film matte look.", source_size=(64, 64))
+    acts_matte = resolve_actions([{"operation": "set_curve", "points": [[0.0, 0.11], [0.25, 0.26], [0.75, 0.76], [1.0, 0.96]]}], st.values)
+    rep_matte, md_matte = evaluate_trial_candidate(req_matte, wf, acts_matte, render_fn)
+    assert md_matte["curve_grounding"]["matte_film_intent"] is True
+    assert md_matte["curve_grounding"]["guard_triggered"] is False
+    assert not md_matte["warnings"]
+    assert rep_matte.score is not None and rep_matte.score.curve_penalty == 0.0
+    assert build_reflexion_prompt_summary(rep_matte, md_matte, score=rep_matte.score)["needs_repair"] is False
+
+    # Pre-existing washed_black baseline must NOT penalize unrelated exposure/shadow edits
+    st_pre_washed = replace(st, goal="Lift midtones.", rgb_curve=((0.0, 0.13), (0.5, 0.52), (1.0, 1.0)))
+    before_pre = render_fn(st_pre_washed.values)
+    req_pre = build_request(st_pre_washed, st_pre_washed, store.events, before_pre, before_pre, question="Lift midtones.", source_size=(64, 64))
+    assert evidence_context(req_pre)["curve_diagnostics"]["status"] == "washed_black"
+    acts_ev = resolve_actions([{"operation": "set", "parameter": "exposure_ev", "value": 0.25}], st_pre_washed.values)
+    rep_pre, md_pre = evaluate_trial_candidate(req_pre, wf, acts_ev, render_fn)
+    assert md_pre["curve_grounding"]["status"] == "washed_black"
+    assert md_pre["curve_grounding"]["guard_triggered"] is False
+    assert rep_pre.score is not None and rep_pre.score.curve_penalty == 0.0
+
+    # Legacy fallback when metrics_delta omits curve warnings
+    rep_leg = AgentReport(status="ok", can_apply=True, checks=(CheckResult(wf.checks[0], 0.4, 0.45, "observed"),))
+    leg_score = score_trial_candidate(
+        rep_leg,
+        {"whole_luminance_delta": 0.02, "ceiling_delta": 0.0, "floor_delta": 0.0, "curve_grounding": {"status": "washed_black", "guard_triggered": True}},
+        plan=wf,
+    )
+    assert leg_score.curve_penalty > 5.0
+
+    # Steep shadow/highlight segment (max_slope=3.0 > 2.6, calm midtone=0.57) uses max_slope message and scaled penalty
+    acts_edge_steep = resolve_actions([{"operation": "set_curve", "points": [[0.0, 0.0], [0.15, 0.45], [0.85, 0.85], [1.0, 1.0]]}], st.values)
+    rep_es, md_es = evaluate_trial_candidate(req, wf, acts_edge_steep, render_fn)
+    assert md_es["curve_grounding"]["status"] == "steep_midtone_slope"
+    assert any("max slope 3.00 > 2.60" in w for w in md_es["warnings"])
+    assert rep_es.score is not None and rep_es.score.curve_penalty > 13.0
+
+
+def test_shadow_crush_telemetry_matches_histogram_and_moody_trial_scoring():
+    """Verify shadow crush parity with histogram_from_pixels, chromatic-vs-crush scoring, ROI, and intent."""
+    from photocoach.agent_eval import _FULL_RETOUCH_PASS2
+    from photocoach.coach import validate_coach_roi
+    from photocoach.coach_agent import (
+        SHADOW_CHROMATIC_TONES,
+        SHADOW_CRUSH_KINDS,
+        build_reflexion_prompt_summary,
+        evaluate_trial_candidate,
+        has_moody_shadow_goal,
+        histogram_clipping_telemetry,
+        measure_channel_clipping,
+        measure_shadow_crush,
+        score_trial_candidate,
+        shadow_crush_telemetry,
+    )
+    from photocoach.histogram import histogram_from_pixels
+    from photocoach.presets import builtin_presets
+    from photocoach.coach_agent import AgentReport, CheckResult
+
+    assert set(SHADOW_CRUSH_KINDS) == {
+        "none", "single_channel_shadow", "dual_channel_shadow", "near_black_crush", "blocked_blacks",
+    }
+    assert set(SHADOW_CHROMATIC_TONES) == {
+        "neutral", "cool_blue_hour", "warm_split_tone", "deep_green", "chromatic",
+    }
+
+    # Exact < 1e-12 parity with histogram_from_pixels on mixed pixels
+    mixed = np.zeros((10, 10, 3), dtype=np.uint8)
+    mixed[:2, :5] = [0, 0, 0]        # 10 px all zero + all near-black
+    mixed[2:4, :5] = [3, 4, 2]       # 10 px all near-black (not 0)
+    mixed[4:7, :] = [0, 22, 64]      # 30 px single-channel blue-hour
+    mixed[7:9, :] = [48, 22, 0]      # 20 px single-channel warm split-tone
+    mixed[9, :5] = [0, 0, 36]        # 5 px dual-channel
+    mixed[9, 5:] = [90, 95, 100]     # 5 px clean midtones
+    mixed[4, 9] = [0, 38, 0]         # extra chromatic shadow
+    h = histogram_from_pixels(mixed)
+    sh_exact = shadow_crush_telemetry(mixed, round_digits=None)
+    comb_exact = histogram_clipping_telemetry(mixed, round_digits=None)
+    assert abs(sh_exact["black_percent"] - h["black_percent"]) < 1e-12
+    assert abs(comb_exact["black_percent"] - h["black_percent"]) < 1e-12
+    for ch in ("r", "g", "b"):
+        assert abs(sh_exact["channel_black_percent"][ch] - h["channel_black_percent"][ch]) < 1e-12
+        assert abs(sh_exact["channel_near_black_percent"][ch] - h["channel_near_black_percent"][ch]) < 1e-12
+        assert abs(comb_exact["channel_near_black_percent"][ch] - h["channel_near_black_percent"][ch]) < 1e-12
+
+    # 1x1 edge coverage across all crush kinds & chromatic tones
+    assert measure_shadow_crush(np.array([[[20, 20, 20]]], dtype=np.uint8))["shadow_crush_kind"] == "none"
+    assert measure_shadow_crush(np.array([[[3, 4, 2]]], dtype=np.uint8))["shadow_crush_kind"] == "near_black_crush"
+    assert measure_shadow_crush(np.array([[[0, 0, 0]]], dtype=np.uint8))["shadow_crush_kind"] == "blocked_blacks"
+    s_blue = measure_shadow_crush(np.array([[[0, 12, 48]]], dtype=np.uint8))
+    assert s_blue["shadow_crush_kind"] == "single_channel_shadow"
+    assert s_blue["shadow_chromatic_tone"] == "cool_blue_hour"
+    s_warm = measure_shadow_crush(np.array([[[48, 20, 0]]], dtype=np.uint8))
+    assert s_warm["shadow_crush_kind"] == "single_channel_shadow"
+    assert s_warm["shadow_chromatic_tone"] == "warm_split_tone"
+    s_green = measure_shadow_crush(np.array([[[0, 36, 0]]], dtype=np.uint8))
+    assert s_green["shadow_crush_kind"] == "dual_channel_shadow"
+    assert s_green["shadow_chromatic_tone"] == "deep_green"
+    s_chrom = measure_shadow_crush(np.array([[[28, 0, 32]]], dtype=np.uint8))
+    assert s_chrom["shadow_crush_kind"] == "single_channel_shadow"
+    assert s_chrom["shadow_chromatic_tone"] == "chromatic"
+
+    # Negation- and protection-aware moody shadow goal helper (EN + ZH)
+    assert has_moody_shadow_goal("blue-hour moody shadows") is True
+    assert has_moody_shadow_goal("warm split tone shadows") is True
+    assert has_moody_shadow_goal("营造低调蓝调暗部氛围") is True
+    assert has_moody_shadow_goal("Don't lift the shadows, keep moody blue-hour depth") is True
+    assert has_moody_shadow_goal("不要提亮暗部，保持蓝调暗部氛围") is True
+    assert has_moody_shadow_goal("not moody shadows") is False
+    assert has_moody_shadow_goal("avoid crushed dark blue-hour blacks") is False
+    assert has_moody_shadow_goal("Moody blue-hour shadows without blocked blacks") is False
+    assert has_moody_shadow_goal("Add a subtle spotlight on the dark foreground silhouette against the sky.") is False
+    assert has_moody_shadow_goal("不要死黑，保持自然") is False
+    assert has_moody_shadow_goal("moody blue-hour look but preserve shadow detail") is False
+    assert has_moody_shadow_goal("低调氛围但保留暗部细节") is False
+
+    # Zero false positives on all built-in presets & _FULL_RETOUCH_PASS2 using clean tonal ramp
+    from photocoach.adjustments import RenderGeometry
+    from photocoach.composition import Composition
+    w_r, h_r = 210, 140
+    ramp = np.linspace(0.004, 0.78, w_r, dtype=np.float32)[None, :, None]
+    tonal_lin = np.repeat(np.repeat(ramp, h_r, axis=0), 3, axis=2)
+    geom_r = RenderGeometry.full((w_r, h_r), Composition(), (w_r, h_r))
+    base_presets_vals = EditValues()
+    for preset in builtin_presets():
+        p_vals = preset.values if hasattr(preset, "values") else EditValues.from_dict(preset["values"])
+        out_p = quantize_srgb(render_edit(tonal_lin, p_vals, geometry=geom_r, source_linear=tonal_lin))
+        p_clip = measure_channel_clipping(out_p)
+        assert p_clip["all_channels_floor_fraction"] <= 0.01, f"{preset.id} blocked blacks {p_clip['all_channels_floor_fraction']}"
+        assert p_clip["all_channels_near_floor_fraction"] <= 0.04, f"{preset.id} near-black {p_clip['all_channels_near_floor_fraction']}"
+    p2_vals = resolve_actions(list(_FULL_RETOUCH_PASS2), base_presets_vals)[0]
+    p2_vals = replace(base_presets_vals, **dict(p2_vals.changes))
+    p2_clip = measure_channel_clipping(quantize_srgb(render_edit(tonal_lin, p2_vals, geometry=geom_r, source_linear=tonal_lin)))
+    assert p2_clip["all_channels_floor_fraction"] <= 0.01
+    assert p2_clip["all_channels_near_floor_fraction"] <= 0.04
+
+    wf = parse_plan(workflow(checks=[dict(region="center", metric="visual", direction="visual",
+                                         expectation="Inspect tonal quality.")]))
+
+    # 1) Blue-hour single-channel shadow -> chromatic_shadow_only=True, no warnings
+    lin_blue = np.full((140, 210, 3), (0.04, 0.055, 0.095), dtype=np.float32)
+    lin_blue[76:130, 20:190] = (0.0001, 0.0055, 0.032)
+    st_b = StateStore()
+    st_b.activate(Path("blue_hour.ARW"), "blue-hour-hash", base_rendering="natural_v1")
+    st_b.set_parameter("goal", "blue-hour moody shadows")
+    before_b = quantize_srgb(render_edit(lin_blue, st_b.current.values))
+    req_b = build_request(st_b.current, st_b.current, st_b.events, before_b, before_b, source_size=(210, 140))
+    acts_b = resolve_actions([
+        {"operation": "set", "parameter": "contrast", "value": 0.12},
+        {"operation": "set", "parameter": "color_grading.shadows.hue", "value": 220.0},
+        {"operation": "set", "parameter": "color_grading.shadows.saturation", "value": 0.22},
+    ], st_b.current.values)
+    rep_b, md_b = evaluate_trial_candidate(req_b, wf, acts_b, lambda ev: quantize_srgb(render_edit(lin_blue, ev)))
+    assert rep_b.can_apply is True and not md_b["warnings"]
+    assert md_b["chromatic_shadow_only"] is True
+    assert md_b["shadow_grounding"]["whole_kind"] == "single_channel_shadow"
+    assert md_b["shadow_grounding"]["shadow_chromatic_tone"] == "cool_blue_hour"
+    assert md_b["shadow_grounding"]["moody_shadow_intent"] is True
+    assert rep_b.score is not None and rep_b.score.clipping_penalty == 0.0 and rep_b.score.goal_alignment >= 6.0
+    ref_b = build_reflexion_prompt_summary(rep_b, md_b)
+    assert ref_b["needs_repair"] is False and ref_b["shadow_grounding"] == "chromatic_shadow_only"
+
+    # 2) Warm split-tone shadow -> chromatic_shadow_only=True, warm_split_tone
+    lin_warm = np.full((140, 210, 3), (0.08, 0.075, 0.068), dtype=np.float32)
+    lin_warm[78:130, 30:180] = (0.026, 0.009, 0.0002)
+    st_w = StateStore()
+    st_w.activate(Path("warm_split.ARW"), "warm-split-hash", base_rendering="natural_v1")
+    st_w.set_parameter("goal", "cinematic warm shadows")
+    before_w = quantize_srgb(render_edit(lin_warm, st_w.current.values))
+    req_w = build_request(st_w.current, st_w.current, st_w.events, before_w, before_w, source_size=(210, 140))
+    acts_w = resolve_actions([
+        {"operation": "set", "parameter": "color_grading.shadows.hue", "value": 34.0},
+        {"operation": "set", "parameter": "color_grading.shadows.saturation", "value": 0.28},
+    ], st_w.current.values)
+    rep_w, md_w = evaluate_trial_candidate(req_w, wf, acts_w, lambda ev: quantize_srgb(render_edit(lin_warm, ev)))
+    assert rep_w.can_apply is True and not md_w["warnings"]
+    assert md_w["chromatic_shadow_only"] is True
+    assert md_w["shadow_grounding"]["shadow_chromatic_tone"] == "warm_split_tone"
+    assert rep_w.score is not None and rep_w.score.clipping_penalty < 2.0
+
+    # 3) Near-black collapse (RGB <= 5 with all=0 blocked blacks == 0)
+    lin_nb = np.full((140, 210, 3), (0.12, 0.12, 0.12), dtype=np.float32)
+    lin_nb[105:135, 20:190] = (0.0045, 0.0045, 0.0045)
+    st_nb = StateStore()
+    st_nb.activate(Path("near_black.ARW"), "near-black-hash", base_rendering="natural_v1")
+    st_nb.set_parameter("goal", "balanced tonal range")
+    before_nb = quantize_srgb(render_edit(lin_nb, st_nb.current.values))
+    req_nb = build_request(st_nb.current, st_nb.current, st_nb.events, before_nb, before_nb, source_size=(210, 140))
+    acts_nb = resolve_actions([
+        {"operation": "set", "parameter": "blacks", "value": -0.27},
+        {"operation": "set", "parameter": "contrast", "value": 0.16},
+    ], st_nb.current.values)
+    rep_nb, md_nb = evaluate_trial_candidate(req_nb, wf, acts_nb, lambda ev: quantize_srgb(render_edit(lin_nb, ev)))
+    assert md_nb["all_channels_floor_delta"] == 0.0 and md_nb["all_channels_near_floor_delta"] > 0.04
+    assert md_nb["shadow_grounding"]["guard_triggered"] is True
+    assert "near_black_crush" in md_nb["shadow_grounding"]["triggered_issues"]
+    assert md_nb["chromatic_shadow_only"] is False
+    ref_nb = build_reflexion_prompt_summary(rep_nb, md_nb)
+    assert ref_nb["needs_repair"] is True and "Shadow repair:" in ref_nb["instruction"]
+
+    # Bounded moody near-black vs excess (> 12% near-black crush)
+    st_nb_moody = StateStore()
+    st_nb_moody.activate(Path("near_black.ARW"), "near-black-hash", base_rendering="natural_v1")
+    st_nb_moody.set_parameter("goal", "moody shadow look")
+    req_nb_moody = build_request(st_nb_moody.current, st_nb_moody.current, st_nb_moody.events, before_nb, before_nb, source_size=(210, 140))
+    lin_nb_mod = np.full((140, 210, 3), (0.12, 0.12, 0.12), dtype=np.float32)
+    lin_nb_mod[112:125, 20:190] = (0.0045, 0.0045, 0.0045)  # ~7.5% pixels -> <= 0.12 moody cap
+    before_nb_mod = quantize_srgb(render_edit(lin_nb_mod, st_nb_moody.current.values))
+    rep_nb_ok, md_nb_ok = evaluate_trial_candidate(
+        build_request(st_nb_moody.current, st_nb_moody.current, st_nb_moody.events, before_nb_mod, before_nb_mod, source_size=(210, 140)),
+        wf, acts_nb, lambda ev: quantize_srgb(render_edit(lin_nb_mod, ev)),
+    )
+    assert md_nb_ok["shadow_grounding"]["guard_triggered"] is False and not md_nb_ok["warnings"]
+    rep_nb_over, md_nb_over = evaluate_trial_candidate(req_nb_moody, wf, acts_nb, lambda ev: quantize_srgb(render_edit(lin_nb, ev)))
+    assert md_nb_over["shadow_grounding"]["guard_triggered"] is True and "near_black_crush" in md_nb_over["shadow_grounding"]["triggered_issues"]
+
+    # 4) Localized ROI blocked blacks (whole <= 0.01, ROI > 0.02)
+    lin_roi = np.full((140, 210, 3), (0.14, 0.15, 0.16), dtype=np.float32)
+    lin_roi[78:92, 95:113] = (0.0035, 0.0035, 0.0035)
+    st_r = StateStore()
+    st_r.activate(Path("roi_black.ARW"), "roi-black-hash", base_rendering="natural_v1")
+    st_r.set_parameter("goal", "inspect local dark shadow patch")
+    before_r = quantize_srgb(render_edit(lin_roi, st_r.current.values))
+    roi_norm = validate_coach_roi([0.44, 0.54, 0.56, 0.67])
+    req_r = build_request(st_r.current, st_r.current, st_r.events, before_r, before_r,
+                          roi=roi_norm, source_size=(210, 140))
+    acts_r = resolve_actions([
+        {"operation": "set", "parameter": "blacks", "value": -0.80},
+        {"operation": "set", "parameter": "contrast", "value": 0.45},
+    ], st_r.current.values)
+    rep_r, md_r = evaluate_trial_candidate(req_r, wf, acts_r, lambda ev: quantize_srgb(render_edit(lin_roi, ev)))
+    assert md_r["all_channels_floor_delta"] <= 0.01
+    assert md_r["roi_shadow_crush"]["all_channels_floor_delta"] > 0.02
+    assert "roi_blocked_blacks" in md_r["shadow_grounding"]["triggered_issues"]
+    assert md_r["chromatic_shadow_only"] is False
+    assert rep_r.score is not None and rep_r.score.clipping_penalty >= 8.0
+    assert build_reflexion_prompt_summary(rep_r, md_r)["needs_repair"] is True
+
+    # 5) Legacy fallback (score_trial_candidate without all_channels_floor_delta) + evidence_context shadow fields
+    rep_leg = AgentReport(status="ok", can_apply=True, checks=(CheckResult(wf.checks[0], None, None, "visual"),))
+    leg_sh_score = score_trial_candidate(rep_leg, {"whole_luminance_delta": 0.01, "ceiling_delta": 0.0, "floor_delta": 0.05}, plan=wf)
+    assert leg_sh_score.clipping_penalty >= 8.0
+
+    # P1-4: monotonic ROI near-black penalty + moody deepening not penalized by _LIFT_GOAL_RE
+    s_roi_mild = score_trial_candidate(
+        rep_leg,
+        {
+            "whole_luminance_delta": -0.02,
+            "all_channels_ceiling_delta": 0.0,
+            "all_channels_floor_delta": 0.0,
+            "all_channels_near_floor_delta": 0.0,
+            "roi_clipping": {"all_channels_ceiling_delta": 0.0},
+            "roi_shadow_crush": {"all_channels_floor_delta": 0.025, "all_channels_near_floor_delta": 0.02},
+            "moody_shadow_intent": False,
+        },
+        plan=wf,
+        goal="preserve shadow detail",
+    )
+    s_roi_severe_nb = score_trial_candidate(
+        rep_leg,
+        {
+            "whole_luminance_delta": -0.02,
+            "all_channels_ceiling_delta": 0.0,
+            "all_channels_floor_delta": 0.0,
+            "all_channels_near_floor_delta": 0.0,
+            "roi_clipping": {"all_channels_ceiling_delta": 0.0},
+            "roi_shadow_crush": {"all_channels_floor_delta": 0.025, "all_channels_near_floor_delta": 0.90},
+            "moody_shadow_intent": False,
+        },
+        plan=wf,
+        goal="preserve shadow detail",
+    )
+    assert s_roi_severe_nb.clipping_penalty > s_roi_mild.clipping_penalty
+
+    s_moody_deepen = score_trial_candidate(
+        rep_leg,
+        {
+            "whole_luminance_delta": -0.02,
+            "all_channels_ceiling_delta": 0.0,
+            "all_channels_floor_delta": 0.0,
+            "all_channels_near_floor_delta": 0.0,
+            "dual_channel_floor_delta": 0.0,
+            "single_channel_floor_delta": 0.04,
+            "chromatic_shadow_only": True,
+            "shadow_crush_kind": "single_channel_shadow",
+            "moody_shadow_intent": True,
+        },
+        plan=wf,
+        goal="Deep moody blue-hour shadows",
+    )
+    assert s_moody_deepen.goal_alignment >= 6.5
+
+    mp = measure_preview(mixed)
+    assert mp["whole"]["single_channel_floor_fraction"] > 0.4
+    assert mp["whole"]["all_channels_near_floor_fraction"] > mp["whole"]["display_floor_fraction"]
+
+    ev_ctx = evidence_context(req_r, include_before=True)
+    assert ev_ctx["histogram_clipping"]["shadow_crush_kind"] in SHADOW_CRUSH_KINDS
+    assert "roi_histogram_clipping" in ev_ctx
+    assert ev_ctx["roi_histogram_clipping"]["shadow_crush_kind"] in SHADOW_CRUSH_KINDS
+    assert "before_histogram_clipping" in ev_ctx
+
+    # 6) Mixed whole-crush + ROI single-channel non-contradiction guard
+    mixed_whole_and_roi = np.full((100, 100, 3), (65, 70, 75), dtype=np.uint8)
+    mixed_whole_and_roi_after = mixed_whole_and_roi.copy()
+    mixed_whole_and_roi_after[:25, :] = [0, 0, 0]       # whole blocked blacks (>1%)
+    mixed_whole_and_roi_after[50:80, 50:80] = [0, 20, 60]  # ROI single-channel
+    req_mix = build_request(st_r.current, st_r.current, st_r.events, mixed_whole_and_roi, mixed_whole_and_roi,
+                            roi=validate_coach_roi([0.5, 0.5, 0.8, 0.8]), source_size=(100, 100))
+    rep_mix, md_mix = evaluate_trial_candidate(
+        req_mix, wf,
+        resolve_actions([{"operation": "set", "parameter": "exposure_ev", "value": -0.1}], st_r.current.values),
+        lambda ev: mixed_whole_and_roi_after if ev.exposure_ev < 0 else mixed_whole_and_roi,
+    )
+    assert md_mix["shadow_grounding"]["guard_triggered"] is True
+    assert md_mix["chromatic_shadow_only"] is False
+
+
+def test_color_balance_grounding_zones_intents_presets_and_scoring():
+    """Verify pure-NumPy 3-zone CIELAB balance, WB+grading conflict, EN/ZH intents, presets, and TrialScore."""
+    from photocoach.adjustments import RenderGeometry
+    from photocoach.agent_eval import _FULL_RETOUCH_PASS2
+    from photocoach.coach import validate_coach_roi
+    from photocoach.coach_agent import (
+        COLOR_BALANCE_ISSUE_KINDS,
+        COLOR_BALANCE_KINDS,
+        COLOR_CAST_DIRECTIONS,
+        AgentReport,
+        CheckResult,
+        TrialScore,
+        build_reflexion_prompt_summary,
+        evaluate_trial_candidate,
+        has_creative_color_grade_goal,
+        has_neutral_balance_protect_goal,
+        has_skin_tone_protect_goal,
+        measure_color_balance_shift,
+        score_trial_candidate,
+    )
+    from photocoach.color_grading import ColorGrading, ColorWheel
+    from photocoach.composition import Composition
+    from photocoach.imaging import RawOptions
+    from photocoach.presets import builtin_presets
+
+    assert set(COLOR_BALANCE_KINDS) == {
+        "neutral", "split_tone_clean", "creative_grade_intent",
+        "neutral_gray_shift", "midtone_cast", "skin_tone_shift", "wb_grading_conflict",
+    }
+    assert "teal_cyan" in COLOR_CAST_DIRECTIONS and "green_cast" in COLOR_CAST_DIRECTIONS
+    assert "wb_grading_conflict" in COLOR_BALANCE_ISSUE_KINDS and "roi_skin_tone_shift" in COLOR_BALANCE_ISSUE_KINDS
+
+    # Validation edge cases (1x1 allowed, mismatch or invalid dtype rejected)
+    one_px = np.array([[[128, 128, 128]]], dtype=np.uint8)
+    cb_one = measure_color_balance_shift(one_px)
+    assert cb_one["color_balance_kind"] == "neutral" and cb_one["dominant_cast"] == "neutral"
+    with pytest.raises(ValueError, match="Color balance"):
+        measure_color_balance_shift(np.zeros((2, 2, 3), dtype=np.float32))
+    with pytest.raises(ValueError, match="Before pixels"):
+        measure_color_balance_shift(one_px, before_pixels=np.zeros((2, 2, 3), dtype=np.uint8))
+
+    # Clause- and negation-aware EN/ZH intent helpers
+    assert has_creative_color_grade_goal("Cinematic teal and orange split-tone look. 青橙电影色调") is True
+    assert has_creative_color_grade_goal("don't give it a teal and orange grade") is False
+    assert has_creative_color_grade_goal("不要青橙调，保持自然") is False
+    assert has_creative_color_grade_goal("fix the warm color cast") is False
+    assert has_creative_color_grade_goal("Warm sunset film grade", question="Avoid stylized color grading") is False
+    assert has_skin_tone_protect_goal("Cool shadows while keeping portrait skin tones natural") is True
+    assert has_skin_tone_protect_goal("keep skin natural, warm highlights") is True
+    assert has_skin_tone_protect_goal("no green cast and keep skin tones natural") is True
+    assert has_skin_tone_protect_goal("remove the warm cast without shifting skin tones") is True
+    assert has_skin_tone_protect_goal("不要偏色并保留自然肤色") is True
+    assert has_skin_tone_protect_goal("保留自然肤色，不要染偏肤色") is True
+    assert has_neutral_balance_protect_goal("Keep neutral grays accurate without green tint") is True
+    assert has_neutral_balance_protect_goal("I don't want a green cast") is True
+    assert has_neutral_balance_protect_goal("remove any green color cast") is True
+    assert has_neutral_balance_protect_goal("Neutralize the warm sunset cast") is True
+    assert has_creative_color_grade_goal("Neutralize the warm sunset cast") is False
+    assert has_creative_color_grade_goal("Correct the cool twilight cast") is False
+    assert has_creative_color_grade_goal("warm highlights look too strong") is False
+    assert has_creative_color_grade_goal("teal and orange too strong") is False
+    assert has_neutral_balance_protect_goal("保持中性灰纯净，消除偏色") is True
+
+    # Orthogonal coexistence: creative grade + skin protection
+    assert has_creative_color_grade_goal("Cool split-tone shadows while keeping natural skin tones") is True
+    assert has_skin_tone_protect_goal("Cool split-tone shadows while keeping natural skin tones") is True
+
+    # Built-in presets (both Warm Film / Cool Twilight under creative goals) & _FULL_RETOUCH_PASS2 (blue-hour + skin)
+    from photocoach.lens import LensCorrections
+    from photocoach.presets import apply_preset_values
+
+    ramp = np.linspace(0.015, 0.70, 120, dtype=np.float32)[None, :, None]
+    lin_ramp = np.repeat(np.repeat(ramp, 40, axis=0), 3, axis=2)
+    geom_r = RenderGeometry.full((120, 40), Composition(), (120, 40))
+    base_ev = EditValues(base_rendering="natural_v1")
+    b_ramp = quantize_srgb(render_edit(lin_ramp, base_ev, geometry=geom_r, source_linear=lin_ramp))
+    for preset in builtin_presets():
+        p_vals = preset.values if hasattr(preset, "values") else EditValues.from_dict(preset["values"])
+        p_out = quantize_srgb(render_edit(lin_ramp, p_vals, geometry=geom_r, source_linear=lin_ramp))
+        cb_p = measure_color_balance_shift(p_out, color_grading=p_vals.color_grading, raw_options=p_vals.raw_options)
+        assert "wb_grading_conflict" not in cb_p["issues"], preset.id
+        full_p_vals = replace(apply_preset_values(base_ev, preset), lens_corrections=LensCorrections())
+        full_p_out = quantize_srgb(render_edit(lin_ramp, full_p_vals, geometry=geom_r, source_linear=lin_ramp))
+        cb_cmp = measure_color_balance_shift(
+            full_p_out,
+            before_pixels=b_ramp,
+            color_grading=full_p_vals.color_grading,
+            before_color_grading=base_ev.color_grading,
+            raw_options=full_p_vals.raw_options,
+            before_raw_options=base_ev.raw_options,
+            goal=preset.name,
+        )
+        assert cb_cmp["issues"] == [], (preset.id, cb_cmp["issues"])
+
+    p2_act = resolve_actions(list(_FULL_RETOUCH_PASS2), base_ev)[0]
+    p2_ev = replace(base_ev, **dict(p2_act.changes))
+    p2_out = quantize_srgb(render_edit(lin_ramp, p2_ev, geometry=geom_r, source_linear=lin_ramp))
+    cb_p2 = measure_color_balance_shift(
+        p2_out, before_pixels=b_ramp, color_grading=p2_ev.color_grading, before_color_grading=base_ev.color_grading,
+    )
+    assert cb_p2["issues"] == [] and cb_p2["color_balance_kind"] == "split_tone_clean"
+
+    geom_sc = RenderGeometry.full((48, 48), Composition(), (48, 48))
+    for scene_rgb in ((0.38, 0.20, 0.13), (0.04, 0.055, 0.095)):
+        lin_sc = np.full((48, 48, 3), scene_rgb, dtype=np.float32)
+        b_sc = quantize_srgb(render_edit(lin_sc, base_ev, geometry=geom_sc, source_linear=lin_sc))
+        a_sc = quantize_srgb(render_edit(lin_sc, p2_ev, geometry=geom_sc, source_linear=lin_sc))
+        cb_sc = measure_color_balance_shift(
+            a_sc,
+            before_pixels=b_sc,
+            color_grading=p2_ev.color_grading,
+            before_color_grading=base_ev.color_grading,
+            goal="Improve overall photo",
+        )
+        assert cb_sc["issues"] == [], (scene_rgb, cb_sc["issues"])
+
+    # Pure yellow midtone (hue=60) + magenta custom WB does NOT trigger green/magenta tint_conflict
+    cb_ym = measure_color_balance_shift(
+        b_ramp,
+        before_pixels=b_ramp,
+        color_grading=ColorGrading(midtones=ColorWheel(60.0, 0.45, 0.0)),
+        raw_options=RawOptions(wb_mode="custom", wb_gains=(1.22, 1.0, 1.22)),
+    )
+    assert cb_ym["wb_grading_interaction"]["interaction_kind"] != "conflict"
+
+    # Intentional creative cool grade on a slightly warm scene must NOT fire cast_overshoot when WB untouched
+    warm_before = np.full((40, 40, 3), (132, 122, 108), dtype=np.uint8)
+    cool_after = np.full((40, 40, 3), (112, 122, 138), dtype=np.uint8)
+    cb_int_cool = measure_color_balance_shift(
+        cool_after,
+        before_pixels=warm_before,
+        color_grading=ColorGrading(shadows=ColorWheel(212.0, 0.25, 0.0), midtones=ColorWheel(212.0, 0.20, 0.0)),
+        goal="Cool Twilight mood",
+    )
+    assert cb_int_cool["cast_overshoot"] is False and cb_int_cool["issues"] == []
+
+    # Pure luminance lift must NOT fabricate a midtone cast or neutral gray shift
+    bright_ramp = quantize_srgb(render_edit(lin_ramp, EditValues(base_rendering="natural_v1", exposure_ev=0.8), geometry=geom_r, source_linear=lin_ramp))
+    cb_exp = measure_color_balance_shift(bright_ramp, before_pixels=b_ramp)
+    assert cb_exp["issues"] == [] and cb_exp["color_balance_kind"] == "neutral"
+
+    # TrialScore backward positional compatibility (11-arg, 12-arg, 13-arg) & Report lines
+    ts11 = TrialScore(90.0, 82.0, 0.0, 0.0, 8.0, 1, 1, 0, 0, False, "ok")
+    ts12 = TrialScore(90.0, 82.0, 0.0, 0.0, 8.0, 1, 1, 0, 0, False, "ok", 2.0)
+    assert ts11.color_balance_penalty == 0.0 and ts12.curve_penalty == 2.0 and ts12.color_balance_penalty == 0.0
+    wf = parse_plan(workflow(checks=[dict(region="center", metric="visual", direction="visual",
+                                         expectation="Verify color balance.")]))
+    rep_clean = AgentReport(status="review", can_apply=True, checks=(CheckResult(wf.checks[0], None, None, "visual"),), score=ts11)
+    assert "color -" not in "\n".join(rep_clean.lines(zh=False)) and "色彩扣分" not in "\n".join(rep_clean.lines(zh=True))
+
+    # 1) WB + Color Grading conflict + neutral shift detection & scoring
+    st_n = StateStore()
+    st_n.activate(Path("neutral_studio.ARW"), "neutral-studio-hash", base_rendering="natural_v1")
+    st_n.set_parameter("goal", "Keep neutral grays accurate")
+    lin_gray = np.full((80, 120, 3), 0.18, dtype=np.float32)
+    before_gray = quantize_srgb(render_edit(lin_gray, st_n.current.values))
+    req_n = build_request(st_n.current, st_n.current, st_n.events, before_gray, before_gray, source_size=(120, 80))
+
+    def _render_wb(ev: EditValues) -> np.ndarray:
+        src = lin_gray
+        if ev.raw_options.wb_mode == "custom":
+            r_g, g_g, b_g = ev.raw_options.wb_gains
+            src = (lin_gray * np.array([r_g / g_g, 1.0, b_g / g_g], dtype=np.float32)).astype(np.float32)
+        return quantize_srgb(render_edit(src, ev))
+
+    acts_conflict = resolve_actions([
+        {"operation": "set_wb", "mode": "custom", "gains": [1.32, 1.0, 0.72]},
+        {"operation": "set", "parameter": "color_grading.midtones.hue", "value": 215.0},
+        {"operation": "set", "parameter": "color_grading.midtones.saturation", "value": 0.45},
+    ], st_n.current.values)
+    rep_cf, md_cf = evaluate_trial_candidate(req_n, wf, acts_conflict, _render_wb)
+    assert md_cf["color_balance_grounding"]["guard_triggered"] is True
+    assert "wb_grading_conflict" in md_cf["color_balance_grounding"]["triggered_issues"]
+    assert rep_cf.score is not None and rep_cf.score.color_balance_penalty >= 14.0
+    assert "color -" in "\n".join(rep_cf.lines(zh=False)) and "色彩扣分" in "\n".join(rep_cf.lines(zh=True))
+    refl_cf = build_reflexion_prompt_summary(rep_cf, md_cf)
+    assert refl_cf["needs_repair"] is True and "Color balance repair:" in refl_cf["instruction"]
+
+    # 2) Portrait skin-tone ROI shift vs clean shadow split-tone
+    lin_skin = np.full((120, 160, 3), (0.12, 0.14, 0.16), dtype=np.float32)
+    lin_skin[36:84, 52:108] = (0.38, 0.20, 0.13)
+    st_s = StateStore()
+    st_s.activate(Path("skin_roi.ARW"), "skin-roi-hash", base_rendering="natural_v1")
+    st_s.set_parameter("goal", "Preserve natural portrait skin tones")
+    before_skin = quantize_srgb(render_edit(lin_skin, st_s.current.values))
+    roi_skin = validate_coach_roi([0.32, 0.30, 0.68, 0.70])
+    req_skin = build_request(st_s.current, st_s.current, st_s.events, before_skin, before_skin, roi=roi_skin, source_size=(160, 120))
+    acts_bleed = resolve_actions([
+        {"operation": "set", "parameter": "color_grading.midtones.hue", "value": 150.0},
+        {"operation": "set", "parameter": "color_grading.midtones.saturation", "value": 0.40},
+    ], st_s.current.values)
+    rep_bl, md_bl = evaluate_trial_candidate(req_skin, wf, acts_bleed, lambda ev: quantize_srgb(render_edit(lin_skin, ev)))
+    assert md_bl["color_balance_grounding"]["guard_triggered"] is True
+    assert "skin_tone_shift" in md_bl["color_balance_grounding"]["triggered_issues"]
+    assert md_bl["roi_color_balance"]["skin_tone_available"] is True
+    assert rep_bl.score is not None and rep_bl.score.color_balance_penalty >= 11.0
+
+    acts_clean_split = resolve_actions([
+        {"operation": "set", "parameter": "color_grading.shadows.hue", "value": 215.0},
+        {"operation": "set", "parameter": "color_grading.shadows.saturation", "value": 0.22},
+        {"operation": "set", "parameter": "color_grading.blend", "value": 0.30},
+    ], st_s.current.values)
+    rep_cs, md_cs = evaluate_trial_candidate(req_skin, wf, acts_clean_split, lambda ev: quantize_srgb(render_edit(lin_skin, ev)))
+    assert rep_cs.can_apply is True and not md_cs["warnings"]
+    assert md_cs["color_balance_grounding"]["guard_triggered"] is False
+    assert rep_cs.score is not None and rep_cs.score.color_balance_penalty == 0.0
+
+    # 3) Monotonic penalty & legacy warning fallback in score_trial_candidate
+    rep_leg = AgentReport(status="review", can_apply=True, checks=(CheckResult(wf.checks[0], None, None, "visual"),))
+    s_mild = score_trial_candidate(rep_leg, {"color_balance_grounding": {"guard_triggered": True, "triggered_issues": ["neutral_gray_shift"], "neutral_shift_ab": 5.0}}, plan=wf)
+    s_heavy = score_trial_candidate(rep_leg, {"color_balance_grounding": {"guard_triggered": True, "triggered_issues": ["neutral_gray_shift"], "neutral_shift_ab": 11.5}}, plan=wf)
+    assert s_heavy.color_balance_penalty > s_mild.color_balance_penalty
+    s_leg_w = score_trial_candidate(rep_leg, {"warnings": ["Neutral gray shifted strongly."]}, plan=wf)
+    assert s_leg_w.color_balance_penalty >= 10.0
+
+    ev_ctx = evidence_context(req_skin, include_before=True)
+    assert ev_ctx["color_balance"]["color_balance_kind"] in COLOR_BALANCE_KINDS
+    assert ev_ctx["roi_color_balance"]["skin_tone"]["available"] is True
+    assert "before_color_balance" in ev_ctx
+
+
+def test_local_mask_stack_grounding_and_replay():
+    import dataclasses
+    from photocoach.coach import validate_coach_roi
+    from photocoach.coach_actions import build_overhead_spotlight_actions
+    from photocoach.coach_agent import (
+        MASK_STACK_ISSUE_KINDS,
+        MASK_STACK_KINDS,
+        AgentReport,
+        CheckResult,
+        TrialScore,
+        build_reflexion_prompt_summary,
+        evaluate_trial_candidate,
+        measure_local_mask_stack,
+        score_trial_candidate,
+    )
+    from photocoach.gradients import BrushMask, BrushStroke, LinearGradient, RadialGradient, RenderGeometry
+    from photocoach.agent_eval import _ISOLATED_SILHOUETTE_MASK
+
+    def _render_spatial(lin: np.ndarray, ev: EditValues) -> np.ndarray:
+        h, w = lin.shape[:2]
+        geom = RenderGeometry.full((w, h), ev.composition, (w, h), ev.lens_corrections.distortion)
+        return quantize_srgb(render_edit(lin, ev, geometry=geom))
+
+    assert len(dataclasses.fields(TrialScore)) == 13
+    assert "isolated_stack" in MASK_STACK_KINDS
+    assert set(MASK_STACK_ISSUE_KINDS) == {
+        "stack_overfill",
+        "backdrop_halo_bleed",
+        "isolation_guard_dropped",
+        "feather_too_hard",
+    }
+
+    wf = parse_plan(workflow())
+
+    # 0) Uniform / zero-mask scene yields "none"
+    px_uniform = np.full((120, 160, 3), 120, dtype=np.uint8)
+    empty_ms = measure_local_mask_stack(px_uniform, (), roi=(0.25, 0.25, 0.75, 0.75))
+    assert empty_ms["mask_stack_kind"] == "none"
+    assert empty_ms["active_mask_count"] == 0
+    assert empty_ms["issues"] == []
+    assert empty_ms["roi_stack"]["active_mask_count_in_roi"] == 0
+
+    # 1) Stack overfill: positive 2-mask overlap, negative 2-mask overlap, and single mask + global EV
+    st = StateStore()
+    st.activate(Path("stack_test.ARW"), "stack-hash", base_rendering="natural_v1")
+    lin_mid = np.full((120, 160, 3), 0.16, dtype=np.float32)
+    before_mid = _render_spatial(lin_mid, st.current.values)
+    roi_mid = validate_coach_roi([0.25, 0.20, 0.75, 0.80])
+    req_mid = build_request(st.current, st.current, st.events, before_mid, before_mid, roi=roi_mid, source_size=(160, 120))
+
+    acts_over = resolve_actions([
+        {"operation": "create_mask", "kind": "radial", "name": "Key A", "start": [0.22, 0.18], "end": [0.78, 0.82],
+         "exposure_ev": 1.0, "warmth": 0.0, "highlights": 0.0, "shadows": 0.45,
+         "inverted": False, "angle": 0.0, "feather": 0.78,
+         "luma_min": 0.0, "luma_max": 1.0, "luma_feather": 0.15, "edge_aware": False},
+        {"operation": "create_mask", "kind": "radial", "name": "Key B", "start": [0.26, 0.22], "end": [0.74, 0.78],
+         "exposure_ev": 0.90, "warmth": 0.0, "highlights": 0.0, "shadows": 0.40,
+         "inverted": False, "angle": 0.0, "feather": 0.78,
+         "luma_min": 0.0, "luma_max": 1.0, "luma_feather": 0.15, "edge_aware": False},
+    ], st.current.values)
+    rep_over, md_over = evaluate_trial_candidate(req_mid, wf, acts_over, lambda ev: _render_spatial(lin_mid, ev))
+    ms_over = md_over["mask_stack_grounding"]
+    assert ms_over["guard_triggered"] is True
+    assert "stack_overfill" in ms_over["triggered_issues"]
+    assert ms_over["overfill_direction"] == "over_bright"
+    assert md_over["roi_mask_stack"]["active_mask_count_in_roi"] == 2
+    assert rep_over.score is not None and 12.0 <= rep_over.score.halo_penalty <= 25.0
+    refl_over = build_reflexion_prompt_summary(rep_over, md_over)
+    assert refl_over["needs_repair"] is True and "Mask stack repair:" in refl_over["instruction"]
+
+    # Negative overfill (over_dark)
+    m_neg1 = RadialGradient(id="n1", name="Neg A", start=(0.20, 0.18), end=(0.80, 0.82), exposure_ev=-1.05, feather=0.8)
+    m_neg2 = RadialGradient(id="n2", name="Neg B", start=(0.24, 0.22), end=(0.76, 0.78), exposure_ev=-0.95, feather=0.8)
+    after_neg = _render_spatial(lin_mid, dataclasses.replace(st.current.values, local_gradients=(m_neg1, m_neg2)))
+    ms_neg = measure_local_mask_stack(after_neg, (m_neg1, m_neg2), before_pixels=before_mid, roi=roi_mid)
+    assert "stack_overfill" in ms_neg["issues"] and ms_neg["overfill_direction"] == "over_dark"
+
+    # Global EV + overlapping positive masks overfill
+    m_g1 = RadialGradient(id="g1", name="Key G1", start=(0.22, 0.18), end=(0.78, 0.82), exposure_ev=0.55, feather=0.8)
+    m_g2 = RadialGradient(id="g2", name="Key G2", start=(0.24, 0.20), end=(0.76, 0.80), exposure_ev=0.55, feather=0.8)
+    ev_g = dataclasses.replace(st.current.values, exposure_ev=0.85, local_gradients=(m_g1, m_g2))
+    after_g = _render_spatial(lin_mid, ev_g)
+    ms_g_clean = measure_local_mask_stack(after_g, (m_g1, m_g2), before_pixels=before_mid, global_exposure_ev=0.0)
+    assert "stack_overfill" not in ms_g_clean["issues"]
+    ms_g = measure_local_mask_stack(after_g, (m_g1, m_g2), before_pixels=before_mid, global_exposure_ev=0.85)
+    assert "stack_overfill" in ms_g["issues"] and ms_g["peak_combined_ev"] >= 1.90
+
+    # 2) Bright sky & dark backdrop halo bleed (LinearGradient sky + RadialGradient dark studio + 2-mask combined bleed)
+    lin_sky = np.full((120, 160, 3), (0.16, 0.22, 0.34), dtype=np.float32)
+    lin_sky[60:, :] = (0.04, 0.045, 0.05)
+    before_sky = _render_spatial(lin_sky, st.current.values)
+    g_sky = LinearGradient(id="sky", name="Low Fill", start=(0.50, 0.90), end=(0.50, 0.05), exposure_ev=1.10, warmth=0.25, shadows=0.45)
+    after_sky = _render_spatial(lin_sky, dataclasses.replace(st.current.values, local_gradients=(g_sky,)))
+    ms_sky = measure_local_mask_stack(after_sky, (g_sky,), before_pixels=before_sky)
+    assert "backdrop_halo_bleed" in ms_sky["issues"] and ms_sky["backdrop_bleed_kind"] == "bright_backdrop"
+
+    lin_dark = np.full((140, 210, 3), (0.018, 0.020, 0.024), dtype=np.float32)
+    lin_dark[42:98, 76:134] = (0.17, 0.145, 0.125)
+    st_d = StateStore()
+    st_d.activate(Path("dark_studio.ARW"), "dark-studio-hash", base_rendering="natural_v1")
+    before_dark = _render_spatial(lin_dark, st_d.current.values)
+    g_dark_a = RadialGradient(id="da", name="Unisolated A", start=(0.16, 0.10), end=(0.84, 0.90), exposure_ev=0.70, shadows=0.35, feather=0.72)
+    g_dark_b = RadialGradient(id="db", name="Unisolated B", start=(0.20, 0.14), end=(0.80, 0.86), exposure_ev=0.45, shadows=0.25, feather=0.75)
+    after_dark2 = _render_spatial(lin_dark, dataclasses.replace(st_d.current.values, local_gradients=(g_dark_a, g_dark_b)))
+    ms_dark2 = measure_local_mask_stack(after_dark2, (g_dark_a, g_dark_b), before_pixels=before_dark)
+    assert "backdrop_halo_bleed" in ms_dark2["issues"] and ms_dark2["backdrop_bleed_kind"] == "low_luma_backdrop"
+
+    # 3) Isolation guard dropped (baseline edge_aware + luma_min/luma_max stripped by candidate)
+    base_iso = RadialGradient(
+        id="iso1", name="Subject Iso", start=(0.24, 0.18), end=(0.76, 0.82),
+        exposure_ev=0.45, feather=0.80, luma_min=0.30, luma_max=0.92, luma_feather=0.08, edge_aware=True,
+    )
+    cand_drop = RadialGradient(
+        id="iso1", name="Subject Iso", start=(0.24, 0.18), end=(0.76, 0.82),
+        exposure_ev=0.45, feather=0.80, luma_min=0.0, luma_max=1.0, luma_feather=0.15, edge_aware=False,
+    )
+    ms_drop = measure_local_mask_stack(before_dark, (cand_drop,), before_pixels=before_dark, baseline_masks=(base_iso,))
+    assert ms_drop["mask_stack_kind"] == "isolation_guard_dropped"
+    assert ms_drop["dropped_isolation_count"] == 1
+
+    # 4) Feather too hard: radial feather < 0.45, BrushMask stroke feather < 0.20, tight luma_feather < 0.04
+    g_hard_r = RadialGradient(id="hr", name="Hard R", start=(0.30, 0.25), end=(0.70, 0.75), exposure_ev=0.55, feather=0.20)
+    g_hard_b = BrushMask(
+        id="hb", name="Hard B", exposure_ev=0.60, edge_aware=False,
+        strokes=(BrushStroke(points=((0.35, 0.40), (0.65, 0.60)), radius=0.08, feather=0.10),),
+    )
+    g_hard_lf = RadialGradient(
+        id="hlf", name="Hard LF", start=(0.30, 0.25), end=(0.70, 0.75),
+        exposure_ev=0.70, feather=0.75, luma_min=0.32, luma_max=1.0, luma_feather=0.01, edge_aware=False,
+    )
+    assert "feather_too_hard" in measure_local_mask_stack(before_mid, (g_hard_r,), before_pixels=before_mid)["issues"]
+    assert "feather_too_hard" in measure_local_mask_stack(before_mid, (g_hard_b,), before_pixels=before_mid)["issues"]
+    assert "feather_too_hard" in measure_local_mask_stack(before_mid, (g_hard_lf,), before_pixels=before_mid)["issues"]
+
+    # 5) Zero false positives on clean isolated rigs (overhead spotlight + _ISOLATED_SILHOUETTE_MASK)
+    spot_acts = resolve_actions(build_overhead_spotlight_actions((0.32, 0.22, 0.68, 0.78)), st_d.current.values)
+    req_d = build_request(st_d.current, st_d.current, st_d.events, before_dark, before_dark, roi=(0.30, 0.22, 0.70, 0.78), source_size=(210, 140))
+    rep_spot, md_spot = evaluate_trial_candidate(req_d, wf, spot_acts, lambda ev: _render_spatial(lin_dark, ev))
+    assert md_spot["mask_stack_grounding"]["guard_triggered"] is False
+    assert rep_spot.score is not None and rep_spot.score.halo_penalty == 0.0
+
+    iso_mask_acts = resolve_actions([dict(_ISOLATED_SILHOUETTE_MASK)], st_d.current.values)
+    rep_iso, md_iso = evaluate_trial_candidate(req_d, wf, iso_mask_acts, lambda ev: _render_spatial(lin_dark, ev))
+    assert md_iso["mask_stack_grounding"]["guard_triggered"] is False
+
+    # 5b) Adversarial hardening: isolated mask + heavy global EV/shadows must not false-fire backdrop_halo_bleed,
+    # edge_aware=True radial with feather=0.35 must not fire feather_too_hard, and non-finite args must sanitize/validate.
+    import math
+    ev_global_iso = dataclasses.replace(
+        st_d.current.values, exposure_ev=0.80, shadows=0.60,
+        local_gradients=(RadialGradient(
+            id="giso", name="Isolated Key", start=(0.16, 0.10), end=(0.84, 0.90),
+            exposure_ev=0.35, feather=0.75, luma_min=0.30, luma_max=1.0, luma_feather=0.05, edge_aware=True,
+        ),),
+    )
+    after_giso = _render_spatial(lin_dark, ev_global_iso)
+    ms_giso = measure_local_mask_stack(
+        after_giso, ev_global_iso.local_gradients, before_pixels=before_dark, global_exposure_ev=0.80,
+    )
+    assert "backdrop_halo_bleed" not in ms_giso["issues"]
+    g_edge_radial = RadialGradient(
+        id="er", name="Edge Radial", start=(0.30, 0.25), end=(0.70, 0.75),
+        exposure_ev=0.35, feather=0.35, edge_aware=True,
+    )
+    assert "feather_too_hard" not in measure_local_mask_stack(before_mid, (g_edge_radial,), before_pixels=before_mid)["issues"]
+    ms_inf = measure_local_mask_stack(
+        before_dark, (base_iso,), before_pixels=before_dark,
+        global_exposure_ev=float("inf"), distortion=float("nan"),
+    )
+    assert math.isfinite(ms_inf["peak_combined_ev"])
+    with pytest.raises(ValueError):
+        measure_local_mask_stack(before_dark, (base_iso,), roi=(float("nan"), 0.0, 1.0, 1.0))
+
+    # 6) Penalty cap <= 25.0 & evidence_context keys
+    rep_cap = AgentReport(status="review", can_apply=True, checks=(CheckResult(wf.checks[0], None, None, "visual"),))
+    s_cap = score_trial_candidate(
+        rep_cap,
+        {"mask_stack_grounding": {
+            "guard_triggered": True,
+            "triggered_issues": ["backdrop_halo_bleed", "stack_overfill", "isolation_guard_dropped", "feather_too_hard"],
+            "peak_overlap_positive_ev": 2.4,
+            "peak_overlap_effective_ev": 2.6,
+            "peak_combined_ev": 2.8,
+        }},
+        plan=wf,
+    )
+    assert s_cap.halo_penalty == 25.0
+    base_d = st_d.current
+    st_d.set_parameter("local_gradients", (base_iso,))
+    ev_d = evidence_context(build_request(
+        st_d.current, base_d, st_d.events, before_dark, before_dark,
+        roi=(0.30, 0.22, 0.70, 0.78), source_size=(210, 140),
+    ), include_before=True)
+    assert ev_d["mask_stack"]["mask_stack_kind"] == "isolated_stack"
+    assert ev_d["roi_mask_stack"]["active_mask_count_in_roi"] == 1
+
+
+def test_coach_agent_module_split_reexports_dag_purity_and_line_cap():
+    import ast
+    from pathlib import Path
+
+    from photocoach import coach_agent, coach_grounding, coach_mask_grounding, coach_scoring
+
+    pkg_dir = Path(__file__).resolve().parents[1] / "src" / "photocoach"
+    split_files = (
+        "coach_grounding.py",
+        "coach_mask_grounding.py",
+        "coach_scoring.py",
+        "coach_agent.py",
+    )
+    for fname in split_files:
+        text = (pkg_dir / fname).read_text(encoding="utf-8")
+        assert len(text.splitlines()) <= 2000, f"{fname} exceeds 2,000-line soft cap"
+        assert "noqa" not in text.lower(), f"{fname} must not contain noqa comments"
+
+    # Re-export object identity parity for every public symbol defined in each submodule.
+    seen_submodule_defs: dict[str, str] = {}
+    for mod in (coach_grounding, coach_mask_grounding, coach_scoring):
+        mod_short = mod.__name__.rsplit(".", 1)[-1]
+        tree = ast.parse((pkg_dir / f"{mod_short}.py").read_text(encoding="utf-8"))
+        for node in tree.body:
+            names: list[str] = []
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                names = [node.name]
+            elif isinstance(node, ast.Assign):
+                names = [t.id for t in node.targets if isinstance(t, ast.Name)]
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                names = [node.target.id]
+            for name in names:
+                assert name not in seen_submodule_defs, (
+                    f"duplicate definition {name} in {seen_submodule_defs[name]} and {mod_short}"
+                )
+                seen_submodule_defs[name] = mod_short
+                if not name.startswith("_"):
+                    assert hasattr(coach_agent, name), f"coach_agent missing re-export {name}"
+                    assert getattr(coach_agent, name) is getattr(mod, name), f"identity mismatch for {name}"
+
+    compat_priv_owners = {
+        "_CLIP_KIND_THRESHOLD": coach_grounding,
+        "_NEAR_BLACK_CRUSH_THRESHOLD": coach_grounding,
+        "_pixels": coach_grounding,
+        "_region": coach_grounding,
+        "_roi_pixel_bounds": coach_grounding,
+        "_finite_float": coach_grounding,
+        "_is_benign_exposure_skin_shift": coach_grounding,
+        "_detect_mask_backdrop_bleed": coach_mask_grounding,
+        "_detect_radial_halo_bleed": coach_mask_grounding,
+        "_BACKTRACK_SCORE_MARGIN": coach_scoring,
+        "_HARD_BLOCK_REASONS": coach_scoring,
+        "_aligned": coach_scoring,
+    }
+    for compat_priv, owner_mod in compat_priv_owners.items():
+        assert hasattr(coach_agent, compat_priv), f"coach_agent missing compatibility symbol {compat_priv}"
+        assert getattr(coach_agent, compat_priv) is getattr(owner_mod, compat_priv), (
+            f"identity mismatch for {compat_priv}"
+        )
+
+    # Strict acyclic import DAG and headless purity (0 PySide6/histogram imports).
+    forbidden_by_file = {
+        "coach_grounding.py": {
+            "PySide6", "histogram", "gradients", "composition",
+            "coach_mask_grounding", "coach_scoring", "coach_agent", "agent_runtime", "telemetry",
+        },
+        "coach_mask_grounding.py": {
+            "PySide6", "histogram", "coach_scoring", "coach_agent", "agent_runtime", "telemetry",
+        },
+        "coach_scoring.py": {
+            "PySide6", "histogram", "gradients", "composition", "color_grading", "imaging",
+            "coach_agent", "agent_runtime", "telemetry",
+        },
+        "coach_agent.py": {
+            "PySide6", "histogram", "agent_runtime", "telemetry",
+        },
+    }
+    for fname, forbidden in forbidden_by_file.items():
+        tree = ast.parse((pkg_dir / fname).read_text(encoding="utf-8"), filename=fname)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                parts = set((node.module or "").split("."))
+                names = {alias.name for alias in node.names}
+                assert not (parts & forbidden), f"{fname} illegally imports from {node.module}"
+                assert not (names & forbidden), f"{fname} illegally imports {sorted(names & forbidden)} from {node.module}"
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    parts = set(alias.name.split("."))
+                    assert not (parts & forbidden), f"{fname} illegally imports {alias.name}"

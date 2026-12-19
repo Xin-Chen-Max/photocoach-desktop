@@ -40,7 +40,7 @@ def application():
 def window(application, monkeypatch):
     view = desktop.MainWindow()
     # No actual RAW, filesystem output, or visible desktop interaction is used.
-    state = view.store.activate(Path("E:/PhotoCoach/synthetic-a.ARW"), "photo-a")
+    state = view.store.activate(Path("tests/fixtures/synthetic-a.ARW"), "photo-a")
     view.store.mark_preview(state)
     view._set_controls(True)
     view._show_metadata({"visible_size": [6, 4], "photo_id": "photo-a"})
@@ -331,7 +331,7 @@ def test_switching_photo_discards_previous_photos_inflight_preview(window, appli
     started = threading.Event()
     release = threading.Event()
     displayed = []
-    second_path = Path("E:/PhotoCoach/synthetic-b.ARW")
+    second_path = Path("tests/fixtures/synthetic-b.ARW")
 
     def old_render(state):
         started.set()
@@ -374,7 +374,7 @@ def test_export_uses_latest_parameters_and_restores_dropped_preview(window, appl
     exports = []
     displayed = []
     linear = np.full((8, 12, 3), 0.08, dtype=np.float32)
-    destination = Path("E:/PhotoCoach/synthetic-never-written.tif")
+    destination = Path("tests/fixtures/synthetic-never-written.tif")
 
     def slow_first_render(state):
         renders.append(state.revision)
@@ -469,7 +469,7 @@ def test_coach_late_result_and_failure_never_block_editing(window, application, 
         elif action == "switch":
             monkeypatch.setattr(window.engine, "load", lambda path: (
                 SimpleNamespace(source_path=path, metadata={"photo_id": "photo-b", "visible_size": [6, 4]}), image))
-            window.open_raw(Path("E:/PhotoCoach/synthetic-b.ARW"))
+            window.open_raw(Path("tests/fixtures/synthetic-b.ARW"))
     finally:
         release.set()
     spin_until(application, lambda: window._active is None and window._pending is None and not window._render_timer.isActive())
@@ -644,7 +644,7 @@ def test_api_uses_separate_worker_and_stale_results_are_discarded(window, applic
         elif outcome == "switch":
             monkeypatch.setattr(window.engine, "load", lambda path: (
                 SimpleNamespace(source_path=path, metadata={"photo_id": "photo-b", "visible_size": [6, 4]}), image))
-            window.open_raw(Path("E:/PhotoCoach/synthetic-b.ARW"))
+            window.open_raw(Path("tests/fixtures/synthetic-b.ARW"))
             spin_until(application, lambda: window.store.current.photo_id == "photo-b")
             assert window._network_active is not None
         if outcome in ("edit", "question", "pause", "switch"):
@@ -836,7 +836,7 @@ def test_text_probe_uses_shared_budget_worker_and_stale_result_rules(window, app
             image = np.zeros((4, 6, 3), dtype=np.uint8)
             monkeypatch.setattr(window.engine, "load", lambda path: (
                 SimpleNamespace(source_path=path, metadata={"photo_id": "photo-b", "visible_size": [6, 4]}), image))
-            window.open_raw(Path("E:/PhotoCoach/synthetic-b.ARW"))
+            window.open_raw(Path("tests/fixtures/synthetic-b.ARW"))
             spin_until(application, lambda: window.store.current.photo_id == "photo-b")
         if outcome in ("edit", "pause", "switch"):
             old_text = window.coach_text.toPlainText()
@@ -1116,8 +1116,8 @@ def test_rapid_photo_switches_cancel_compare_prune_protected_jobs_and_unstick_wb
         assert any(j.kind == "wb_pick" for j in window._protected_jobs)
 
         # Rapidly switch to photo_b then photo_c before compare_ref finishes.
-        window.open_raw(Path("E:/PhotoCoach/synthetic-b.ARW"))
-        window.open_raw(Path("E:/PhotoCoach/synthetic-c.ARW"))
+        window.open_raw(Path("tests/fixtures/synthetic-b.ARW"))
+        window.open_raw(Path("tests/fixtures/synthetic-c.ARW"))
         assert seen_cancels[0].is_set()
         assert not window._wb_sampling
         assert [j.kind for j in window._protected_jobs] == ["load"]
@@ -1238,7 +1238,7 @@ def test_cancel_in_flight_api_prepare_and_close_with_active_load(window, applica
     monkeypatch.setattr(window.engine, "load", slow_load)
     extra_cancel = threading.Event()
     try:
-        window.open_raw(Path("E:/PhotoCoach/closing-raw.ARW"))
+        window.open_raw(Path("tests/fixtures/closing-raw.ARW"))
         spin_until(application, load_started.is_set)
         window._protected_jobs.append(desktop.Job("wb_pick", window._generation, lambda: None, cancel=extra_cancel))
         window._close_approved = True
@@ -1270,7 +1270,7 @@ def test_resize_zoom_and_overlay_never_cancel_active_load_or_api_prepare_and_wb_
 
     monkeypatch.setattr(window.engine, "load", gated_load)
     try:
-        window.open_raw(Path("E:/PhotoCoach/resize-safe.ARW"))
+        window.open_raw(Path("tests/fixtures/resize-safe.ARW"))
         spin_until(application, load_started.is_set)
         window._view_changed()
         window.resize(1360, 860)
@@ -2148,7 +2148,7 @@ def test_curve_keyboard_select_add_nudge_clamp_undo_and_escape(window, applicati
     from photocoach.state import IDENTITY_CURVE, validate_curve
 
     monkeypatch.setattr(window.engine, "render", render_result)
-    state = window.store.activate(Path("E:/PhotoCoach/synthetic-curve.ARW"), "a" * 64)
+    state = window.store.activate(Path("tests/fixtures/synthetic-curve.ARW"), "a" * 64)
     window.store.mark_preview(state)
     window._set_controls(True)
     window._close_approved = True
@@ -2327,7 +2327,7 @@ def test_round35_mainwindow_refine_candidate_end_to_end_and_send_review(window, 
             ),
         )
         monkeypatch.setattr(window.engine, "check_coach_trial", lambda st, req, fb, *, cancel=None: fb)
-        state = window.store.activate(Path("E:/PhotoCoach/synthetic-r35.ARW"), "b" * 64)
+        state = window.store.activate(Path("tests/fixtures/synthetic-r35.ARW"), "b" * 64)
         window.store.mark_preview(state)
         window._set_controls(True)
         window._close_approved = True
@@ -2493,7 +2493,7 @@ def test_round36_mainwindow_forwards_trajectory_digest_and_opt_in_style_profile(
             pass
 
     px = np.full((64, 96, 3), 100, dtype=np.uint8)
-    state = window.store.activate(Path("E:/PhotoCoach/synthetic-r36.ARW"), "c" * 64)
+    state = window.store.activate(Path("tests/fixtures/synthetic-r36.ARW"), "c" * 64)
     window.store.mark_preview(state)
     window._set_controls(True)
     window.store.set_exposure(0.60)

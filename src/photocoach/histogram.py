@@ -380,7 +380,7 @@ class HistogramView(QWidget):
         header.setContentsMargins(0, 0, 0, 0)
         header.setSpacing(6)
         self.title = _ElidedTitleLabel("Histogram · No photo")
-        self.title.setStyleSheet("color:#c8c8c8;font-size:12px;font-weight:600;")
+        self.title.setStyleSheet("color:#ebebeb;font-size:12px;font-weight:600;")
         self.title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.title.setFixedHeight(22)
         self.channel_clip_button = QToolButton()

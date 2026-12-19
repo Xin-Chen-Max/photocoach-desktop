@@ -1167,7 +1167,7 @@ class MainWindow(QMainWindow):
         self._pending_follow_up = False
         self._pending_candidate_refinement = None
         self._prefilling_refine = False
-        self._expanded_coach_height = 280
+        self._expanded_coach_width = 330
         self._coach_cancel_requested = False
         self._highlighted_label = None
         self._highlight_timer = QTimer(self)
@@ -1200,7 +1200,11 @@ class MainWindow(QMainWindow):
         self._loupe_sample = None
         self._coach_roi: tuple[float, float, float, float] | None = None
         self._roi_status_pair: tuple[str, str] | None = None
+        self.setAcceptDrops(True)
         self._build_ui()
+        self.preview.openRawRequested.connect(self.choose_raw)
+        self.preview.openProjectRequested.connect(self.choose_project)
+        self.preview.fileDropped.connect(self._open_dropped_path)
         self.coach_response.set_diagnostics_provider(lambda: self.trace_store.load_recent_diagnostics(limit=8))
         self._load_presets()
         self._restore_panel_states()
@@ -1777,6 +1781,50 @@ class MainWindow(QMainWindow):
         self.pick_wb.setEnabled(False)
         self.status.setText("Sampling original sensor data… Editing remains available.")
         self._queue(Job("wb_pick", self._generation, lambda: sample_white_balance(state, position), state))
+
+    def _open_dropped_path(self, path: Path) -> None:
+        from .i18n import get_language
+        if not self.open_button.isEnabled() or self._exporting:
+            return
+        candidate = Path(path)
+        suffix = candidate.suffix.lower()
+        zh = get_language() == "zh"
+        if is_supported_raw_suffix(candidate) and candidate.is_file():
+            if not self._allow_discard():
+                return
+            self.open_raw(candidate)
+            return
+        if suffix == ".photocoach" and candidate.is_file():
+            if not self._allow_discard():
+                return
+            self.open_project(candidate)
+            return
+        self.status.setText(
+            f"不支持的文件：{candidate.name}。请拖入 Sony .ARW、Nikon .NEF 或 .photocoach 工程文件。"
+            if zh
+            else f"Unsupported file: {candidate.name}. Drop a Sony .ARW, Nikon .NEF, or .photocoach project."
+        )
+
+    def dragEnterEvent(self, event) -> None:
+        path = self.preview._first_dropped_path(event)
+        if path is not None:
+            self.preview._set_drag_active(True)
+            event.acceptProposedAction()
+            return
+        super().dragEnterEvent(event)
+
+    def dragLeaveEvent(self, event) -> None:
+        self.preview._set_drag_active(False)
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event) -> None:
+        self.preview._set_drag_active(False)
+        path = self.preview._first_dropped_path(event)
+        if path is not None:
+            event.acceptProposedAction()
+            self._open_dropped_path(path)
+            return
+        super().dropEvent(event)
 
     def choose_raw(self) -> None:
         if not self.open_button.isEnabled() or not self._allow_discard():
@@ -2617,7 +2665,7 @@ class MainWindow(QMainWindow):
                 loading = f"{before}不可用" if zh else f"{before} unavailable"
             else:
                 loading = f"正在加载{before}…" if zh else f"Loading {before}…"
-        after = "编辑效果" if zh else "Edited"
+        after = "修后" if zh else "After"
         self.preview.set_comparison_labels(before, after, loading)
 
     def _stop_preview_gestures(self) -> None:
@@ -3902,7 +3950,19 @@ class MainWindow(QMainWindow):
                 f"{len(events)} audit events · {len(self.store.undo_stack)} undo / {len(self.store.redo_stack)} redo\n"
                 + ("Unsaved changes" if self.store.dirty else "Saved state")
             )
-        self.unsaved_label.setVisible(bool(self.store.current and self.store.dirty))
+        dirty = bool(self.store.current and self.store.dirty)
+        self.unsaved_label.setVisible(dirty)
+        if self.store.current:
+            name = self.store.current.source_path.name
+            prefix = "● " if dirty else ""
+            suffix = ("（未保存）" if zh else " · Unsaved") if dirty else ""
+            self.setWindowTitle(f"{prefix}{name}{suffix} — PhotoCoach {__version__}")
+        else:
+            self.setWindowTitle(
+                f"PhotoCoach {__version__} · 单张照片编辑"
+                if zh
+                else f"PhotoCoach {__version__} · Single-photo editor"
+            )
 
     def undo(self) -> None:
         if self.store.current and self.exposure_slider.isEnabled() and not self._exporting:
@@ -4802,23 +4862,28 @@ class MainWindow(QMainWindow):
 
     def _set_coach_collapsed(self, collapsed: bool) -> None:
         sizes = self.workspace_splitter.sizes()
-        total = sum(sizes)
+        total = max(self.workspace_splitter.width(), sum(sizes))
         if collapsed:
-            if self.coach_body.isVisible():
-                self._expanded_coach_height = sizes[1]
+            if self.coach_panel.isVisible() and len(sizes) >= 2 and sizes[1] >= 260:
+                self._expanded_coach_width = sizes[1]
             self.coach_body.hide()
-            self.coach_panel.layout().invalidate()
-            height = self.coach_panel.minimumSizeHint().height()
-            self.coach_panel.setMaximumHeight(height)
-            self.workspace_splitter.setSizes([max(300, total - height), height])
+            self.coach_panel.hide()
+            if total > 0:
+                self.workspace_splitter.setSizes([total, 0])
         else:
             self._coach_unread = False
             # The final inherited stylesheet/font is available after parenting.
             self.goal.setMinimumHeight(self.goal.sizeHint().height())
             self.question._resize_lines()
-            self.coach_panel.setMaximumHeight(16777215)
             self.coach_body.show()
-            self.workspace_splitter.setSizes([max(300, total - self._expanded_coach_height), self._expanded_coach_height])
+            self.coach_panel.show()
+            effective_total = max(total, 1256)
+            max_dock = max(280, min(560, effective_total - 750))
+            width = max(280, min(max_dock, int(self._expanded_coach_width)))
+            editor_w = max(720, effective_total - width)
+            self.workspace_splitter.setSizes([editor_w, width])
+            tabs_w = self.tabs.width() if 320 <= self.tabs.width() <= 350 else 336
+            self.editor_splitter.setSizes([max(400, editor_w - tabs_w), tabs_w])
         self._coach_toggle_text()
 
     def _coach_feedback_changed(self, available):
@@ -4829,12 +4894,20 @@ class MainWindow(QMainWindow):
 
     def _coach_toggle_text(self):
         from .i18n import get_language
-        if get_language() == "zh":
+        zh = get_language() == "zh"
+        collapsed = self.coach_collapse.isChecked()
+        if zh:
             self.coach_collapse.setText(("展开教练 · 有新回复" if self._coach_unread else "展开教练")
-                                       if self.coach_collapse.isChecked() else "收起")
+                                       if collapsed else "收起教练")
         else:
             self.coach_collapse.setText(("Open coach · New reply" if self._coach_unread else "Open coach")
-                                       if self.coach_collapse.isChecked() else "Collapse")
+                                       if collapsed else "Hide coach")
+        unread_flag = bool(self._coach_unread and collapsed)
+        if bool(self.coach_collapse.property("unread")) != unread_flag:
+            self.coach_collapse.setProperty("unread", unread_flag)
+            self.coach_collapse.style().unpolish(self.coach_collapse)
+            self.coach_collapse.style().polish(self.coach_collapse)
+            self.coach_collapse.update()
 
     def _clear_control_highlight(self) -> None:
         if self._highlighted_label is not None:

@@ -41,7 +41,9 @@ class ParameterLabel(QWidget):
         row = QHBoxLayout(self)
         row.setContentsMargins(0, 2, 0, 0)
         self.name = QLabel()
+        self.name.setObjectName("paramName")
         self.value = QLabel()
+        self.value.setObjectName("paramValue")
         self.value.setAlignment(Qt.AlignmentFlag.AlignRight)
         self.value.setMinimumWidth(64)
         row.addWidget(self.name, 1)
@@ -67,7 +69,7 @@ class ParameterLabel(QWidget):
             or (name_text == "Luma max" and val_text == "100%")
             or (name_text == "Range feather" and val_text == "15%")
         )
-        self.value.setStyleSheet("color:#9a9a9a;" if is_neutral else "color:#9fc6ff;font-weight:600;")
+        self.value.setStyleSheet("color:#cfd4da;font-weight:500;" if is_neutral else "color:#a8d1ff;font-weight:700;")
         self.setAccessibleName(text)
 
     def refresh_language(self):

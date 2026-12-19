@@ -12,7 +12,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 from PySide6.QtCore import QEvent, Qt
-from PySide6.QtGui import QFontDatabase, QIcon, QKeyEvent, QPalette
+from PySide6.QtGui import QIcon, QKeyEvent, QPalette
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from photocoach.adjustments import render_photo
@@ -115,11 +115,6 @@ def window(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("APPDATA", str(tmp_path))
     set_global_language("en")
     app = QApplication.instance() or QApplication([])
-    font_ids = [
-        fid
-        for path in ("C:/Windows/Fonts/segoeui.ttf", "C:/Windows/Fonts/msyh.ttc")
-        if (fid := QFontDatabase.addApplicationFont(path)) >= 0
-    ]
     previous = (
         app.styleSheet(),
         app.style().objectName(),
@@ -151,8 +146,6 @@ def window(tmp_path: Path, monkeypatch):
     app.setStyle(previous[1])
     app.setPalette(previous[2])
     app.setWindowIcon(previous[3])
-    for font_id in font_ids:
-        QFontDatabase.removeApplicationFont(font_id)
     app.processEvents()
 
 

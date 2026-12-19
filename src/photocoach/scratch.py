@@ -101,32 +101,95 @@ def run_strip_tasks(
                     pass
 
 
+_MIN_RECYCLE_BYTES = 4096
+_MAX_FREE_BUFFERS = 32
+_MAX_FREE_BYTES = 8 * 1024 * 1024
+
+
 class Scratch:
     """Named flat buffers; get() returns a C-contiguous view of the requested shape.
 
     Callers must treat returned arrays as uninitialized and must not retain
-    them beyond the current strip: the next get() with the same name reuses
-    the memory.
+    them beyond the current strip or stage(): the next get() with the same name
+    reuses the memory, and stage() exit recycles stage-local allocations.
     """
 
     def __init__(self) -> None:
         self._buffers: dict[tuple[str, np.dtype], np.ndarray] = {}
+        self._free: list[np.ndarray] = []
+        self._free_bytes = 0
+        self._stage_frames: list[set[tuple[str, np.dtype]]] = []
+
+    def _recycle_raw(self, raw: np.ndarray) -> None:
+        nb = raw.nbytes
+        if nb < _MIN_RECYCLE_BYTES or nb > _MAX_FREE_BYTES:
+            return
+        self._free.append(raw)
+        self._free_bytes += nb
+        while len(self._free) > _MAX_FREE_BUFFERS or self._free_bytes > _MAX_FREE_BYTES:
+            smallest_idx = min(range(len(self._free)), key=lambda idx: self._free[idx].nbytes)
+            removed = self._free.pop(smallest_idx)
+            self._free_bytes -= removed.nbytes
+
+    @contextmanager
+    def stage(self):
+        """Recycle buffers newly introduced inside this scope when the stage finishes."""
+        owned: set[tuple[str, np.dtype]] = set()
+        self._stage_frames.append(owned)
+        try:
+            yield
+        finally:
+            self._stage_frames.pop()
+            for key in owned:
+                buf = self._buffers.pop(key, None)
+                if buf is not None:
+                    self._recycle_raw(buf.view(np.uint8))
 
     def get(self, name: str, shape, dtype) -> np.ndarray:
         dtype = np.dtype(dtype)
         count = 1
         for dimension in shape:
             count *= int(dimension)
+        if count <= 0:
+            return np.empty(shape, dtype)
         key = (name, dtype)
-        buffer = self._buffers.get(key)
-        if buffer is None or buffer.size < count:
-            buffer = np.empty(count, dtype)
-            self._buffers[key] = buffer
+        existing = self._buffers.get(key)
+        if existing is not None and existing.size >= count:
+            return existing[:count].reshape(shape)
+        itemsize = dtype.itemsize
+        align = max(1, dtype.alignment)
+        nbytes = count * itemsize
+        max_bytes = max(nbytes * 2, nbytes + 262_144)
+        best_idx = -1
+        best_bytes = max_bytes + 1
+        for idx, raw in enumerate(self._free):
+            rb = raw.nbytes
+            if nbytes <= rb < best_bytes and rb % itemsize == 0 and raw.ctypes.data % align == 0:
+                best_idx = idx
+                best_bytes = rb
+                if rb == nbytes:
+                    break
+        if best_idx >= 0:
+            popped = self._free.pop(best_idx)
+            self._free_bytes -= popped.nbytes
+            buffer = popped.view(dtype)
+        else:
+            step = 64 if 64 % itemsize == 0 else itemsize
+            alloc_bytes = ((nbytes + step - 1) // step) * step
+            raw = (
+                np.empty(alloc_bytes // 8, dtype=np.int64).view(np.uint8)
+                if alloc_bytes % 8 == 0
+                else np.empty(alloc_bytes, dtype=np.uint8)
+            )
+            buffer = raw.view(dtype)
+        if existing is None and self._stage_frames:
+            self._stage_frames[-1].add(key)
+        self._buffers[key] = buffer
         return buffer[:count].reshape(shape)
 
     @property
     def nbytes(self) -> int:
-        return sum(buffer.nbytes for buffer in self._buffers.values())
+        return sum(buffer.nbytes for buffer in self._buffers.values()) + self._free_bytes
 
 
 class ScratchPool:

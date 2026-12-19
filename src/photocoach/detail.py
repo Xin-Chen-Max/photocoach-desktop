@@ -6,9 +6,23 @@ from dataclasses import dataclass
 import math
 import numpy as np
 
-from .scratch import Scratch
+from .scratch import (
+    Scratch,
+    ScratchPool,
+    in_strip_worker,
+    resolve_strip_workers,
+    run_strip_tasks,
+)
 
 DETAIL_HALO_PX = 20
+_DETAIL_BLOCK_PX = 524_288
+_DETAIL_WIDE_CHUNK_PX = 524_288
+_DETAIL_PARALLEL_MIN_PX = 500_000
+
+
+def _detail_chunk_rows(hh: int, ww: int) -> int:
+    """Return bounded strip row count for L2-friendly chunking, never exceeding hh."""
+    return min(hh, max(1, _DETAIL_BLOCK_PX // max(1, ww)))
 
 
 @dataclass(frozen=True)
@@ -62,11 +76,11 @@ def _sep_conv_3(
     plane_f = np.asarray(plane, dtype=np.float32)
     hh, ww = plane_f.shape
     sc = Scratch() if scratch is None else scratch
-    chunk_h = hh if ww <= 2048 else 64
+    chunk_h = hh if hh * ww <= _DETAIL_BLOCK_PX else _detail_chunk_rows(hh, ww)
     ch_max = min(hh, chunk_h)
     p = sc.get("bm_px", (ch_max, ww + 2), np.float32)
     h = sc.get("bm_py", (hh + 2, ww), np.float32)
-    tmp = sc.get("dc_t", (ch_max, ww), np.float32)
+    tmp = sc.get("bm_t1", (ch_max, ww), np.float32)
     for y0 in range(0, hh, chunk_h):
         y1 = min(hh, y0 + chunk_h)
         ch = y1 - y0
@@ -107,11 +121,11 @@ def _sep_conv_5(
     plane_f = np.asarray(plane, dtype=np.float32)
     hh, ww = plane_f.shape
     sc = Scratch() if scratch is None else scratch
-    chunk_h = hh if ww <= 2048 else 64
+    chunk_h = hh if hh * ww <= _DETAIL_BLOCK_PX else _detail_chunk_rows(hh, ww)
     ch_max = min(hh, chunk_h)
     p = sc.get("bm_px", (ch_max, ww + 4), np.float32)
     h = sc.get("bm_py", (hh + 4, ww), np.float32)
-    tmp = sc.get("dc_t", (ch_max, ww), np.float32)
+    tmp = sc.get("bm_t1", (ch_max, ww), np.float32)
     for y0 in range(0, hh, chunk_h):
         y1 = min(hh, y0 + chunk_h)
         ch = y1 - y0
@@ -169,7 +183,7 @@ def _box_mean_plane(
     k = 2 * radius + 1
     inv = np.float32(1.0 / k)
     sc = Scratch() if scratch is None else scratch
-    chunk_h = hh if ww <= 2048 else 64
+    chunk_h = hh if hh * ww <= _DETAIL_BLOCK_PX else _detail_chunk_rows(hh, ww)
     ch_max = min(hh, chunk_h)
     w_pad = ww + 2 * radius
     py = sc.get("bm_py", (hh + 2 * radius, ww), np.float32)
@@ -261,8 +275,8 @@ def _box_mean_plane(
     if out is None:
         out = np.empty((hh, ww), dtype=np.float32)
     max_vh = ch_max + 2 * radius
-    vt1 = sc.get("bm_vt1", (max_vh, ww), np.float32)
-    vt2 = sc.get("bm_vt2", (max_vh, ww), np.float32)
+    vt1 = sc.get("bm_px", (max_vh, ww), np.float32)
+    vt2 = sc.get("bm_t1", (max_vh, ww), np.float32)
     for y0 in range(0, hh, chunk_h):
         y1 = min(hh, y0 + chunk_h)
         ch = y1 - y0
@@ -378,38 +392,83 @@ def _guided_filter_pair(
     mean_i = sc.get("gf_mi", (hh, ww), np.float32)
     denom = sc.get("gf_denom", (hh, ww), np.float32)
     a1 = sc.get("gf_a", (hh, ww), np.float32)
-    b1 = sc.get("gf_b", (hh, ww), np.float32)
+    b1 = sc.get("gf_mip", (hh, ww), np.float32)
     tmp = sc.get("gf_tmp", (hh, ww), np.float32)
+    wide = hh * ww > _DETAIL_WIDE_CHUNK_PX
+    bh = _detail_chunk_rows(hh, ww) if wide else hh
+    is_eps_2d = isinstance(eps, np.ndarray) and eps.ndim >= 2 and eps.shape[0] > 1
 
     _box_mean_plane(guide, radius, scratch=sc, out=mean_i)
     if guide_sq is None:
-        np.multiply(guide, guide, out=tmp)
+        if wide:
+            for r0 in range(0, hh, bh):
+                r1 = min(hh, r0 + bh)
+                gs = guide[r0:r1]
+                np.multiply(gs, gs, out=tmp[r0:r1])
+        else:
+            np.multiply(guide, guide, out=tmp)
         _box_mean_plane(tmp, radius, scratch=sc, out=denom)
     else:
         _box_mean_plane(guide_sq, radius, scratch=sc, out=denom)
 
-    np.multiply(mean_i, mean_i, out=tmp)
-    np.subtract(denom, tmp, out=tmp)
-    if need_var:
-        var_i = np.empty((hh, ww), dtype=np.float32) if var_out is None else var_out
-        np.maximum(np.float32(0.0), tmp, out=var_i)
-        np.add(var_i, eps, out=denom)
+    if wide:
+        var_i = (np.empty((hh, ww), dtype=np.float32) if var_out is None else var_out) if need_var else None
+        for r0 in range(0, hh, bh):
+            r1 = min(hh, r0 + bh)
+            t_s = tmp[r0:r1]
+            m_s = mean_i[r0:r1]
+            d_s = denom[r0:r1]
+            np.multiply(m_s, m_s, out=t_s)
+            np.subtract(d_s, t_s, out=t_s)
+            eps_s = eps[r0:r1] if is_eps_2d else eps
+            if need_var:
+                v_s = var_i[r0:r1]
+                np.maximum(np.float32(0.0), t_s, out=v_s)
+                np.add(v_s, eps_s, out=d_s)
+            else:
+                np.maximum(np.float32(0.0), t_s, out=d_s)
+                d_s += eps_s
+            d_s += np.float32(1e-12)
     else:
-        var_i = None
-        np.maximum(np.float32(0.0), tmp, out=denom)
-        denom += eps
-    denom += np.float32(1e-12)
+        np.multiply(mean_i, mean_i, out=tmp)
+        np.subtract(denom, tmp, out=tmp)
+        if need_var:
+            var_i = np.empty((hh, ww), dtype=np.float32) if var_out is None else var_out
+            np.maximum(np.float32(0.0), tmp, out=var_i)
+            np.add(var_i, eps, out=denom)
+        else:
+            var_i = None
+            np.maximum(np.float32(0.0), tmp, out=denom)
+            denom += eps
+        denom += np.float32(1e-12)
 
     if src1 is guide and src2 is None:
         # Self-guided: cov(I, I) == mean_ii - mean_i^2 (already in tmp before clamping).
-        np.divide(tmp, denom, out=a1)
-        np.multiply(a1, mean_i, out=b1)
-        np.subtract(mean_i, b1, out=b1)
-        _box_mean_plane(a1, radius, scratch=sc, out=denom)
-        _box_mean_plane(b1, radius, scratch=sc, out=tmp)
         res1 = np.empty((hh, ww), dtype=np.float32) if out1 is None else out1
-        np.multiply(denom, guide, out=res1)
-        res1 += tmp
+        if wide:
+            for r0 in range(0, hh, bh):
+                r1 = min(hh, r0 + bh)
+                a_s = a1[r0:r1]
+                b_s = b1[r0:r1]
+                m_s = mean_i[r0:r1]
+                np.divide(tmp[r0:r1], denom[r0:r1], out=a_s)
+                np.multiply(a_s, m_s, out=b_s)
+                np.subtract(m_s, b_s, out=b_s)
+            _box_mean_plane(a1, radius, scratch=sc, out=denom)
+            _box_mean_plane(b1, radius, scratch=sc, out=tmp)
+            for r0 in range(0, hh, bh):
+                r1 = min(hh, r0 + bh)
+                r_s = res1[r0:r1]
+                np.multiply(denom[r0:r1], guide[r0:r1], out=r_s)
+                r_s += tmp[r0:r1]
+        else:
+            np.divide(tmp, denom, out=a1)
+            np.multiply(a1, mean_i, out=b1)
+            np.subtract(mean_i, b1, out=b1)
+            _box_mean_plane(a1, radius, scratch=sc, out=denom)
+            _box_mean_plane(b1, radius, scratch=sc, out=tmp)
+            np.multiply(denom, guide, out=res1)
+            res1 += tmp
         return res1, None, var_i
 
     def _filter_target(
@@ -420,7 +479,7 @@ def _guided_filter_pair(
         save_mp: np.ndarray | None = None,
     ) -> np.ndarray:
         mean_p = sc.get("gf_mp", (hh, ww), np.float32)
-        mean_ip = sc.get("gf_mip", (hh, ww), np.float32)
+        mean_ip = b1
         if pre_mp is not None:
             mp = pre_mp
         elif save_mp is not None:
@@ -429,18 +488,43 @@ def _guided_filter_pair(
         else:
             _box_mean_plane(src, radius, scratch=sc, out=mean_p)
             mp = mean_p
-        np.multiply(guide, src, out=tmp)
-        _box_mean_plane(tmp, radius, scratch=sc, out=mean_ip)
-        np.multiply(mean_i, mp, out=tmp)
-        np.subtract(mean_ip, tmp, out=a1)
-        np.divide(a1, denom, out=a1)
-        np.multiply(a1, mean_i, out=tmp)
-        np.subtract(mp, tmp, out=b1)
-        _box_mean_plane(a1, radius, scratch=sc, out=mean_p)
-        _box_mean_plane(b1, radius, scratch=sc, out=tmp)
         res = np.empty((hh, ww), dtype=np.float32) if target_out is None else target_out
-        np.multiply(mean_p, guide, out=res)
-        res += tmp
+        if wide:
+            for r0 in range(0, hh, bh):
+                r1 = min(hh, r0 + bh)
+                np.multiply(guide[r0:r1], src[r0:r1], out=tmp[r0:r1])
+            _box_mean_plane(tmp, radius, scratch=sc, out=mean_ip)
+            for r0 in range(0, hh, bh):
+                r1 = min(hh, r0 + bh)
+                t_s = tmp[r0:r1]
+                m_s = mean_i[r0:r1]
+                mp_s = mp[r0:r1]
+                a_s = a1[r0:r1]
+                b_s = b1[r0:r1]
+                np.multiply(m_s, mp_s, out=t_s)
+                np.subtract(mean_ip[r0:r1], t_s, out=a_s)
+                np.divide(a_s, denom[r0:r1], out=a_s)
+                np.multiply(a_s, m_s, out=t_s)
+                np.subtract(mp_s, t_s, out=b_s)
+            _box_mean_plane(a1, radius, scratch=sc, out=mean_p)
+            _box_mean_plane(b1, radius, scratch=sc, out=tmp)
+            for r0 in range(0, hh, bh):
+                r1 = min(hh, r0 + bh)
+                r_s = res[r0:r1]
+                np.multiply(mean_p[r0:r1], guide[r0:r1], out=r_s)
+                r_s += tmp[r0:r1]
+        else:
+            np.multiply(guide, src, out=tmp)
+            _box_mean_plane(tmp, radius, scratch=sc, out=mean_ip)
+            np.multiply(mean_i, mp, out=tmp)
+            np.subtract(mean_ip, tmp, out=a1)
+            np.divide(a1, denom, out=a1)
+            np.multiply(a1, mean_i, out=tmp)
+            np.subtract(mp, tmp, out=b1)
+            _box_mean_plane(a1, radius, scratch=sc, out=mean_p)
+            _box_mean_plane(b1, radius, scratch=sc, out=tmp)
+            np.multiply(mean_p, guide, out=res)
+            res += tmp
         return res
 
     res1 = _filter_target(src1, out1, pre_mp=precomputed_mean_p1, save_mp=mean_p1_out)
@@ -459,20 +543,51 @@ def _detail_patch(
     sc = Scratch() if scratch is None else scratch
     hh, ww = srgb.shape[:2]
     shape = (hh, ww)
-    r = srgb[..., 0]
-    g = srgb[..., 1]
-    b = srgb[..., 2]
+    dst = np.empty_like(srgb, dtype=np.float32) if out is None else out
+    if hh == 0 or ww == 0:
+        return dst
+    wide = hh * ww > _DETAIL_WIDE_CHUNK_PX
+    bh = _detail_chunk_rows(hh, ww) if wide else hh
+
     y0 = sc.get("dp_y0", shape, np.float32)
-    tmp = sc.get("dp_tmp", shape, np.float32)
+    tmp = sc.get("gf_tmp", shape, np.float32)
     cr = sc.get("dp_cr", shape, np.float32)
     cb = sc.get("dp_cb", shape, np.float32)
-    np.multiply(np.float32(0.2126), r, out=y0)
-    np.multiply(np.float32(0.7152), g, out=tmp)
-    y0 += tmp
-    np.multiply(np.float32(0.0722), b, out=tmp)
-    y0 += tmp
-    np.subtract(r, y0, out=cr)
-    np.subtract(b, y0, out=cb)
+    if wide:
+        t_blk = sc.get("dp_btmp", (bh, ww), np.float32)
+        t_r = sc.get("dp_br", (bh, ww), np.float32)
+        t_g = sc.get("dp_bg", (bh, ww), np.float32)
+        t_b = sc.get("dp_bb", (bh, ww), np.float32)
+        for r0 in range(0, hh, bh):
+            r1 = min(hh, r0 + bh)
+            n = r1 - r0
+            rs = t_r[:n]
+            gs = t_g[:n]
+            bs = t_b[:n]
+            ts = t_blk[:n]
+            sl = srgb[r0:r1]
+            np.copyto(rs, sl[..., 0])
+            np.copyto(gs, sl[..., 1])
+            np.copyto(bs, sl[..., 2])
+            ys = y0[r0:r1]
+            np.multiply(np.float32(0.2126), rs, out=ys)
+            np.multiply(np.float32(0.7152), gs, out=ts)
+            ys += ts
+            np.multiply(np.float32(0.0722), bs, out=ts)
+            ys += ts
+            np.subtract(rs, ys, out=cr[r0:r1])
+            np.subtract(bs, ys, out=cb[r0:r1])
+    else:
+        r = srgb[..., 0]
+        g = srgb[..., 1]
+        b = srgb[..., 2]
+        np.multiply(np.float32(0.2126), r, out=y0)
+        np.multiply(np.float32(0.7152), g, out=tmp)
+        y0 += tmp
+        np.multiply(np.float32(0.0722), b, out=tmp)
+        y0 += tmp
+        np.subtract(r, y0, out=cr)
+        np.subtract(b, y0, out=cb)
     y = y0
 
     if detail.chroma_nr > 0:
@@ -486,7 +601,13 @@ def _detail_patch(
         mcr3 = sc.get("dp_mcr", shape, np.float32)
         mcb3 = sc.get("dp_mcb", shape, np.float32)
         _sep_conv_3(y0, scratch=sc, out=y_guide)
-        np.multiply(y_guide, y_guide, out=y_guide_sq)
+        if wide:
+            for r0 in range(0, hh, bh):
+                r1 = min(hh, r0 + bh)
+                yg_s = y_guide[r0:r1]
+                np.multiply(yg_s, yg_s, out=y_guide_sq[r0:r1])
+        else:
+            np.multiply(y_guide, y_guide, out=y_guide_sq)
         eps_c1 = np.float32((0.025 + 0.095 * sc_c) ** 2)
         _guided_filter_pair(
             y_guide, cr, cb, 3, eps_c1,
@@ -503,12 +624,26 @@ def _detail_patch(
         )
 
         sc32 = np.float32(sc_c)
-        cr2 -= cr1
-        cr2 *= sc32
-        cr1 += cr2
-        cb2 -= cb1
-        cb2 *= sc32
-        cb1 += cb2
+        if wide:
+            for r0 in range(0, hh, bh):
+                r1 = min(hh, r0 + bh)
+                c1r = cr1[r0:r1]
+                c2r = cr2[r0:r1]
+                c2r -= c1r
+                c2r *= sc32
+                c1r += c2r
+                c1b = cb1[r0:r1]
+                c2b = cb2[r0:r1]
+                c2b -= c1b
+                c2b *= sc32
+                c1b += c2b
+        else:
+            cr2 -= cr1
+            cr2 *= sc32
+            cr1 += cr2
+            cb2 -= cb1
+            cb2 *= sc32
+            cb1 += cb2
 
         # Chroma self-guided branch protects genuine isoluminant color edges (where var(y_guide) ~ 0)
         # across the full r=6 halo without letting Pass 2 bleed color across sharp hue boundaries.
@@ -520,41 +655,75 @@ def _detail_patch(
         cr_c = cr2
         cb_c = cb2
         var_cr = sc.get("dp_vcr", shape, np.float32)
-        var_cb = sc.get("dp_vcb", shape, np.float32)
         _guided_filter_pair(
             cr_s0, cr, None, 3, eps_iso,
             scratch=sc, out1=cr_c, var_out=var_cr, precomputed_mean_p1=mcr3,
         )
+        var_cb = mcr3
         _guided_filter_pair(
             cb_s0, cb, None, 3, eps_iso,
             scratch=sc, out1=cb_c, var_out=var_cb, precomputed_mean_p1=mcb3,
         )
-        var_cr += var_cb
+        if wide:
+            for r0 in range(0, hh, bh):
+                r1 = min(hh, r0 + bh)
+                var_cr[r0:r1] += var_cb[r0:r1]
+        else:
+            var_cr += var_cb
         c_var_wide = var_cb
         _box_mean_plane(var_cr, 6, scratch=sc, out=c_var_wide)
         tau_iso2 = np.float32((0.036 + 0.026 * sc_c) ** 2)
-        cv2 = var_cr
-        np.multiply(c_var_wide, c_var_wide, out=cv2)
         tau_sq = np.float32(tau_iso2 * tau_iso2)
-        np.add(cv2, tau_sq, out=tmp)
-        tmp += np.float32(1e-18)
-        w_iso = cv2
-        w_iso /= tmp
-
         chroma_blend = np.float32(min(1.0, sc_c * 1.45))
-        cr_c -= cr1
-        cr_c *= w_iso
-        cr1 += cr_c
-        cr1 -= cr
-        cr1 *= chroma_blend
-        cr += cr1
+        cv2 = var_cr
+        w_iso = cv2
+        if wide:
+            for r0 in range(0, hh, bh):
+                r1 = min(hh, r0 + bh)
+                cw_s = c_var_wide[r0:r1]
+                cv_s = cv2[r0:r1]
+                t_s = tmp[r0:r1]
+                np.multiply(cw_s, cw_s, out=cv_s)
+                np.add(cv_s, tau_sq, out=t_s)
+                t_s += np.float32(1e-18)
+                cv_s /= t_s
+                ccr = cr_c[r0:r1]
+                c1r = cr1[r0:r1]
+                crr = cr[r0:r1]
+                ccr -= c1r
+                ccr *= cv_s
+                c1r += ccr
+                c1r -= crr
+                c1r *= chroma_blend
+                crr += c1r
+                ccb = cb_c[r0:r1]
+                c1b = cb1[r0:r1]
+                cbr = cb[r0:r1]
+                ccb -= c1b
+                ccb *= cv_s
+                c1b += ccb
+                c1b -= cbr
+                c1b *= chroma_blend
+                cbr += c1b
+        else:
+            np.multiply(c_var_wide, c_var_wide, out=cv2)
+            np.add(cv2, tau_sq, out=tmp)
+            tmp += np.float32(1e-18)
+            w_iso /= tmp
 
-        cb_c -= cb1
-        cb_c *= w_iso
-        cb1 += cb_c
-        cb1 -= cb
-        cb1 *= chroma_blend
-        cb += cb1
+            cr_c -= cr1
+            cr_c *= w_iso
+            cr1 += cr_c
+            cr1 -= cr
+            cr1 *= chroma_blend
+            cr += cr1
+
+            cb_c -= cb1
+            cb_c *= w_iso
+            cb1 += cb_c
+            cb1 -= cb
+            cb1 *= chroma_blend
+            cb += cb1
 
     if detail.luminance_nr > 0:
         sl = float(detail.luminance_nr / 100.0)
@@ -564,54 +733,113 @@ def _detail_patch(
         b3_y = sc.get("dp_yg", shape, np.float32)
         g1 = sc.get("dp_ygsq", shape, np.float32)
         _sep_conv_3(y, scratch=sc, out=b3_y)
-        np.multiply(np.float32(0.35), y, out=g1)
-        np.multiply(np.float32(0.65), b3_y, out=tmp)
-        g1 += tmp
-        # Photon shot noise in sRGB is stronger in dark shadows; highlights remain gentler.
         shadow_mult = b3_y
-        np.clip(b3_y, np.float32(0.0), np.float32(1.0), out=tmp)
-        np.subtract(np.float32(1.0), tmp, out=tmp)
-        tmp *= tmp
-        tmp *= np.float32(1.55)
-        np.add(np.float32(0.65), tmp, out=shadow_mult)
         eps1 = sc.get("dp_cr1", shape, np.float32)
         y1 = sc.get("dp_cb1", shape, np.float32)
         var_g1 = sc.get("dp_vcr", shape, np.float32)
         y2 = sc.get("dp_cr2", shape, np.float32)
-        var_y2 = sc.get("dp_vcb", shape, np.float32)
-        np.multiply(np.float32((0.0040 + 0.025 * s_eff) ** 2), shadow_mult, out=eps1)
+        var_y2 = sc.get("dp_mcr", shape, np.float32)
+        eps1_coeff = np.float32((0.0040 + 0.025 * s_eff) ** 2)
+        if wide:
+            for r0 in range(0, hh, bh):
+                r1 = min(hh, r0 + bh)
+                ys = y[r0:r1]
+                b3s = b3_y[r0:r1]
+                g1s = g1[r0:r1]
+                ts = tmp[r0:r1]
+                sms = shadow_mult[r0:r1]
+                np.multiply(np.float32(0.35), ys, out=g1s)
+                np.multiply(np.float32(0.65), b3s, out=ts)
+                g1s += ts
+                np.clip(b3s, np.float32(0.0), np.float32(1.0), out=ts)
+                np.subtract(np.float32(1.0), ts, out=ts)
+                ts *= ts
+                ts *= np.float32(1.55)
+                np.add(np.float32(0.65), ts, out=sms)
+                np.multiply(eps1_coeff, sms, out=eps1[r0:r1])
+        else:
+            np.multiply(np.float32(0.35), y, out=g1)
+            np.multiply(np.float32(0.65), b3_y, out=tmp)
+            g1 += tmp
+            # Photon shot noise in sRGB is stronger in dark shadows; highlights remain gentler.
+            np.clip(b3_y, np.float32(0.0), np.float32(1.0), out=tmp)
+            np.subtract(np.float32(1.0), tmp, out=tmp)
+            tmp *= tmp
+            tmp *= np.float32(1.55)
+            np.add(np.float32(0.65), tmp, out=shadow_mult)
+            np.multiply(eps1_coeff, shadow_mult, out=eps1)
         _guided_filter_pair(g1, y, None, 2, eps1, scratch=sc, out1=y1, var_out=var_g1)
 
         # Stage 2 (r=4, 9x9) removes 4-8px flat shadow mottle; var_y2 measures denoised structure variance
         # weighted inversely by shadow_mult so mid/bright texture stays free of milky haze.
-        np.multiply(np.float32((0.0025 + 0.014 * (s_eff ** 1.1)) ** 2), shadow_mult, out=eps1)
+        eps2_coeff = np.float32((0.0025 + 0.014 * (s_eff ** 1.1)) ** 2)
+        if wide:
+            for r0 in range(0, hh, bh):
+                r1 = min(hh, r0 + bh)
+                np.multiply(eps2_coeff, shadow_mult[r0:r1], out=eps1[r0:r1])
+        else:
+            np.multiply(eps2_coeff, shadow_mult, out=eps1)
         _guided_filter_pair(y1, y1, None, 4, eps1, scratch=sc, out1=y2, var_out=var_y2)
 
         macro_keep = np.float32(0.25 + 0.72 * s_eff)
-        np.multiply(np.float32(0.00008 + 0.00018 * s_eff), shadow_mult, out=tmp)
-        np.add(var_y2, tmp, out=tmp)
-        tmp += np.float32(1e-12)
-        np.divide(var_y2, tmp, out=var_y2)
-        var_y2 *= np.float32(0.90)
-        np.subtract(np.float32(1.0), var_y2, out=var_y2)
-        var_y2 *= macro_keep
-        y2 -= y1
-        var_y2 *= y2
-        np.add(y1, var_y2, out=y2)  # y2 now holds y_mottle
-        # Restore crisp micro-edge acutance using the noise-suppressed Stage-1 guide variance.
-        np.multiply(np.float32(0.0014), shadow_mult, out=tmp)
-        np.add(var_g1, tmp, out=tmp)
-        tmp += np.float32(1e-12)
-        np.divide(var_g1, tmp, out=var_g1)
-        var_g1 *= np.float32(0.50)
-        np.subtract(y, y1, out=tmp)
-        var_g1 *= tmp
-        y2 += var_g1  # y2 now holds y_nr
+        mottle_c = np.float32(0.00008 + 0.00018 * s_eff)
         luma_blend = np.float32(min(1.0, sl * 2.0))
-        y2 -= y
-        y2 *= luma_blend
-        y += y2
-        np.clip(y, np.float32(0.0), np.float32(1.0), out=y)
+        if wide:
+            for r0 in range(0, hh, bh):
+                r1 = min(hh, r0 + bh)
+                sms = shadow_mult[r0:r1]
+                vy2 = var_y2[r0:r1]
+                vg1 = var_g1[r0:r1]
+                ts = tmp[r0:r1]
+                y1s = y1[r0:r1]
+                y2s = y2[r0:r1]
+                ys = y[r0:r1]
+                np.multiply(mottle_c, sms, out=ts)
+                np.add(vy2, ts, out=ts)
+                ts += np.float32(1e-12)
+                np.divide(vy2, ts, out=vy2)
+                vy2 *= np.float32(0.90)
+                np.subtract(np.float32(1.0), vy2, out=vy2)
+                vy2 *= macro_keep
+                y2s -= y1s
+                vy2 *= y2s
+                np.add(y1s, vy2, out=y2s)
+                np.multiply(np.float32(0.0014), sms, out=ts)
+                np.add(vg1, ts, out=ts)
+                ts += np.float32(1e-12)
+                np.divide(vg1, ts, out=vg1)
+                vg1 *= np.float32(0.50)
+                np.subtract(ys, y1s, out=ts)
+                vg1 *= ts
+                y2s += vg1
+                y2s -= ys
+                y2s *= luma_blend
+                ys += y2s
+                np.clip(ys, np.float32(0.0), np.float32(1.0), out=ys)
+        else:
+            np.multiply(mottle_c, shadow_mult, out=tmp)
+            np.add(var_y2, tmp, out=tmp)
+            tmp += np.float32(1e-12)
+            np.divide(var_y2, tmp, out=var_y2)
+            var_y2 *= np.float32(0.90)
+            np.subtract(np.float32(1.0), var_y2, out=var_y2)
+            var_y2 *= macro_keep
+            y2 -= y1
+            var_y2 *= y2
+            np.add(y1, var_y2, out=y2)  # y2 now holds y_mottle
+            # Restore crisp micro-edge acutance using the noise-suppressed Stage-1 guide variance.
+            np.multiply(np.float32(0.0014), shadow_mult, out=tmp)
+            np.add(var_g1, tmp, out=tmp)
+            tmp += np.float32(1e-12)
+            np.divide(var_g1, tmp, out=var_g1)
+            var_g1 *= np.float32(0.50)
+            np.subtract(y, y1, out=tmp)
+            var_g1 *= tmp
+            y2 += var_g1  # y2 now holds y_nr
+            y2 -= y
+            y2 *= luma_blend
+            y += y2
+            np.clip(y, np.float32(0.0), np.float32(1.0), out=y)
 
     if detail.sharpening > 0:
         amount = np.float32((detail.sharpening / 100.0) * 2.85)
@@ -619,94 +847,210 @@ def _detail_patch(
         b5 = sc.get("dp_ygsq", shape, np.float32)
         _sep_conv_3(y, scratch=sc, out=b3)
         _sep_conv_5(b3, scratch=sc, out=b5)
-        high = sc.get("gf_mi", shape, np.float32)
-        np.subtract(y, b3, out=high)
-        high *= np.float32(0.62)
-        np.subtract(b3, b5, out=tmp)
-        tmp *= np.float32(0.38)
-        high += tmp
         core_t = 0.0030 + 0.0045 * float(detail.luminance_nr / 100.0)
         core_sq = np.float32(core_t * core_t)
-        high_sq = b5
-        np.multiply(high, high, out=high_sq)
-        np.add(high_sq, core_sq, out=tmp)
-        tmp += np.float32(1e-12)
-        np.multiply(high, high_sq, out=high)
-        high /= tmp
-
-        if detail.masking > 0:
-            gx = b5
-            if ww >= 2:
-                np.subtract(b3[:, 2:], b3[:, :-2], out=gx[:, 1:-1])
-                np.subtract(b3[:, 1], b3[:, 0], out=gx[:, 0])
-                np.subtract(b3[:, -1], b3[:, -2], out=gx[:, -1])
-            else:
-                gx.fill(np.float32(0.0))
-            gx *= np.float32(0.5)
-            gx *= gx
-            if hh >= 2:
-                np.subtract(b3[2:, :], b3[:-2, :], out=tmp[1:-1, :])
-                np.subtract(b3[1, :], b3[0, :], out=tmp[0, :])
-                np.subtract(b3[-1, :], b3[-2, :], out=tmp[-1, :])
-            else:
-                tmp.fill(np.float32(0.0))
-            tmp *= np.float32(0.5)
-            tmp *= tmp
-            gx += tmp
-            np.sqrt(gx, out=gx)
-            grad_mag = tmp
-            _sep_conv_3(gx, scratch=sc, out=grad_mag)
+        if wide:
+            edge_mask = None
+            if detail.masking > 0:
+                gx = sc.get("dp_vcr", shape, np.float32)
+                for r0 in range(0, hh, bh):
+                    r1 = min(hh, r0 + bh)
+                    n = r1 - r0
+                    gxs = gx[r0:r1]
+                    ts = t_blk[:n]
+                    b3s = b3[r0:r1]
+                    if ww >= 2:
+                        np.subtract(b3s[:, 2:], b3s[:, :-2], out=gxs[:, 1:-1])
+                        np.subtract(b3s[:, 1], b3s[:, 0], out=gxs[:, 0])
+                        np.subtract(b3s[:, -1], b3s[:, -2], out=gxs[:, -1])
+                    else:
+                        gxs.fill(np.float32(0.0))
+                    gxs *= np.float32(0.5)
+                    gxs *= gxs
+                    if hh >= 2:
+                        i_lo = max(1, r0)
+                        i_hi = min(hh - 1, r1)
+                        if i_lo < i_hi:
+                            np.subtract(
+                                b3[i_lo + 1 : i_hi + 1, :],
+                                b3[i_lo - 1 : i_hi - 1, :],
+                                out=ts[i_lo - r0 : i_hi - r0, :],
+                            )
+                        if r0 == 0:
+                            np.subtract(b3[1, :], b3[0, :], out=ts[0, :])
+                        if r1 == hh:
+                            np.subtract(b3[-1, :], b3[-2, :], out=ts[-1, :])
+                    else:
+                        ts.fill(np.float32(0.0))
+                    ts *= np.float32(0.5)
+                    ts *= ts
+                    gxs += ts
+                    np.sqrt(gxs, out=gxs)
+                grad_mag = sc.get("dp_mcr", shape, np.float32)
+                _sep_conv_3(gx, scratch=sc, out=grad_mag)
+                edge_mask = grad_mag
             m = float(detail.masking / 100.0)
             tau_m = np.float32(0.0020 + 0.017 * (m ** 1.35))
-            g2 = gx
-            np.multiply(grad_mag, grad_mag, out=g2)
             t2 = np.float32(float(tau_m) ** 2 + 1e-12)
-            np.add(g2, t2, out=tmp)
-            np.divide(g2, tmp, out=g2)
-            edge_mask = g2
+            pos_b = sc.get("dp_bpos", (bh, ww), np.bool_)
+            for r0 in range(0, hh, bh):
+                r1 = min(hh, r0 + bh)
+                n = r1 - r0
+                ys = y[r0:r1]
+                b3s = b3[r0:r1]
+                b5s = b5[r0:r1]
+                hi = t_r[:n]
+                ts = t_blk[:n]
+                hsq = t_g[:n]
+                lim = t_b[:n]
+                pm = pos_b[:n]
+                np.subtract(ys, b3s, out=hi)
+                hi *= np.float32(0.62)
+                np.subtract(b3s, b5s, out=ts)
+                ts *= np.float32(0.38)
+                hi += ts
+                np.multiply(hi, hi, out=hsq)
+                np.add(hsq, core_sq, out=ts)
+                ts += np.float32(1e-12)
+                np.multiply(hi, hsq, out=hi)
+                hi /= ts
+                lim.fill(np.float32(0.18))
+                np.greater_equal(hi, np.float32(0.0), out=pm)
+                np.copyto(lim, np.float32(0.14), where=pm)
+                np.abs(hi, out=ts)
+                ts /= lim
+                ts += np.float32(1.0)
+                hi /= ts
+                np.multiply(np.float32(4.2), ys, out=lim)
+                np.subtract(np.float32(1.0), ys, out=ts)
+                lim *= ts
+                lim += np.float32(0.25)
+                np.clip(lim, np.float32(0.25), np.float32(1.0), out=lim)
+                if edge_mask is not None:
+                    ems = edge_mask[r0:r1]
+                    np.multiply(ems, ems, out=hsq)
+                    np.add(hsq, t2, out=ts)
+                    np.divide(hsq, ts, out=hsq)
+                    np.multiply(amount, hsq, out=ts)
+                    ts *= hi
+                    ts *= lim
+                    ys += ts
+                else:
+                    np.multiply(amount, hi, out=ts)
+                    ts *= lim
+                    ys += ts
+                np.clip(ys, np.float32(0.0), np.float32(1.0), out=ys)
         else:
-            edge_mask = None
+            high = sc.get("gf_mi", shape, np.float32)
+            np.subtract(y, b3, out=high)
+            high *= np.float32(0.62)
+            np.subtract(b3, b5, out=tmp)
+            tmp *= np.float32(0.38)
+            high += tmp
+            high_sq = b5
+            np.multiply(high, high, out=high_sq)
+            np.add(high_sq, core_sq, out=tmp)
+            tmp += np.float32(1e-12)
+            np.multiply(high, high_sq, out=high)
+            high /= tmp
 
-        lim = b3
-        pos_mask = sc.get("dp_pos", shape, np.bool_)
-        lim.fill(np.float32(0.18))
-        np.greater_equal(high, np.float32(0.0), out=pos_mask)
-        np.copyto(lim, np.float32(0.14), where=pos_mask)
-        np.abs(high, out=tmp)
-        tmp /= lim
-        tmp += np.float32(1.0)
-        high /= tmp  # halo_limited
+            if detail.masking > 0:
+                gx = b5
+                if ww >= 2:
+                    np.subtract(b3[:, 2:], b3[:, :-2], out=gx[:, 1:-1])
+                    np.subtract(b3[:, 1], b3[:, 0], out=gx[:, 0])
+                    np.subtract(b3[:, -1], b3[:, -2], out=gx[:, -1])
+                else:
+                    gx.fill(np.float32(0.0))
+                gx *= np.float32(0.5)
+                gx *= gx
+                if hh >= 2:
+                    np.subtract(b3[2:, :], b3[:-2, :], out=tmp[1:-1, :])
+                    np.subtract(b3[1, :], b3[0, :], out=tmp[0, :])
+                    np.subtract(b3[-1, :], b3[-2, :], out=tmp[-1, :])
+                else:
+                    tmp.fill(np.float32(0.0))
+                tmp *= np.float32(0.5)
+                tmp *= tmp
+                gx += tmp
+                np.sqrt(gx, out=gx)
+                grad_mag = tmp
+                _sep_conv_3(gx, scratch=sc, out=grad_mag)
+                m = float(detail.masking / 100.0)
+                tau_m = np.float32(0.0020 + 0.017 * (m ** 1.35))
+                g2 = gx
+                np.multiply(grad_mag, grad_mag, out=g2)
+                t2 = np.float32(float(tau_m) ** 2 + 1e-12)
+                np.add(g2, t2, out=tmp)
+                np.divide(g2, tmp, out=g2)
+                edge_mask = g2
+            else:
+                edge_mask = None
 
-        end_guard = lim
-        np.multiply(np.float32(4.2), y, out=end_guard)
-        np.subtract(np.float32(1.0), y, out=tmp)
-        end_guard *= tmp
-        end_guard += np.float32(0.25)
-        np.clip(end_guard, np.float32(0.25), np.float32(1.0), out=end_guard)
+            lim = b3
+            pos_mask = sc.get("dp_pos", shape, np.bool_)
+            lim.fill(np.float32(0.18))
+            np.greater_equal(high, np.float32(0.0), out=pos_mask)
+            np.copyto(lim, np.float32(0.14), where=pos_mask)
+            np.abs(high, out=tmp)
+            tmp /= lim
+            tmp += np.float32(1.0)
+            high /= tmp  # halo_limited
 
-        if edge_mask is not None:
-            np.multiply(amount, edge_mask, out=tmp)
-            tmp *= high
-            tmp *= end_guard
-            y += tmp
-        else:
-            np.multiply(amount, high, out=tmp)
-            tmp *= end_guard
-            y += tmp
-        np.clip(y, np.float32(0.0), np.float32(1.0), out=y)
+            end_guard = lim
+            np.multiply(np.float32(4.2), y, out=end_guard)
+            np.subtract(np.float32(1.0), y, out=tmp)
+            end_guard *= tmp
+            end_guard += np.float32(0.25)
+            np.clip(end_guard, np.float32(0.25), np.float32(1.0), out=end_guard)
 
-    dst = np.empty_like(srgb, dtype=np.float32) if out is None else out
-    np.add(y, cr, out=dst[..., 0])
-    np.clip(dst[..., 0], np.float32(0.0), np.float32(1.0), out=dst[..., 0])
-    np.add(y, cb, out=dst[..., 2])
-    np.clip(dst[..., 2], np.float32(0.0), np.float32(1.0), out=dst[..., 2])
-    b_term = sc.get("dp_yg", shape, np.float32)
-    np.multiply(np.float32(0.2126), cr, out=tmp)
-    np.multiply(np.float32(0.0722), cb, out=b_term)
-    tmp += b_term
-    tmp /= np.float32(0.7152)
-    np.subtract(y, tmp, out=dst[..., 1])
-    np.clip(dst[..., 1], np.float32(0.0), np.float32(1.0), out=dst[..., 1])
+            if edge_mask is not None:
+                np.multiply(amount, edge_mask, out=tmp)
+                tmp *= high
+                tmp *= end_guard
+                y += tmp
+            else:
+                np.multiply(amount, high, out=tmp)
+                tmp *= end_guard
+                y += tmp
+            np.clip(y, np.float32(0.0), np.float32(1.0), out=y)
+
+    if wide:
+        for r0 in range(0, hh, bh):
+            r1 = min(hh, r0 + bh)
+            n = r1 - r0
+            ys = y[r0:r1]
+            crs = cr[r0:r1]
+            cbs = cb[r0:r1]
+            rs = t_r[:n]
+            gs = t_g[:n]
+            bs = t_b[:n]
+            ts = t_blk[:n]
+            np.add(ys, crs, out=rs)
+            np.clip(rs, np.float32(0.0), np.float32(1.0), out=rs)
+            np.add(ys, cbs, out=bs)
+            np.clip(bs, np.float32(0.0), np.float32(1.0), out=bs)
+            np.multiply(np.float32(0.2126), crs, out=ts)
+            np.multiply(np.float32(0.0722), cbs, out=gs)
+            ts += gs
+            ts /= np.float32(0.7152)
+            np.subtract(ys, ts, out=gs)
+            np.clip(gs, np.float32(0.0), np.float32(1.0), out=gs)
+            dst[r0:r1, :, 0] = rs
+            dst[r0:r1, :, 1] = gs
+            dst[r0:r1, :, 2] = bs
+    else:
+        np.add(y, cr, out=dst[..., 0])
+        np.clip(dst[..., 0], np.float32(0.0), np.float32(1.0), out=dst[..., 0])
+        np.add(y, cb, out=dst[..., 2])
+        np.clip(dst[..., 2], np.float32(0.0), np.float32(1.0), out=dst[..., 2])
+        b_term = sc.get("dp_yg", shape, np.float32)
+        np.multiply(np.float32(0.2126), cr, out=tmp)
+        np.multiply(np.float32(0.0722), cb, out=b_term)
+        tmp += b_term
+        tmp /= np.float32(0.7152)
+        np.subtract(y, tmp, out=dst[..., 1])
+        np.clip(dst[..., 1], np.float32(0.0), np.float32(1.0), out=dst[..., 1])
     return dst
 
 
@@ -719,13 +1063,51 @@ def apply_detail(
     *,
     cancel=None,
     scratch: Scratch | None = None,
+    workers: int | None = None,
 ) -> np.ndarray:
     """Process an encoded sRGB buffer in bounded 256-row halo strips; neutral is a no-op."""
+    resolved_workers = resolve_strip_workers(workers)
     if not detail.active or srgb.size == 0:
         return srgb
-    sc = Scratch() if scratch is None else scratch
+    if cancel is not None and cancel.is_set():
+        raise CancelledError()
     h, w = srgb.shape[:2]
     use_default = _detail_patch is _DEFAULT_DETAIL_PATCH
+    if (
+        use_default
+        and not in_strip_worker()
+        and resolved_workers > 1
+        and h > 256 + 2 * DETAIL_HALO_PX
+        and h * w >= _DETAIL_PARALLEL_MIN_PX
+    ):
+        if not srgb.flags.writeable:
+            raise ValueError("Detail input array must be writeable.")
+        offsets = list(range(0, h, 256))
+        dst = np.empty_like(srgb)
+        pool = ScratchPool()
+
+        def _run_parallel_strip(top: int) -> None:
+            if cancel is not None and cancel.is_set():
+                raise CancelledError()
+            bottom = min(h, top + 256)
+            pad_top = max(0, top - DETAIL_HALO_PX)
+            pad_bottom = min(h, bottom + DETAIL_HALO_PX)
+            patch_in = srgb[pad_top:pad_bottom]
+            sc_w = pool.for_thread()
+            patch_out = sc_w.get("det_out", patch_in.shape, np.float32)
+            filtered = _detail_patch(patch_in, detail, scratch=sc_w, out=patch_out)
+            dst[top:bottom] = filtered[top - pad_top : top - pad_top + (bottom - top)]
+
+        run_strip_tasks(
+            offsets,
+            _run_parallel_strip,
+            workers=resolved_workers,
+            cancel=cancel,
+        )
+        np.copyto(srgb, dst)
+        return srgb
+
+    sc = Scratch() if scratch is None else scratch
 
     def _run_patch_into(patch_src: np.ndarray, dst_slice: np.ndarray, out_top: int, out_rows: int) -> None:
         if use_default:

@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from concurrent.futures import CancelledError
 from dataclasses import dataclass, field, replace
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 import math
 from pathlib import Path
 import threading
@@ -24,6 +24,7 @@ from typing import Any, Callable, Literal, Sequence
 from .adjustments import render_photo
 from .agent_memory import PlaybookRAG, compact_conversation
 from .agent_runtime import (
+    MAX_HARD_TURN_LIMIT,
     AgentProgress,
     AgentRunResult,
     AgentRuntime,
@@ -42,6 +43,7 @@ from .preview import oriented_size
 from .project import read_project, snapshot_project, write_project
 from .safe_io import is_supported_raw_suffix
 from .state import StateStore
+from .telemetry import collect_path_literals, forbidden_trace_literals, sanitize_trace_value
 
 BatchCollisionPolicy = Literal["skip", "suffix"]
 BatchItemKind = Literal["raw", "project"]
@@ -57,12 +59,71 @@ BatchItemStatus = Literal[
     "budget_stopped",
 ]
 
+BATCH_ITEM_STATUSES: tuple[str, ...] = (
+    "pending",
+    "running",
+    "retouched",
+    "unchanged_verified",
+    "skipped",
+    "needs_review",
+    "failed",
+    "cancelled",
+    "budget_stopped",
+)
+
 DEFAULT_BATCH_AUTO_QUESTION = (
     "Perform a complete, natural, visually balanced retouch of this photograph. "
     "Verify your proposed edit with propose_and_preview_trial and return decision='stop' "
     "if the photo already looks well balanced."
 )
 DEFAULT_BATCH_OUTPUT_SUBDIR = "PhotoCoach_Export"
+
+
+def _batch_forbidden_literals(*objects: Any) -> tuple[str, ...]:
+    """Collect path, filename, and session identifiers to scrub from batch summaries."""
+    literals: set[str] = set()
+    for obj in objects:
+        if obj is None:
+            continue
+        if isinstance(obj, Path):
+            collect_path_literals(obj, literals, any_suffix=True, include_resolved=True)
+            continue
+        literals.update(forbidden_trace_literals(state=obj))
+    return tuple(sorted(literals, key=len, reverse=True))
+
+
+def sanitize_batch_text(text: Any, *, forbidden_literals: tuple[str, ...] = ()) -> str:
+    """Redact filesystem paths, RAW filenames, hashes, and credentials from batch text."""
+    if text is None:
+        return ""
+    # Collapse line breaks before redaction so newline-split paths or tokens still match.
+    single_line = " ".join(str(text).replace("\r", " ").replace("\n", " ").split())
+    cleaned = sanitize_trace_value(single_line, forbidden_literals=forbidden_literals)
+    if not isinstance(cleaned, str):
+        return ""
+    return " ".join(cleaned.split())[:500]
+
+
+def _sanitize_evidence_breakdown(
+    breakdown: dict[str, tuple[str, ...]] | None,
+    *,
+    forbidden_literals: tuple[str, ...] = (),
+) -> dict[str, tuple[str, ...]] | None:
+    if not isinstance(breakdown, dict):
+        return None
+    cleaned: dict[str, tuple[str, ...]] = {}
+    for key in ("verified", "inferred", "unverified"):
+        raw_vals = breakdown.get(key)
+        if not isinstance(raw_vals, (tuple, list)):
+            cleaned[key] = ()
+            continue
+        entries = tuple(
+            s
+            for item in raw_vals[:16]
+            if (s := sanitize_batch_text(item, forbidden_literals=forbidden_literals))
+        )
+        cleaned[key] = entries
+    return cleaned
 
 
 @dataclass(frozen=True)
@@ -97,6 +158,9 @@ class BatchConfig:
     def __post_init__(self) -> None:
         if self.export_format not in ("jpeg", "tiff"):
             raise ValueError("export_format must be 'jpeg' or 'tiff'.")
+        for bool_name in ("save_export", "save_project", "include_before"):
+            if type(getattr(self, bool_name)) is not bool:
+                raise ValueError(f"{bool_name} must be a boolean.")
         if not self.save_export and not self.save_project:
             raise ValueError("Enable at least one output artifact (export image or .photocoach project).")
         if self.collision_policy not in ("skip", "suffix"):
@@ -105,8 +169,51 @@ class BatchConfig:
             raise ValueError("turn_policy must be 'auto' or 'custom'.")
         if len(self.goal) > 2000:
             raise ValueError("Batch goal must be 2,000 characters or fewer.")
-        if not math.isfinite(self.per_photo_timeout_seconds) or not 15.0 <= self.per_photo_timeout_seconds <= 3600.0:
+        try:
+            timeout_val = (
+                None
+                if isinstance(self.per_photo_timeout_seconds, bool) or not isinstance(self.per_photo_timeout_seconds, (int, float))
+                else float(self.per_photo_timeout_seconds)
+            )
+        except (OverflowError, TypeError, ValueError):
+            timeout_val = None
+        if timeout_val is None or not math.isfinite(timeout_val) or not 15.0 <= timeout_val <= 3600.0:
             raise ValueError("per_photo_timeout_seconds must be between 15 and 3600.")
+        if self.custom_max_turns is not None:
+            if (
+                isinstance(self.custom_max_turns, bool)
+                or not isinstance(self.custom_max_turns, int)
+                or not 1 <= self.custom_max_turns <= MAX_HARD_TURN_LIMIT
+            ):
+                raise ValueError(f"custom_max_turns must be an integer between 1 and {MAX_HARD_TURN_LIMIT}.")
+        if self.custom_max_trials is not None:
+            if (
+                isinstance(self.custom_max_trials, bool)
+                or not isinstance(self.custom_max_trials, int)
+                or not 0 <= self.custom_max_trials <= 10
+            ):
+                raise ValueError("custom_max_trials must be an integer between 0 and 10.")
+        if self.cloud_max_calls is not None:
+            if (
+                isinstance(self.cloud_max_calls, bool)
+                or not isinstance(self.cloud_max_calls, int)
+                or self.cloud_max_calls < 1
+            ):
+                raise ValueError("cloud_max_calls must be a positive integer.")
+        for dec_name in ("cloud_max_usd", "cloud_reserve_usd", "input_usd_per_million", "output_usd_per_million"):
+            raw_val = getattr(self, dec_name)
+            if raw_val is None:
+                continue
+            if isinstance(raw_val, bool) or not isinstance(raw_val, (str, int, float, Decimal)):
+                raise ValueError(f"{dec_name} must be a finite dollar amount.")
+            try:
+                dec_val = Decimal(str(raw_val))
+            except (InvalidOperation, ValueError) as exc:
+                raise ValueError(f"{dec_name} must be a finite dollar amount.") from exc
+            if not dec_val.is_finite() or dec_val < 0 or (dec_name == "cloud_reserve_usd" and dec_val <= 0):
+                bound_msg = "positive" if dec_name == "cloud_reserve_usd" else "nonnegative"
+                raise ValueError(f"{dec_name} must be {bound_msg} and finite.")
+            object.__setattr__(self, dec_name, dec_val)
         object.__setattr__(self, "output_dir", Path(self.output_dir).expanduser())
 
 
@@ -144,6 +251,109 @@ class BatchRunSummary:
     @property
     def failed_or_review_count(self) -> int:
         return sum(1 for r in self.results if r.status in ("needs_review", "failed"))
+
+    @property
+    def stopped_count(self) -> int:
+        return sum(1 for r in self.results if r.status in ("budget_stopped", "cancelled"))
+
+
+def _safe_nonneg_int(value: Any) -> int:
+    if isinstance(value, bool):
+        return 0
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def _safe_opt_finite_float(value: Any, *, digits: int, floor: float | None = None) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(num):
+        return None
+    if floor is not None and num < floor:
+        num = floor
+    return round(num, digits)
+
+
+def summarize_batch_run(
+    summary: BatchRunSummary,
+    *,
+    forbidden_literals: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """Return a strictly JSON-safe, path-free, secret-redacted batch outcome summary."""
+    if not isinstance(summary, BatchRunSummary):
+        raise ValueError("summary must be a BatchRunSummary instance.")
+    all_lits = set(forbidden_literals)
+    for res in summary.results:
+        all_lits.update(_batch_forbidden_literals(res.source_path, res.export_path, res.project_path))
+    ordered_lits = tuple(sorted(all_lits, key=len, reverse=True))
+
+    counts = {
+        "all": len(summary.results),
+        "completed": 0,
+        "retouched": 0,
+        "unchanged_verified": 0,
+        "needs_review": 0,
+        "failed": 0,
+        "skipped": 0,
+        "stopped": 0,
+        "budget_stopped": 0,
+        "cancelled": 0,
+        "pending": 0,
+    }
+    items_out: list[dict[str, Any]] = []
+    for idx, res in enumerate(summary.results):
+        status = res.status if res.status in BATCH_ITEM_STATUSES else "failed"
+        if status in ("retouched", "unchanged_verified"):
+            counts["completed"] += 1
+            counts[status] += 1
+        elif status == "needs_review":
+            counts["needs_review"] += 1
+        elif status == "failed":
+            counts["failed"] += 1
+        elif status == "skipped":
+            counts["skipped"] += 1
+        elif status in ("budget_stopped", "cancelled"):
+            counts["stopped"] += 1
+            counts[status] += 1
+        else:
+            counts["pending"] += 1
+
+        clean_score = _safe_opt_finite_float(res.score, digits=2)
+        ev = res.evidence_breakdown if isinstance(res.evidence_breakdown, dict) else {}
+        ev_counts = {
+            k: len(ev.get(k)) if isinstance(ev.get(k), (tuple, list)) else 0
+            for k in ("verified", "inferred", "unverified")
+        }
+        items_out.append({
+            "index": idx,
+            "kind": res.kind if res.kind in ("raw", "project") else "raw",
+            "status": status,
+            "has_export": res.export_path is not None,
+            "has_project": res.project_path is not None,
+            "turns_used": _safe_nonneg_int(res.turns_used),
+            "trial_renders_used": _safe_nonneg_int(res.trial_renders_used),
+            "score": clean_score,
+            "summary": sanitize_batch_text(res.summary, forbidden_literals=ordered_lits),
+            "error": sanitize_batch_text(res.error, forbidden_literals=ordered_lits),
+            "evidence_counts": ev_counts,
+        })
+
+    elapsed = _safe_opt_finite_float(summary.elapsed_seconds, digits=3, floor=0.0)
+    return {
+        "schema_version": 1,
+        "total_items": len(summary.results),
+        "total_calls": _safe_nonneg_int(summary.total_calls),
+        "elapsed_seconds": 0.0 if elapsed is None else elapsed,
+        "aborted_reason": sanitize_batch_text(summary.aborted_reason, forbidden_literals=ordered_lits),
+        "counts": counts,
+        "items": items_out,
+    }
 
 
 def is_supported_batch_file(path: Path, *, include_projects: bool = True) -> BatchItemKind | None:
@@ -268,6 +478,8 @@ def _load_item_into_store(
     engine,
     config: BatchConfig,
     cancel: threading.Event,
+    *,
+    on_state: Callable[[Any], None] | None = None,
 ) -> tuple[StateStore, Any]:
     """Load a RAW or .photocoach item into an isolated StateStore without modifying source files."""
     if item.kind == "project":
@@ -275,6 +487,8 @@ def _load_item_into_store(
         state = store.current
         if state is None:
             raise ValueError("Project file has no active photo state.")
+        if on_state is not None:
+            on_state(state)
         photo, _ = engine.photo(state.source_path, state.raw_options)
         if photo.metadata["sha256"] != state.photo_id:
             raise RuntimeError("The source RAW file has changed since this project was saved.")
@@ -304,12 +518,15 @@ def _export_and_save_dual(
     project_path: Path | None,
     config: BatchConfig,
     cancel: threading.Event,
+    *,
+    decode_raw_fn: Callable[..., Any] | None = None,
 ) -> None:
     state = store.current
     assert state is not None
+    active_decode = decode_raw if decode_raw_fn is None else decode_raw_fn
     if export_path is not None:
         export_path.parent.mkdir(parents=True, exist_ok=True)
-        full_photo = decode_raw(state.source_path, state.raw_options, half_size=False, cancel=cancel)
+        full_photo = active_decode(state.source_path, state.raw_options, half_size=False, cancel=cancel)
         if full_photo.metadata["sha256"] != state.photo_id:
             raise RuntimeError("The source RAW file changed during export.")
         srgb = render_photo(full_photo.linear_rgb, state.values, cancel=cancel)
@@ -331,12 +548,14 @@ def process_single_batch_item(
     style_profile: dict[str, Any] | None = None,
     cancel: threading.Event | None = None,
     on_turn_progress: Callable[[int, int, str], None] | None = None,
+    decode_raw_fn: Callable[..., Any] | None = None,
 ) -> BatchItemResult:
     """Process one photo end-to-end: load -> adaptive verified AI retouch -> dual atomic save."""
     from .app import PreviewEngine
 
     started = time.monotonic()
     cancel = cancel if cancel is not None else threading.Event()
+    item_lits = _batch_forbidden_literals(item.source_path, config.output_dir)
     if cancel.is_set():
         return BatchItemResult(item.source_path, item.kind, "cancelled")
 
@@ -347,9 +566,10 @@ def process_single_batch_item(
             item.source_path,
             item.kind,
             "failed",
-            error=str(exc),
+            error=sanitize_batch_text(str(exc), forbidden_literals=item_lits),
             elapsed_seconds=round(time.monotonic() - started, 3),
         )
+    item_lits = _batch_forbidden_literals(item.source_path, config.output_dir, export_path, project_path)
     if should_skip:
         return BatchItemResult(
             item.source_path,
@@ -366,17 +586,23 @@ def process_single_batch_item(
             item.source_path,
             item.kind,
             "budget_stopped",
-            error=str(batch_budget.blocked_reason),
+            error=sanitize_batch_text(str(batch_budget.blocked_reason), forbidden_literals=item_lits),
             elapsed_seconds=round(time.monotonic() - started, 3),
         )
 
     local_engine = engine if engine is not None else PreviewEngine()
     local_engine.clear()
     local_engine.cancel = cancel
+    calls_before = int(batch_budget.attempts)
+    def _capture_loaded_state(loaded_state: Any) -> None:
+        nonlocal item_lits
+        item_lits = _batch_forbidden_literals(item.source_path, config.output_dir, export_path, project_path, loaded_state)
+
     try:
-        store, photo = _load_item_into_store(item, local_engine, config, cancel)
+        store, photo = _load_item_into_store(item, local_engine, config, cancel, on_state=_capture_loaded_state)
         state = store.current
         assert state is not None
+        item_lits = _batch_forbidden_literals(item.source_path, config.output_dir, export_path, project_path, state)
         before = store.before_last_edit()
         question = config.goal.strip() or DEFAULT_BATCH_AUTO_QUESTION
         request = local_engine.coach_request(state, before, store.project_events(), question)
@@ -402,7 +628,7 @@ def process_single_batch_item(
                 item.source_path,
                 item.kind,
                 "budget_stopped",
-                error=str(batch_budget.blocked_reason),
+                error=sanitize_batch_text(str(batch_budget.blocked_reason), forbidden_literals=item_lits),
                 elapsed_seconds=round(time.monotonic() - started, 3),
             )
 
@@ -453,6 +679,7 @@ def process_single_batch_item(
             item.source_path,
             item.kind,
             "cancelled",
+            turns_used=max(0, int(batch_budget.attempts) - calls_before),
             elapsed_seconds=round(time.monotonic() - started, 3),
         )
     except BudgetExceeded as exc:
@@ -460,22 +687,36 @@ def process_single_batch_item(
             item.source_path,
             item.kind,
             "budget_stopped",
-            error=str(exc),
+            turns_used=max(0, int(batch_budget.attempts) - calls_before),
+            error=sanitize_batch_text(str(exc), forbidden_literals=item_lits),
             elapsed_seconds=round(time.monotonic() - started, 3),
         )
     except ApiError as exc:
+        item_turns = max(0, int(batch_budget.attempts) - calls_before)
         if exc.code == "cancelled":
             return BatchItemResult(
                 item.source_path,
                 item.kind,
                 "cancelled",
+                turns_used=item_turns,
+                elapsed_seconds=round(time.monotonic() - started, 3),
+            )
+        if isinstance(exc.__cause__, BudgetExceeded):
+            reason_txt = str(exc.__cause__)
+            return BatchItemResult(
+                item.source_path,
+                item.kind,
+                "budget_stopped",
+                turns_used=item_turns,
+                error=sanitize_batch_text(reason_txt, forbidden_literals=item_lits),
                 elapsed_seconds=round(time.monotonic() - started, 3),
             )
         return BatchItemResult(
             item.source_path,
             item.kind,
             "failed",
-            error=str(exc),
+            turns_used=item_turns,
+            error=sanitize_batch_text(str(exc), forbidden_literals=item_lits),
             elapsed_seconds=round(time.monotonic() - started, 3),
         )
     except Exception as exc:
@@ -483,7 +724,8 @@ def process_single_batch_item(
             item.source_path,
             item.kind,
             "failed",
-            error=str(exc),
+            turns_used=max(0, int(batch_budget.attempts) - calls_before),
+            error=sanitize_batch_text(str(exc), forbidden_literals=item_lits),
             elapsed_seconds=round(time.monotonic() - started, 3),
         )
     finally:
@@ -493,16 +735,33 @@ def process_single_batch_item(
     plan = fb.agent_plan
     decision = plan.decision if plan is not None else "recommend"
     report = fb.agent_report
+    clean_evidence = _sanitize_evidence_breakdown(fb.evidence_breakdown, forbidden_literals=item_lits)
     best_cand = None
     if run_res.trial_ledger:
         valid_scores = [float(t["score"]["total"]) for t in run_res.trial_ledger if t.get("can_apply") and isinstance(t.get("score"), dict)]
         best_cand = max(valid_scores) if valid_scores else None
 
+    budget_aborted = any(s.node == "abort" and s.name == "budget_exhausted" for s in run_res.spans)
+    if budget_aborted:
+        reason_txt = run_res.aborted_reason or str(batch_budget.blocked_reason or "Batch budget limit reached.")
+        return BatchItemResult(
+            item.source_path,
+            item.kind,
+            "budget_stopped",
+            turns_used=run_res.turns_used,
+            trial_renders_used=run_res.trial_renders_used,
+            score=best_cand,
+            summary=sanitize_batch_text(fb.main_change or "", forbidden_literals=item_lits),
+            error=sanitize_batch_text(reason_txt, forbidden_literals=item_lits),
+            elapsed_seconds=round(time.monotonic() - started, 3),
+            evidence_breakdown=clean_evidence,
+        )
+
     # Anti-Overconfidence Batch Save Gate:
     # 1. Verified 'stop' (already balanced, no edits needed) -> save as unchanged_verified.
-    if decision == "stop" and not fb.actions:
+    if decision == "stop" and not fb.actions and not fb.action_notice and not run_res.aborted_reason:
         try:
-            _export_and_save_dual(store, export_path, project_path, config, cancel)
+            _export_and_save_dual(store, export_path, project_path, config, cancel, decode_raw_fn=decode_raw_fn)
         except CancelledError:
             return BatchItemResult(
                 item.source_path, item.kind, "cancelled",
@@ -513,7 +772,7 @@ def process_single_batch_item(
             return BatchItemResult(
                 item.source_path, item.kind, "failed",
                 turns_used=run_res.turns_used, trial_renders_used=run_res.trial_renders_used,
-                error=f"Save failed: {exc}",
+                error=sanitize_batch_text(f"Save failed: {exc}", forbidden_literals=item_lits),
                 elapsed_seconds=round(time.monotonic() - started, 3),
             )
         return BatchItemResult(
@@ -525,31 +784,42 @@ def process_single_batch_item(
             turns_used=run_res.turns_used,
             trial_renders_used=run_res.trial_renders_used,
             score=best_cand,
-            summary=fb.next_step_or_stop or "Verified balanced; saved unchanged.",
+            summary=sanitize_batch_text(
+                fb.next_step_or_stop or "Verified balanced; saved unchanged.",
+                forbidden_literals=item_lits,
+            ),
             elapsed_seconds=round(time.monotonic() - started, 3),
-            evidence_breakdown=fb.evidence_breakdown,
+            evidence_breakdown=clean_evidence,
         )
 
-    # 2. Verified recommendation -> require at least one live trial render inspected by the agent.
+    # 2. Verified recommendation -> require at least one live passing trial render and no mid-run abort.
+    has_passing_trial = (
+        any(bool(t.get("can_apply")) for t in run_res.trial_ledger)
+        if run_res.trial_ledger
+        else True
+    )
     verified_apply = (
         bool(fb.actions)
         and decision == "recommend"
         and not fb.action_notice
+        and not run_res.aborted_reason
         and run_res.trial_renders_used >= 1
+        and has_passing_trial
         and report is not None
         and bool(report.can_apply)
         and report.trial_preview is not None
     )
     if not verified_apply:
-        reason = fb.action_notice or (
-            "Agent did not verify the edit with propose_and_preview_trial during execution."
-            if run_res.trial_renders_used < 1 and bool(fb.actions) and decision == "recommend"
-            else (
-                "Proposal was blocked or not visually verified by a passing trial render."
-                if (report is None or not report.can_apply or report.trial_preview is None)
-                else f"Coach returned decision='{decision}' requiring manual review."
-            )
-        )
+        if fb.action_notice:
+            reason = fb.action_notice
+        elif run_res.aborted_reason:
+            reason = f"Run stopped before final verification: {run_res.aborted_reason}"
+        elif run_res.trial_renders_used < 1 and bool(fb.actions) and decision == "recommend":
+            reason = "Agent did not verify the edit with propose_and_preview_trial during execution."
+        elif report is None or not report.can_apply or report.trial_preview is None or not has_passing_trial:
+            reason = "Proposal was blocked or not visually verified by a passing trial render."
+        else:
+            reason = f"Coach returned decision='{decision}' requiring manual review."
         return BatchItemResult(
             item.source_path,
             item.kind,
@@ -557,15 +827,15 @@ def process_single_batch_item(
             turns_used=run_res.turns_used,
             trial_renders_used=run_res.trial_renders_used,
             score=best_cand,
-            summary=fb.main_change or "",
-            error=reason,
+            summary=sanitize_batch_text(fb.main_change or "", forbidden_literals=item_lits),
+            error=sanitize_batch_text(reason, forbidden_literals=item_lits),
             elapsed_seconds=round(time.monotonic() - started, 3),
-            evidence_breakdown=fb.evidence_breakdown,
+            evidence_breakdown=clean_evidence,
         )
 
     try:
         _apply_verified_action_to_store(store, fb.actions[0])
-        _export_and_save_dual(store, export_path, project_path, config, cancel)
+        _export_and_save_dual(store, export_path, project_path, config, cancel, decode_raw_fn=decode_raw_fn)
     except CancelledError:
         return BatchItemResult(
             item.source_path, item.kind, "cancelled",
@@ -576,7 +846,7 @@ def process_single_batch_item(
         return BatchItemResult(
             item.source_path, item.kind, "failed",
             turns_used=run_res.turns_used, trial_renders_used=run_res.trial_renders_used,
-            error=f"Apply/save failed: {exc}",
+            error=sanitize_batch_text(f"Apply/save failed: {exc}", forbidden_literals=item_lits),
             elapsed_seconds=round(time.monotonic() - started, 3),
         )
     return BatchItemResult(
@@ -588,9 +858,9 @@ def process_single_batch_item(
         turns_used=run_res.turns_used,
         trial_renders_used=run_res.trial_renders_used,
         score=best_cand,
-        summary=fb.actions[0].label or fb.main_change,
+        summary=sanitize_batch_text(fb.actions[0].label or fb.main_change, forbidden_literals=item_lits),
         elapsed_seconds=round(time.monotonic() - started, 3),
-        evidence_breakdown=fb.evidence_breakdown,
+        evidence_breakdown=clean_evidence,
     )
 
 
@@ -640,11 +910,16 @@ class BatchRetouchRunner:
         on_item_done: Callable[[int, BatchItemResult], None] | None = None,
         on_turn_progress: Callable[[int, int, int, str], None] | None = None,
         engine_factory: Callable[[], Any] | None = None,
+        decode_raw_fn: Callable[..., Any] | None = None,
     ) -> BatchRunSummary:
         started = time.monotonic()
         results: list[BatchItemResult] = []
         aborted_reason = ""
         engine = engine_factory() if engine_factory is not None else None
+        runner_lits = _batch_forbidden_literals(
+            self.config.output_dir,
+            *(item.source_path for item in self.items),
+        )
         for idx, item in enumerate(self.items):
             while not self._unpaused.is_set():
                 if self.cancel_event.is_set():
@@ -658,7 +933,10 @@ class BatchRetouchRunner:
                     on_item_done(idx, res)
                 continue
             if self.budget.blocked_reason is not None:
-                aborted_reason = str(self.budget.blocked_reason)
+                aborted_reason = sanitize_batch_text(
+                    str(self.budget.blocked_reason),
+                    forbidden_literals=runner_lits,
+                )
                 res = BatchItemResult(item.source_path, item.kind, "budget_stopped", error=aborted_reason)
                 results.append(res)
                 if on_item_done is not None:
@@ -681,12 +959,16 @@ class BatchRetouchRunner:
                     if on_turn_progress is not None
                     else None
                 ),
+                decode_raw_fn=decode_raw_fn,
             )
             results.append(res)
             if on_item_done is not None:
                 on_item_done(idx, res)
             if res.status == "budget_stopped":
-                aborted_reason = res.error or "Batch budget limit reached."
+                aborted_reason = sanitize_batch_text(
+                    res.error or "Batch budget limit reached.",
+                    forbidden_literals=runner_lits,
+                )
             elif res.status == "cancelled":
                 aborted_reason = "cancelled"
         return BatchRunSummary(

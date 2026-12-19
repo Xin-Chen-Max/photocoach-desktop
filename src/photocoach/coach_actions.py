@@ -1271,7 +1271,11 @@ def resolve_actions(items, baseline, size=None):
                 )
             )
         elif op == "set_curve" and set(item) == {"operation", "points"}:
-            name, value = "rgb_curve", validate_curve(item["points"])
+            try:
+                validated_pts = validate_curve(item["points"])
+            except ValueError as exc:
+                raise CoachActionValueError(idx, "invalid_curve", str(exc), field="points") from exc
+            name, value = "rgb_curve", validated_pts
             control = name
             label = f"RGB curve → {value}"
             action_items.append(
@@ -2192,6 +2196,7 @@ _STEER_ROOT_NAMES: dict[str, tuple[str, str]] = {
     "detail": ("Detail", "细节"),
     "base_rendering": ("Base rendering", "基础显影"),
     "spots": ("Spot removal", "污点修复"),
+    "erased_to_baseline": ("erased look to baseline", "效果回退清零"),
 }
 
 

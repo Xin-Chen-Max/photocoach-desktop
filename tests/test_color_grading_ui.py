@@ -82,12 +82,12 @@ def test_color_grading_ui_initial_passive_zone_switch_and_enable_guard(window):
     assert set(cg.zone_buttons) == set(WHEEL_NAMES)
     assert set(cg.zone_swatches) == set(WHEEL_NAMES)
 
-    # Neutral readouts stay muted gray while non-neutral readouts highlight in accent blue.
-    assert "#9a9a9a" in cg.labels["hue"].value.styleSheet()
-    assert "#9a9a9a" in cg.labels["saturation"].value.styleSheet()
-    assert "#9a9a9a" in cg.labels["luminance"].value.styleSheet()
-    assert "#9a9a9a" in cg.labels["blend"].value.styleSheet()
-    assert "#9a9a9a" in cg.labels["balance"].value.styleSheet()
+    # Neutral readouts stay crisp neutral gray while non-neutral readouts highlight in accent blue.
+    assert "#cfd4da" in cg.labels["hue"].value.styleSheet()
+    assert "#cfd4da" in cg.labels["saturation"].value.styleSheet()
+    assert "#cfd4da" in cg.labels["luminance"].value.styleSheet()
+    assert "#cfd4da" in cg.labels["blend"].value.styleSheet()
+    assert "#cfd4da" in cg.labels["balance"].value.styleSheet()
 
     before_state = window.store.current
     before_events = list(window.store.events)
@@ -140,8 +140,8 @@ def test_color_grading_drag_single_undo_baseline_return_swatches_and_resets(wind
     assert (window.preview.center, window.preview.zoom) == pose
     assert len(window.store.undo_stack) == 2
     assert window.store.current.color_grading.shadows == ColorWheel(210.0, 0.45, 0.0)
-    assert "#9fc6ff" in cg.labels["hue"].value.styleSheet()
-    assert "#9fc6ff" in cg.labels["saturation"].value.styleSheet()
+    assert "#a8d1ff" in cg.labels["hue"].value.styleSheet()
+    assert "#a8d1ff" in cg.labels["saturation"].value.styleSheet()
     assert "rgb(" in cg.zone_swatches["shadows"].styleSheet()
     assert "#383838" in cg.zone_swatches["highlights"].styleSheet()
 
@@ -163,8 +163,8 @@ def test_color_grading_drag_single_undo_baseline_return_swatches_and_resets(wind
     cg.sliders["balance"].setValue(20)
     cg.sliders["balance"].sliderReleased.emit()
     assert len(window.store.undo_stack) == 7
-    assert "#9fc6ff" in cg.labels["blend"].value.styleSheet()
-    assert "#9fc6ff" in cg.labels["balance"].value.styleSheet()
+    assert "#a8d1ff" in cg.labels["blend"].value.styleSheet()
+    assert "#a8d1ff" in cg.labels["balance"].value.styleSheet()
 
     # Reset zone clears only active zone (highlights), keeping shadows + blend + balance.
     cg.reset_zone.click()

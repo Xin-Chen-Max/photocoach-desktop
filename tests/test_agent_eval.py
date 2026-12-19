@@ -1,4 +1,4 @@
-"""Tests for PhotoCoach telemetry, OTel fallback, and 76-scenario v1 vs v2 evaluation harness."""
+"""Tests for PhotoCoach telemetry, OTel fallback, and 96-scenario v1 vs v2 evaluation harness."""
 from __future__ import annotations
 
 import http.client
@@ -54,7 +54,7 @@ def test_trace_store_sanitizes_rotates_and_otel_falls_back(tmp_path):
 
 
 def test_trace_store_hardened_sanitization_diagnostics_and_fake_otel(tmp_path, monkeypatch):
-    secret_path = Path(r"C:\Users\Sample User\Private Shoot\7C204108.ARW")
+    secret_path = Path(r"C:\Users\ExampleUser\Private Shoot\7C204108.ARW")
     secret_hash = "0123456789abcdef" * 4
     state = SimpleNamespace(source_path=secret_path, photo_id=secret_hash, session_id="sess-secret-99")
     request = SimpleNamespace(photo_id=secret_hash, session_id="sess-secret-99", request_id="run-uuid-42")
@@ -67,19 +67,19 @@ def test_trace_store_hardened_sanitization_diagnostics_and_fake_otel(tmp_path, m
 
     # Blocking-fix adversarial edge cases: spaced path tails, punctuation-terminated RAW names, quoted secrets, Auth Basic, comma Bearer
     spaced_samples = sanitize_trace_value({
-        "win_spaced": r"Read C:\Users\Sample User\Private Shoot\My Photo.jpg ok",
+        "win_spaced": r"Read C:\Users\ExampleUser\Private Shoot\My Photo.jpg ok",
         "posix_spaced": "/Users/Alice Smith/My Raw/My Shot.jpg ok",
-        "quoted_dir": r'Folder "C:\Users\Sample User" opened',
-        "ancestor": r"In C:\Users\Sample User here",
+        "quoted_dir": r'Folder "C:\Users\ExampleUser" opened',
+        "ancestor": r"In C:\Users\ExampleUser here",
         "punct_raw": "Error reading 7C204108.ARW.",
         "quoted_kv": 'api_key="hunter2secret" password=\'my secret\'',
         "auth_basic": "Authorization: Basic dXNlcjpwYXNz",
         "comma_bearer": "Bearer eyJhbGciOiJIUzI1NiJ9, ok",
     }, forbidden_literals=lits)
-    assert "Sample User" not in spaced_samples["win_spaced"] and "Photo.jpg" not in spaced_samples["win_spaced"]
+    assert "ExampleUser" not in spaced_samples["win_spaced"] and "Photo.jpg" not in spaced_samples["win_spaced"]
     assert "Alice Smith" not in spaced_samples["posix_spaced"] and "Shot.jpg" not in spaced_samples["posix_spaced"]
-    assert "Sample User" not in spaced_samples["quoted_dir"]
-    assert "Sample User" not in spaced_samples["ancestor"]
+    assert "ExampleUser" not in spaced_samples["quoted_dir"]
+    assert "ExampleUser" not in spaced_samples["ancestor"]
     assert "7C204108.ARW" not in spaced_samples["punct_raw"] and spaced_samples["punct_raw"].endswith(".")
     assert "hunter2secret" not in spaced_samples["quoted_kv"] and "my secret" not in spaced_samples["quoted_kv"]
     assert "dXNlcjpwYXNz" not in spaced_samples["auth_basic"]
@@ -127,7 +127,7 @@ def test_trace_store_hardened_sanitization_diagnostics_and_fake_otel(tmp_path, m
     assert saved is not None
     raw_text = saved.read_text(encoding="utf-8")
     for forbidden in (
-        "Sample User", "Private Shoot", "7C204108.ARW", "DSC_0001.NEF", "shot.photocoach",
+        "ExampleUser", "Private Shoot", "7C204108.ARW", "DSC_0001.NEF", "shot.photocoach",
         "clip.dng", "bare_frame.CR3", "fileserver", "Alice Smith", secret_hash,
         "sess-secret-99", "sk-secret", "sk-abcdef", "AIzaSyDummy", "eyJhbGciOiJIUzI1NiJ9",
         "secretQueryKey99", "tok_abc_123", "leakSecretValue123", "raw-secret-val",
@@ -202,7 +202,7 @@ def test_trace_store_hardened_sanitization_diagnostics_and_fake_otel(tmp_path, m
             "compaction_summary": {"turns_compacted": 1, "total_tokens_saved": 320, "total_images_evicted": 2},
             "ollama_summary": {"max_num_ctx": 16384, "thinking_turns": 1, "total_eval_ms": 120.0},
         },
-        "aborted_reason": r"Failed on C:\Users\Sample User\secret.ARW with sk-secret1234567890",
+        "aborted_reason": r"Failed on C:\Users\ExampleUser\secret.ARW with sk-secret1234567890",
     }), encoding="utf-8")
     (store.directory / "trace-99998-corrupt.json").write_text("{not valid json", encoding="utf-8")
     (store.directory / "trace-99997-oversized.json").write_bytes(b"x" * (store.max_total_bytes + 128))
@@ -218,7 +218,7 @@ def test_trace_store_hardened_sanitization_diagnostics_and_fake_otel(tmp_path, m
     html_en = format_run_diagnostics_html(recent_diag, zh=False)
     html_zh = format_run_diagnostics_html(recent_diag, zh=True)
     for rendered in (txt_en, txt_zh, html_en, html_zh):
-        for forbidden_tok in ("Sample User", "secret.ARW", "sk-secret", "HOSTILE_THINKING_LEAK", "HOSTILE_REASONING_LEAK", "NESTED_THINKING_LEAK"):
+        for forbidden_tok in ("ExampleUser", "secret.ARW", "sk-secret", "HOSTILE_THINKING_LEAK", "HOSTILE_REASONING_LEAK", "NESTED_THINKING_LEAK"):
             assert forbidden_tok not in rendered
         assert "qwen3.6:27b" in rendered
     assert "<script>" not in html_en and "&lt;script&gt;" in html_en
@@ -249,7 +249,7 @@ def test_trace_store_hardened_sanitization_diagnostics_and_fake_otel(tmp_path, m
             "compaction": {"tokens_saved": 242, "images_evicted": 1},
             "ollama": {"num_ctx": 24576, "done_reason": "tool_calls", "thinking_present": True, "eval_duration_ms": 120.0},
         }),
-        TraceSpan(1, "tool_call", r"C:\Users\Sample User\bad_tool.ARW", 5.0, 1.0, "blocked"),
+        TraceSpan(1, "tool_call", r"C:\Users\ExampleUser\bad_tool.ARW", 5.0, 1.0, "blocked"),
     )
     assert export_otel_spans(
         "run-otel", spans,
@@ -261,7 +261,7 @@ def test_trace_store_hardened_sanitization_diagnostics_and_fake_otel(tmp_path, m
     assert span_attrs["llm.protocol"] == "ollama"
     assert span_attrs["ollama.num_ctx"] == 24576 and span_attrs["ollama.thinking_present"] is True
     assert span_attrs["compaction.tokens_saved"] == 242 and span_attrs["compaction.images_evicted"] == 1
-    assert "Sample User" not in recorded_spans[2][0]
+    assert "ExampleUser" not in recorded_spans[2][0]
 
 
 def test_trace_diagnostics_hardening_edges(tmp_path):
@@ -533,7 +533,7 @@ def test_telemetry_clipping_grounding_sanitization_formatting_and_otel(monkeypat
 
 
 def test_eval_benchmark_v2_beats_v1_and_writes_artifacts(tmp_path, monkeypatch):
-    assert len(EVAL_SCENARIOS) == 76
+    assert len(EVAL_SCENARIOS) == 96
     expected_categories = {
         "underexposure", "highlights", "color_cast", "abstention",
         "detail_gate", "self_repair", "memory_masks", "safety_fault",
@@ -541,7 +541,8 @@ def test_eval_benchmark_v2_beats_v1_and_writes_artifacts(tmp_path, monkeypatch):
         "advisory_restraint", "mcp_session", "preset_guidance", "trial_ledger",
         "roi_pointing", "vlm_fault_recovery", "inventory_introspection",
         "candidate_steering", "trajectory_style_guard", "context_budget",
-        "channel_clipping_grounding",
+        "channel_clipping_grounding", "curve_tonal_grounding", "shadow_crush_grounding",
+        "color_balance_grounding", "local_mask_stack_grounding", "batch_retouch_gate",
     }
     assert {s.category for s in EVAL_SCENARIOS} == expected_categories
 
@@ -558,7 +559,7 @@ def test_eval_benchmark_v2_beats_v1_and_writes_artifacts(tmp_path, monkeypatch):
     monkeypatch.setattr(creds.WindowsCredentialStore, "read", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("No credential reads")))
 
     report = write_eval_report(tmp_path)
-    assert report["scenario_count"] == 76 and report["category_count"] == 24
+    assert report["scenario_count"] == 96 and report["category_count"] == 29
     v1 = report["v1_baseline"]
     v2 = report["v2_industrial_agent"]
     assert v2["scenario_pass_rate"] > v1["scenario_pass_rate"]
@@ -584,11 +585,16 @@ def test_eval_benchmark_v2_beats_v1_and_writes_artifacts(tmp_path, monkeypatch):
     assert v2["trajectory_style_guard_rate"] == 1.0 and v1["trajectory_style_guard_rate"] == 0.2
     assert v2["context_budget_replay_rate"] == 1.0 and v1["context_budget_replay_rate"] == 0.0
     assert v2["channel_clipping_grounding_rate"] == 1.0 and v1["channel_clipping_grounding_rate"] == 0.0
+    assert v2["curve_tonal_grounding_rate"] == 1.0 and v1["curve_tonal_grounding_rate"] == 0.25
+    assert v2["shadow_crush_grounding_rate"] == 1.0 and v1["shadow_crush_grounding_rate"] == 0.25
+    assert v2["color_balance_grounding_rate"] == 1.0 and v1["color_balance_grounding_rate"] == 0.25
+    assert v2["local_mask_stack_grounding_rate"] == 1.0 and v1["local_mask_stack_grounding_rate"] == 0.25
+    assert v2["batch_retouch_gate_rate"] == 1.0 and v1["batch_retouch_gate_rate"] == 0.0
     assert set(v2["category_summary"]) == expected_categories
     assert all(row["pass_rate"] == 1.0 for row in v2["category_summary"].values())
     assert (tmp_path / "benchmark.json").is_file() and (tmp_path / "benchmark.md").is_file()
     md = (tmp_path / "benchmark.md").read_text(encoding="utf-8")
-    assert "76 deterministic scenarios across 24 categories" in md
+    assert "96 deterministic scenarios across 29 categories" in md
     assert "| `advisory_restraint` | 4 | 0/4 | 4/4 | +4 |" in md
     assert "| `mcp_session` | 2 | 0/2 | 2/2 | +2 |" in md
     assert "| `preset_guidance` | 3 | 0/3 | 3/3 | +3 |" in md
@@ -600,6 +606,11 @@ def test_eval_benchmark_v2_beats_v1_and_writes_artifacts(tmp_path, monkeypatch):
     assert "| `trajectory_style_guard` | 5 | 1/5 | 5/5 | +4 |" in md
     assert "| `context_budget` | 3 | 0/3 | 3/3 | +3 |" in md
     assert "| `channel_clipping_grounding` | 3 | 0/3 | 3/3 | +3 |" in md
+    assert "| `curve_tonal_grounding` | 4 | 1/4 | 4/4 | +3 |" in md
+    assert "| `shadow_crush_grounding` | 4 | 1/4 | 4/4 | +3 |" in md
+    assert "| `color_balance_grounding` | 4 | 1/4 | 4/4 | +3 |" in md
+    assert "| `local_mask_stack_grounding` | 4 | 1/4 | 4/4 | +3 |" in md
+    assert "| `batch_retouch_gate` | 4 | 0/4 | 4/4 | +4 |" in md
 
 
 def test_eval_cli_script_and_mock_follow_up_verdict_alignment(tmp_path):
@@ -612,7 +623,7 @@ def test_eval_cli_script_and_mock_follow_up_verdict_alignment(tmp_path):
         errors="replace",
     )
     assert proc.returncode == 0, proc.stderr
-    assert "76 deterministic scenarios across 24 categories" in proc.stdout
+    assert "96 deterministic scenarios across 29 categories" in proc.stdout
     assert (out_dir / "benchmark.json").is_file() and (out_dir / "benchmark.md").is_file()
 
     # Check trajectory_guard telemetry idempotency, path sanitization, and EN/ZH formatting
@@ -875,3 +886,1128 @@ def test_mainwindow_multi_turn_agent_loop_end_to_end(tmp_path, monkeypatch):
         window.close()
         window.deleteLater()
         qt_app.processEvents()
+
+
+def test_telemetry_curve_grounding_sanitization_formatting_and_otel(monkeypatch):
+    import json
+    import sys
+    import types
+    from dataclasses import dataclass, field
+    from photocoach.telemetry import (
+        export_otel_spans,
+        format_run_diagnostics_html,
+        format_run_diagnostics_text,
+        summarize_trace_diagnostics,
+    )
+
+    hostile = {
+        "run_id": "r39-crv-test",
+        "protocol": "gemini",
+        "model": "gemini-3.8-flash",
+        "turns_used": 3,
+        "decision": "recommend",
+        "can_apply": True,
+        "diagnostics": {
+            "per_turn": [{"turn": 1, "status": "final"}],
+            "curve_grounding": {
+                "baseline_status": "identity",
+                "baseline_black_point_y": -0.5,
+                "baseline_midtone_max_slope": 25000.0,
+                "curve_trials": 2,
+                "guard_triggered_trials": 1,
+                "non_monotonic_trials": 0,
+                "washed_black_trials": True,  # invalid bool -> ignored/dropped
+                "crushed_shadow_trials": 0,
+                "steep_midtone_trials": 0,
+                "matte_intent_trials": 0,
+                "final_curve_status": "clean",
+                "final_black_point_y": 0.0,
+                "final_midtone_max_slope": 1.35,
+                "injected_path": r"C:\secret\crv_01.ARW",
+            },
+        },
+    }
+    s1 = summarize_trace_diagnostics(hostile)
+    s2 = summarize_trace_diagnostics(s1)
+    assert s1 == s2
+    cg = s1["curve_grounding"]
+    assert cg["baseline_black_point_y"] == 0.0
+    assert cg["baseline_midtone_max_slope"] == 10000.0
+    assert "washed_black_trials" not in cg
+    assert "injected_path" not in cg and "crv_01" not in json.dumps(s1)
+
+    en_txt = format_run_diagnostics_text([s1], zh=False)
+    zh_txt = format_run_diagnostics_text([s1], zh=True)
+    en_html = format_run_diagnostics_html([s1], zh=False)
+    assert "Curve grounding:" in en_txt
+    assert "曲线影调核验：" in zh_txt
+    assert "#9fc6ff" in en_html and "Curve grounding:" in en_html
+
+    # Zero-noise omission when no curve trials occurred and baseline was identity
+    idle = json.loads(json.dumps(s1))
+    idle["curve_grounding"]["curve_trials"] = 0
+    idle["curve_grounding"]["guard_triggered_trials"] = 0
+    idle["curve_grounding"]["final_curve_status"] = "identity"
+    assert "Curve grounding:" not in format_run_diagnostics_text([idle], zh=False)
+    assert "曲线影调核验：" not in format_run_diagnostics_text([idle], zh=True)
+
+    recorded_spans = []
+
+    class _FakeSpanCtx:
+        def __init__(self, name, attributes=None):
+            recorded_spans.append((name, dict(attributes or {})))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+    class _FakeTracer:
+        def start_as_current_span(self, name, attributes=None):
+            return _FakeSpanCtx(name, attributes)
+
+    fake_trace_mod = types.SimpleNamespace(get_tracer=lambda _name: _FakeTracer())
+    fake_otel_pkg = types.SimpleNamespace(trace=fake_trace_mod)
+    monkeypatch.setitem(sys.modules, "opentelemetry", fake_otel_pkg)
+    monkeypatch.setitem(sys.modules, "opentelemetry.trace", fake_trace_mod)
+
+    @dataclass
+    class _Span:
+        node: str
+        name: str
+        status: str = "ok"
+        duration_ms: float = 12.5
+        input_tokens: int | None = 100
+        output_tokens: int | None = 40
+        detail: dict = field(default_factory=dict)
+
+    exported = export_otel_spans(
+        "r39-crv-otel",
+        (
+            _Span(node="observe", name="obs", detail={"curve_status": "identity"}),
+            _Span(
+                node="finalize",
+                name="fin",
+                detail={
+                    "curve_baseline_status": "identity",
+                    "final_curve_status": "clean",
+                    "curve_trials": 2,
+                    "curve_guard_triggered_trials": 1,
+                },
+            ),
+        ),
+    )
+    assert exported is True
+    by_name = dict(recorded_spans)
+    assert by_name["photocoach.agent.observe.obs"]["curve.status"] == "identity"
+    assert by_name["photocoach.agent.finalize.fin"]["curve.final_status"] == "clean"
+    assert by_name["photocoach.agent.finalize.fin"]["curve.trials"] == 2
+    assert by_name["photocoach.agent.finalize.fin"]["curve.guard_triggered_trials"] == 1
+
+
+def test_telemetry_candidate_refinement_and_backtrack_sanitization_formatting_and_otel(monkeypatch):
+    import ast
+    import json
+    from pathlib import Path
+    import sys
+    import types
+    from dataclasses import dataclass, field
+    import photocoach.agent_runtime as ar
+    from photocoach.coach_actions import CANDIDATE_STEER_LABELS, CANDIDATE_STEER_ORDER, _STEER_ROOT_NAMES
+    import photocoach.telemetry as tel
+
+    # 1. Headless isolation & contract sync with coach_actions / agent_runtime
+    for mod_name in ("telemetry.py", "agent_runtime.py"):
+        src_path = Path(__file__).resolve().parents[1] / "src" / "photocoach" / mod_name
+        tree = ast.parse(src_path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                assert all(not a.name.startswith("PySide6") for a in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                assert not (node.module or "").startswith("PySide6")
+
+    assert tel._VALID_STEER_IDS == frozenset(CANDIDATE_STEER_ORDER)
+    assert tel._STEER_LABELS_EN_ZH == CANDIDATE_STEER_LABELS
+    assert tel._STEER_ROOT_NAMES_EN_ZH == _STEER_ROOT_NAMES
+    assert tel._VALID_BACKTRACK_REASONS == ar._VALID_BACKTRACK_REASONS
+
+    # 2. Hostile sanitization, clamping & idempotence
+    hostile = {
+        "run_id": "r41-diag-hostile",
+        "protocol": "ollama",
+        "model": "qwen3.6:27b",
+        "turns_used": 3,
+        "decision": "recommend",
+        "can_apply": True,
+        "diagnostics": {
+            "per_turn": [{"turn": 1, "status": "final"}],
+            "candidate_refinement": {
+                "steer_id": "protect_highlights",
+                "trial_index": 2,
+                "selected_subset_only": True,
+                "has_proposal": True,
+                "within_scope": True,
+                "changed": [
+                    "highlights",
+                    "local_gradients.feather",
+                    "\x00",
+                    "raw_internal_key",
+                    "style drift",
+                    "[redacted-path]",
+                    123,
+                    "",
+                ] + ["whites" for _ in range(12)],
+                "out_of_scope": [],
+                "magnitude_violations": [],
+                "secret_path": r"C:\Private\r41_secret.ARW",
+            },
+            "backtracked_trial": {
+                "from_trial_index": 3,
+                "to_trial_index": 1,
+                "from_score": 142.34,
+                "to_score": 91.26,
+                "reason": "final_score_regressed",
+                "extra_leak": "sk-secret1234567890",
+            },
+        },
+    }
+    s1 = tel.summarize_trace_diagnostics(hostile)
+    s2 = tel.summarize_trace_diagnostics(s1)
+    assert s1 == s2
+    blob = json.dumps(s1)
+    assert "r41_secret" not in blob and "sk-secret" not in blob
+    cr = s1["candidate_refinement"]
+    bt = s1["backtracked_trial"]
+    assert cr["steer_id"] == "protect_highlights" and cr["trial_index"] == 2 and cr["selected_subset_only"] is True
+    assert len(cr["changed"]) <= 8 and 123 not in cr["changed"]
+    assert all(tok not in cr["changed"] for tok in ("\x00", " ", "raw_internal_key", "style drift", "[redacted-path]"))
+    assert "secret_path" not in cr
+    assert bt == {
+        "to_trial_index": 1,
+        "from_trial_index": 3,
+        "from_score": 100.0,
+        "to_score": 91.3,
+        "reason": "final_score_regressed",
+    }
+
+    # Contradictory within_scope=True alongside has_proposal=False or violations is normalized safely
+    contradict = json.loads(json.dumps(hostile))
+    contradict["diagnostics"]["candidate_refinement"].update({
+        "has_proposal": True,
+        "within_scope": True,
+        "out_of_scope": ["saturation"],
+    })
+    s_contra = tel.summarize_trace_diagnostics(contradict)
+    assert s_contra["candidate_refinement"]["within_scope"] is False
+    assert tel.summarize_trace_diagnostics(s_contra) == s_contra
+    assert tel._friendly_steer_token("unknown_future_key", False) == "other control"
+    assert tel._friendly_steer_token("unknown_future_key", True) == "其他参数"
+
+    # Invalid/bogus candidate_refinement or backtracked_trial drop cleanly to None
+    invalid = json.loads(json.dumps(hostile))
+    invalid["diagnostics"]["candidate_refinement"]["steer_id"] = "bogus_steer"
+    invalid["diagnostics"]["backtracked_trial"]["to_trial_index"] = True
+    s_inv = tel.summarize_trace_diagnostics(invalid)
+    assert s_inv["candidate_refinement"] is None
+    assert s_inv["backtracked_trial"] is None
+
+    # Same-index from==to drops redundant from_trial_index; invalid reason falls back safely
+    same_idx = json.loads(json.dumps(hostile))
+    same_idx["diagnostics"]["backtracked_trial"] = {
+        "from_trial_index": 2,
+        "to_trial_index": 2,
+        "to_score": 87.5,
+        "reason": "unknown_reason",
+    }
+    s_same = tel.summarize_trace_diagnostics(same_idx)
+    assert s_same["backtracked_trial"] == {
+        "to_trial_index": 2,
+        "reason": "fallback_best_candidate",
+        "to_score": 87.5,
+    }
+
+    # 3. Formatting: EN & ZH in-scope, style drift, no proposal, all 4 backtrack reasons, zero raw tokens
+    en_txt = tel.format_run_diagnostics_text([s1], zh=False)
+    zh_txt = tel.format_run_diagnostics_text([s1], zh=True)
+    en_html = tel.format_run_diagnostics_html([s1], zh=False)
+    zh_html = tel.format_run_diagnostics_html([s1], zh=True)
+    assert "Candidate refinement: More nuanced highlights · Trial #2 (subset) · within scope (updated Highlights, Local masks, Whites)" in en_txt
+    assert "候选微调：高光层次更细腻 · 试调 #2（部分项） · 范围合规（仅更新：高光、局部蒙版、白色）" in zh_txt
+    assert "Trial backtrack: Trial #3 -> #1 · score 100.0 -> 91.3 · final score regressed" in en_txt
+    assert "试调回退：试调 #3 → #1 · 评分 100.0 → 91.3 · 终版评分回落" in zh_txt
+    assert "#9fc6ff" in en_html and "Candidate refinement:" in en_html
+    assert "#f1c58c" in en_html and "Trial backtrack:" in en_html
+    assert "候选微调：" in zh_html and "试调回退：" in zh_html
+    for raw_tok in ("local_gradients.", "exposure_ev", "final_score_regressed", "protect_highlights"):
+        assert raw_tok not in en_txt and raw_tok not in zh_txt
+
+    drifted = json.loads(json.dumps(s1))
+    drifted["candidate_refinement"] = {
+        "steer_id": "keep_colors",
+        "trial_index": 1,
+        "selected_subset_only": False,
+        "has_proposal": True,
+        "within_scope": False,
+        "changed": ["exposure_ev", "saturation"],
+        "out_of_scope": ["saturation", "local_gradients.warmth"],
+        "magnitude_violations": ["exposure_ev", "erased_to_baseline"],
+    }
+    d_en = tel.format_run_diagnostics_text([drifted], zh=False)
+    d_zh = tel.format_run_diagnostics_text([drifted], zh=True)
+    d_html = tel.format_run_diagnostics_html([drifted], zh=False)
+    assert "style drift (outside scope: Saturation, Local masks; magnitude/direction drift: Exposure, erased look to baseline)" in d_en
+    assert "风格偏移（超出范围：饱和度、局部蒙版；幅度/方向偏离：曝光、效果回退清零）" in d_zh
+    assert "Candidate refinement:" in d_html and "#f1c58c" in d_html
+    for raw_tok in ("exposure_ev", "local_gradients.", "erased_to_baseline", "keep_colors"):
+        assert raw_tok not in d_en and raw_tok not in d_zh
+
+    no_prop = json.loads(json.dumps(s1))
+    no_prop["candidate_refinement"] = {
+        "steer_id": "subtler",
+        "has_proposal": False,
+        "within_scope": False,
+        "changed": [],
+        "out_of_scope": [],
+        "magnitude_violations": [],
+    }
+    np_en = tel.format_run_diagnostics_text([no_prop], zh=False)
+    np_zh = tel.format_run_diagnostics_text([no_prop], zh=True)
+    np_html = tel.format_run_diagnostics_html([no_prop], zh=False)
+    assert "Candidate refinement: Make it subtler · no executable proposal" in np_en
+    assert "候选微调：更含蓄一些 · 未返回可执行提案" in np_zh
+    assert "#f1c58c" in np_html and "no executable proposal" in np_html
+
+    for reason, exp_en, exp_zh in (
+        ("fallback_best_candidate", "fallback to best trial", "回退至最优试调"),
+        ("omitted_actions_recovered_best", "recovered omitted actions", "恢复遗漏建议"),
+        ("final_blocked", "final trial blocked", "终版试调未通过校验"),
+        ("final_score_regressed", "final score regressed", "终版评分回落"),
+    ):
+        bt_case = json.loads(json.dumps(s1))
+        bt_case["candidate_refinement"] = None
+        bt_case["backtracked_trial"] = {"to_trial_index": 1, "to_score": 88.4, "reason": reason}
+        b_en = tel.format_run_diagnostics_text([bt_case], zh=False)
+        b_zh = tel.format_run_diagnostics_text([bt_case], zh=True)
+        assert f"to Trial #1 · score 88.4/100 · {exp_en}" in b_en
+        assert f"回退至试调 #1 · 评分 88.4/100 · {exp_zh}" in b_zh
+
+    # Zero noise on unsteered / non-backtracked runs
+    idle = json.loads(json.dumps(s1))
+    idle["candidate_refinement"] = None
+    idle["backtracked_trial"] = None
+    for text_out in (
+        tel.format_run_diagnostics_text([idle], zh=False),
+        tel.format_run_diagnostics_text([idle], zh=True),
+        tel.format_run_diagnostics_html([idle], zh=False),
+        tel.format_run_diagnostics_html([idle], zh=True),
+    ):
+        for marker in ("Candidate refinement:", "候选微调：", "Trial backtrack:", "试调回退："):
+            assert marker not in text_out
+
+    # 4. OTel steering.* & backtrack.* attributes (and zero noise on ordinary spans)
+    recorded_spans = []
+
+    class _FakeSpanCtx:
+        def __init__(self, name, attributes=None):
+            recorded_spans.append((name, dict(attributes or {})))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+    class _FakeTracer:
+        def start_as_current_span(self, name, attributes=None):
+            return _FakeSpanCtx(name, attributes)
+
+    fake_trace_mod = types.SimpleNamespace(get_tracer=lambda _name: _FakeTracer())
+    fake_otel_pkg = types.SimpleNamespace(trace=fake_trace_mod)
+    monkeypatch.setitem(sys.modules, "opentelemetry", fake_otel_pkg)
+    monkeypatch.setitem(sys.modules, "opentelemetry.trace", fake_trace_mod)
+
+    @dataclass
+    class _Span:
+        node: str
+        name: str
+        status: str = "ok"
+        duration_ms: float = 10.0
+        input_tokens: int | None = 90
+        output_tokens: int | None = 30
+        detail: dict = field(default_factory=dict)
+
+    exported = tel.export_otel_spans(
+        "r41-otel",
+        (
+            _Span(
+                node="observe",
+                name="plain_obs",
+                detail={"has_candidate_refinement": False},
+            ),
+            _Span(
+                node="reflect",
+                name="oscillation_detected",
+                status="blocked",
+                detail={"kind": "sign_reversal", "reason": "sign_reversal"},
+            ),
+            _Span(
+                node="finalize",
+                name="plain_fin",
+                detail={"backtracked": False},
+            ),
+            _Span(
+                node="observe",
+                name="steer_obs",
+                detail={
+                    "has_candidate_refinement": True,
+                    "candidate_steer_id": "protect_highlights",
+                    "candidate_trial_index": 2,
+                },
+            ),
+            _Span(
+                node="reflect",
+                name="trial_1_check",
+                status="blocked",
+                detail={"steering_within_scope": False},
+            ),
+            _Span(
+                node="reflect",
+                name="backtrack_to_best",
+                detail={
+                    "from_trial_index": 3,
+                    "to_trial_index": 1,
+                    "from_score": 68.5,
+                    "to_score": 91.0,
+                    "reason": "final_score_regressed",
+                },
+            ),
+            _Span(
+                node="finalize",
+                name="steer_fin",
+                detail={
+                    "candidate_steer_id": "protect_highlights",
+                    "candidate_refinement_within_scope": True,
+                    "candidate_refinement_has_proposal": True,
+                    "candidate_refinement_drift_count": 0,
+                    "backtracked": True,
+                    "backtrack_from_trial_index": 3,
+                    "backtrack_to_trial_index": 1,
+                    "backtrack_reason": "final_score_regressed",
+                },
+            ),
+        ),
+    )
+    assert exported is True
+    by_name = dict(recorded_spans)
+    for plain_name in (
+        "photocoach.agent.observe.plain_obs",
+        "photocoach.agent.reflect.oscillation_detected",
+        "photocoach.agent.finalize.plain_fin",
+    ):
+        assert not any(k.startswith(("steering.", "backtrack.")) for k in by_name[plain_name])
+
+    obs_attrs = by_name["photocoach.agent.observe.steer_obs"]
+    assert obs_attrs["steering.active"] is True
+    assert obs_attrs["steering.steer_id"] == "protect_highlights"
+    assert obs_attrs["steering.trial_index"] == 2
+    assert by_name["photocoach.agent.reflect.trial_1_check"]["steering.within_scope"] is False
+
+    bt_attrs = by_name["photocoach.agent.reflect.backtrack_to_best"]
+    assert bt_attrs["backtrack.from_trial_index"] == 3
+    assert bt_attrs["backtrack.to_trial_index"] == 1
+    assert bt_attrs["backtrack.from_score"] == 68.5
+    assert bt_attrs["backtrack.to_score"] == 91.0
+    assert bt_attrs["backtrack.reason"] == "final_score_regressed"
+
+    fin_attrs = by_name["photocoach.agent.finalize.steer_fin"]
+    assert fin_attrs["steering.steer_id"] == "protect_highlights"
+    assert fin_attrs["steering.final_within_scope"] is True
+    assert fin_attrs["steering.has_proposal"] is True
+    assert fin_attrs["steering.drift_count"] == 0
+    assert fin_attrs["backtrack.triggered"] is True
+    assert fin_attrs["backtrack.from_trial_index"] == 3
+    assert fin_attrs["backtrack.to_trial_index"] == 1
+    assert fin_attrs["backtrack.reason"] == "final_score_regressed"
+
+    # Malformed out-of-range OTel span attributes are rejected/clamped safely
+    recorded_spans.clear()
+    tel.export_otel_spans(
+        "r41-otel-bounds",
+        (
+            _Span(
+                node="observe",
+                name="oob_obs",
+                detail={"has_candidate_refinement": True, "candidate_trial_index": 99},
+            ),
+            _Span(
+                node="reflect",
+                name="backtrack_to_best",
+                detail={"from_trial_index": 0, "to_trial_index": 99, "from_score": 150.0, "to_score": -5.0},
+            ),
+        ),
+    )
+    oob_map = dict(recorded_spans)
+    assert "steering.trial_index" not in oob_map["photocoach.agent.observe.oob_obs"]
+    assert "backtrack.from_trial_index" not in oob_map["photocoach.agent.reflect.backtrack_to_best"]
+    assert "backtrack.to_trial_index" not in oob_map["photocoach.agent.reflect.backtrack_to_best"]
+    assert oob_map["photocoach.agent.reflect.backtrack_to_best"]["backtrack.from_score"] == 100.0
+    assert oob_map["photocoach.agent.reflect.backtrack_to_best"]["backtrack.to_score"] == 0.0
+
+
+def test_telemetry_shadow_grounding_sanitization_formatting_and_otel(monkeypatch):
+    """Verify AST headless purity, hostile shadow_grounding sanitization, EN/ZH formatting, and OTel shadow.* export."""
+    import ast
+    from dataclasses import dataclass, field
+    from pathlib import Path
+    import sys
+    import types
+    from photocoach.telemetry import (
+        export_otel_spans,
+        format_run_diagnostics_html,
+        format_run_diagnostics_text,
+        summarize_trace_diagnostics,
+    )
+
+    pkg_dir = Path(__file__).resolve().parents[1] / "src" / "photocoach"
+    for mod_name in (
+        "coach_grounding.py", "coach_mask_grounding.py", "coach_scoring.py",
+        "coach_agent.py", "agent_tools.py", "coach.py", "api_coach.py",
+        "agent_runtime.py", "telemetry.py", "agent_eval.py",
+    ):
+        tree = ast.parse((pkg_dir / mod_name).read_text(encoding="utf-8"), filename=mod_name)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert "PySide6" not in alias.name, f"{mod_name} imports PySide6"
+                    assert not alias.name.endswith("histogram"), f"{mod_name} imports histogram"
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                names = [alias.name for alias in node.names]
+                assert "PySide6" not in mod, f"{mod_name} imports PySide6"
+                assert "histogram" not in mod.split("."), f"{mod_name} imports histogram"
+                assert "PySide6" not in names, f"{mod_name} imports {mod}.PySide6"
+                assert "histogram" not in names, f"{mod_name} imports {mod}.histogram"
+
+    # Zero-noise omission when shadow state is clean / idle
+    idle_sum = summarize_trace_diagnostics({
+        "diagnostics": {
+            "shadow_grounding": {
+                "whole_shadow_kind": "none",
+                "whole_shadow_tone": "neutral",
+                "roi_shadow_kind": "none",
+                "roi_shadow_tone": "neutral",
+                "final_trial_shadow_kind": "none",
+                "final_trial_shadow_tone": "neutral",
+                "whole_black_percent": 0.0,
+                "whole_all_near_black_percent": 0.0,
+                "chromatic_shadow_only_trials": 0,
+                "blocked_black_trials": 0,
+                "near_black_crush_trials": 0,
+                "roi_shadow_crush_trials": 0,
+                "moody_intent_trials": 0,
+            }
+        }
+    })
+    assert "Shadow grounding:" not in format_run_diagnostics_text([idle_sum], zh=False)
+    assert "暗部死黑核验：" not in format_run_diagnostics_text([idle_sum], zh=True)
+    assert "Shadow grounding:" not in format_run_diagnostics_html([idle_sum], zh=False)
+
+    # Hostile sanitization: drops unknown keys, rejects bools/invalid enums, clamps >100%, idempotent
+    hostile_sum = summarize_trace_diagnostics({
+        "diagnostics": {
+            "shadow_grounding": {
+                "whole_shadow_kind": "bogus_kind",
+                "whole_shadow_tone": "bogus_tone",
+                "roi_shadow_kind": "blocked_blacks",
+                "roi_shadow_tone": "warm_split_tone",
+                "final_trial_shadow_kind": "single_channel_shadow",
+                "final_trial_shadow_tone": "cool_blue_hour",
+                "whole_black_percent": 150.0,
+                "whole_all_near_black_percent": float("nan"),
+                "chromatic_shadow_only_trials": True,
+                "blocked_black_trials": 2,
+                "near_black_crush_trials": -4,
+                "roi_shadow_crush_trials": 1,
+                "moody_intent_trials": 1,
+                "secret_leak": "C:/Users/private/top_secret_key",
+            }
+        }
+    })
+    assert summarize_trace_diagnostics(hostile_sum) == hostile_sum
+    sh_clean = hostile_sum["shadow_grounding"]
+    assert sh_clean["whole_shadow_kind"] == "none"
+    assert sh_clean["whole_shadow_tone"] == "neutral"
+    assert sh_clean["whole_black_percent"] == 100.0
+    assert "whole_all_near_black_percent" not in sh_clean
+    assert "chromatic_shadow_only_trials" not in sh_clean
+    assert "near_black_crush_trials" not in sh_clean
+    assert "secret_leak" not in sh_clean
+
+    en_txt = format_run_diagnostics_text([hostile_sum], zh=False)
+    zh_txt = format_run_diagnostics_text([hostile_sum], zh=True)
+    html_en = format_run_diagnostics_html([hostile_sum], zh=False)
+    assert "Shadow grounding:" in en_txt and "ROI=blocked_blacks [warm_split_tone]" in en_txt
+    assert "暗部死黑核验：" in zh_txt and "选区=三通道纯黑死黑[暖调分离]" in zh_txt
+    assert "#9fc6ff" in html_en and "Shadow grounding:" in html_en
+
+    # Fake OTel span export + hostile bounds rejection
+    recorded_spans = []
+
+    class _FakeSpanCtx:
+        def __init__(self, name, attributes=None):
+            recorded_spans.append((name, dict(attributes or {})))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+    class _RecorderTracer:
+        def start_as_current_span(self, name, attributes=None):
+            return _FakeSpanCtx(name, attributes)
+
+    fake_trace_mod = types.SimpleNamespace(get_tracer=lambda _name: _RecorderTracer())
+    monkeypatch.setitem(sys.modules, "opentelemetry", types.SimpleNamespace(trace=fake_trace_mod))
+    monkeypatch.setitem(sys.modules, "opentelemetry.trace", fake_trace_mod)
+
+    @dataclass
+    class _Span:
+        node: str
+        name: str
+        status: str = "ok"
+        duration_ms: float = 10.0
+        input_tokens: int | None = 80
+        output_tokens: int | None = 20
+        detail: dict = field(default_factory=dict)
+
+    spans = (
+        _Span("observe", "observe", detail={
+            "shadow_crush_kind": "single_channel_shadow",
+            "shadow_chromatic_tone": "cool_blue_hour",
+            "roi_shadow_crush_kind": "blocked_blacks",
+            "roi_shadow_chromatic_tone": "neutral",
+            "black_percent": 0.0,
+            "all_near_black_percent": 1.25,
+            "roi_all_near_black_percent": 12.5,
+        }),
+        _Span("reflect", "propose_and_preview_trial", detail={
+            "shadow_crush_kind": "invalid_kind",
+            "shadow_chromatic_tone": "invalid_tone",
+            "chromatic_shadow_only": True,
+            "shadow_guard_triggered": False,
+            "blocked_black_trials": 10**400,
+            "all_channels_floor_delta": 10**400,
+            "near_black_crush_trials": 2,
+            "moody_intent_trials": 1,
+            "all_near_black_percent": 140.0,
+            "roi_all_near_black_percent": float("nan"),
+        }),
+        _Span("observe", "observe_nonbool_guard", detail={
+            "chromatic_shadow_only": 1,
+            "shadow_guard_triggered": 123,
+        }),
+        _Span("finalize", "finalize", detail={
+            "final_trial_shadow_kind": "single_channel_shadow",
+            "final_trial_shadow_tone": "warm_split_tone",
+            "chromatic_shadow_only_trials": 1,
+        }),
+    )
+    assert export_otel_spans("r43-otel-shadow", spans) is True
+    span_map = dict(recorded_spans)
+    assert span_map["photocoach.agent.observe.observe"]["shadow.crush_kind"] == "single_channel_shadow"
+    assert span_map["photocoach.agent.observe.observe"]["shadow.chromatic_tone"] == "cool_blue_hour"
+    assert span_map["photocoach.agent.observe.observe"]["shadow.roi_crush_kind"] == "blocked_blacks"
+    assert span_map["photocoach.agent.reflect.propose_and_preview_trial"]["shadow.chromatic_only"] is True
+    assert "shadow.crush_kind" not in span_map["photocoach.agent.reflect.propose_and_preview_trial"]
+    assert "shadow.chromatic_tone" not in span_map["photocoach.agent.reflect.propose_and_preview_trial"]
+    assert "shadow.blocked_black_trials" not in span_map["photocoach.agent.reflect.propose_and_preview_trial"]
+    assert "shadow.all_channels_floor_delta" not in span_map["photocoach.agent.reflect.propose_and_preview_trial"]
+    assert "shadow.chromatic_only" not in span_map["photocoach.agent.observe.observe_nonbool_guard"]
+    assert "shadow.guard_triggered" not in span_map["photocoach.agent.observe.observe_nonbool_guard"]
+    assert span_map["photocoach.agent.reflect.propose_and_preview_trial"]["shadow.all_near_black_percent"] == 100.0
+    assert "shadow.roi_all_near_black_percent" not in span_map["photocoach.agent.reflect.propose_and_preview_trial"]
+    assert span_map["photocoach.agent.reflect.propose_and_preview_trial"]["shadow.near_black_crush_trials"] == 2
+    assert span_map["photocoach.agent.finalize.finalize"]["shadow.final_crush_kind"] == "single_channel_shadow"
+    assert span_map["photocoach.agent.finalize.finalize"]["shadow.final_chromatic_tone"] == "warm_split_tone"
+
+
+def test_telemetry_color_balance_grounding_sanitization_formatting_and_otel(monkeypatch):
+    """Verify hostile color_balance_grounding sanitization, zero-noise suppression, EN/ZH formatting, and OTel export."""
+    from dataclasses import dataclass, field
+    import sys
+    import types
+    from photocoach.telemetry import (
+        export_otel_spans,
+        format_run_diagnostics_html,
+        format_run_diagnostics_text,
+        summarize_trace_diagnostics,
+    )
+
+    idle_sum = summarize_trace_diagnostics({
+        "diagnostics": {
+            "color_balance_grounding": {
+                "whole_balance_kind": "neutral",
+                "whole_dominant_cast": "neutral",
+                "roi_balance_kind": "neutral",
+                "roi_dominant_cast": "neutral",
+                "final_trial_balance_kind": "neutral",
+                "final_trial_dominant_cast": "neutral",
+                "whole_midtone_chroma": 0.0,
+                "whole_neutral_chroma": 0.0,
+                "neutral_shift_trials": 0,
+                "midtone_cast_trials": 0,
+                "skin_shift_trials": 0,
+                "wb_conflict_trials": 0,
+                "roi_balance_shift_trials": 0,
+                "creative_grade_trials": 0,
+            }
+        }
+    })
+    assert "Color balance:" not in format_run_diagnostics_text([idle_sum], zh=False)
+    assert "色彩平衡核验：" not in format_run_diagnostics_text([idle_sum], zh=True)
+    assert "Color balance:" not in format_run_diagnostics_html([idle_sum], zh=False)
+
+    hostile_sum = summarize_trace_diagnostics({
+        "diagnostics": {
+            "color_balance_grounding": {
+                "whole_balance_kind": "bogus_kind",
+                "whole_dominant_cast": "bogus_cast",
+                "roi_balance_kind": "skin_tone_shift",
+                "roi_dominant_cast": "green_cast",
+                "final_trial_balance_kind": "creative_grade_intent",
+                "final_trial_dominant_cast": "teal_cyan",
+                "whole_midtone_chroma": 999.0,
+                "whole_neutral_chroma": float("nan"),
+                "neutral_shift_trials": True,
+                "midtone_cast_trials": 10**400,
+                "skin_shift_trials": 2,
+                "wb_conflict_trials": 1,
+                "roi_balance_shift_trials": -3,
+                "creative_grade_trials": 1,
+                "secret_leak": "C:/Users/private/top_secret_key",
+            }
+        }
+    })
+    assert summarize_trace_diagnostics(hostile_sum) == hostile_sum
+    cb_clean = hostile_sum["color_balance_grounding"]
+    assert cb_clean["whole_balance_kind"] == "neutral"
+    assert cb_clean["whole_dominant_cast"] == "neutral"
+    assert cb_clean["whole_midtone_chroma"] == 300.0
+    assert "whole_neutral_chroma" not in cb_clean
+    assert "neutral_shift_trials" not in cb_clean
+    assert "midtone_cast_trials" not in cb_clean
+    assert "roi_balance_shift_trials" not in cb_clean
+    assert "secret_leak" not in cb_clean
+
+    en_txt = format_run_diagnostics_text([hostile_sum], zh=False)
+    zh_txt = format_run_diagnostics_text([hostile_sum], zh=True)
+    html_en = format_run_diagnostics_html([hostile_sum], zh=False)
+    assert "Color balance:" in en_txt and "ROI=skin_tone_shift [green_cast]" in en_txt
+    assert "色彩平衡核验：" in zh_txt and "选区=肤色偏移[偏绿]" in zh_txt
+    assert "#9fc6ff" in html_en and "Color balance:" in html_en
+
+    cast_only_sum = summarize_trace_diagnostics({
+        "diagnostics": {
+            "color_balance_grounding": {
+                "whole_balance_kind": "neutral",
+                "whole_dominant_cast": "neutral",
+                "roi_dominant_cast": "green_cast",
+                "final_trial_dominant_cast": "neutral",
+                "neutral_shift_trials": 0,
+                "midtone_cast_trials": 0,
+                "skin_shift_trials": 0,
+                "wb_conflict_trials": 0,
+                "roi_balance_shift_trials": 0,
+                "creative_grade_trials": 0,
+            }
+        }
+    })
+    assert "Color balance:" in format_run_diagnostics_text([cast_only_sum], zh=False)
+
+    recorded_spans = []
+
+    class _FakeSpanCtx:
+        def __init__(self, name, attributes=None):
+            recorded_spans.append((name, dict(attributes or {})))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+    class _RecorderTracer:
+        def start_as_current_span(self, name, attributes=None):
+            return _FakeSpanCtx(name, attributes)
+
+    fake_trace_mod = types.SimpleNamespace(get_tracer=lambda _name: _RecorderTracer())
+    monkeypatch.setitem(sys.modules, "opentelemetry", types.SimpleNamespace(trace=fake_trace_mod))
+    monkeypatch.setitem(sys.modules, "opentelemetry.trace", fake_trace_mod)
+
+    @dataclass
+    class _Span:
+        node: str
+        name: str
+        status: str = "ok"
+        duration_ms: float = 10.0
+        input_tokens: int | None = 80
+        output_tokens: int | None = 20
+        detail: dict = field(default_factory=dict)
+
+    spans = (
+        _Span("observe", "observe", detail={
+            "color_balance_kind": "split_tone_clean",
+            "dominant_cast": "teal_cyan",
+            "roi_balance_kind": "skin_tone_shift",
+            "roi_dominant_cast": "green_cast",
+            "midtone_chroma": 12.5,
+            "neutral_chroma": 2.4,
+        }),
+        _Span("reflect", "propose_and_preview_trial", detail={
+            "color_balance_kind": "invalid_kind",
+            "dominant_cast": "invalid_cast",
+            "color_balance_guard_triggered": 1,
+            "wb_conflict_trials": 10**400,
+            "skin_shift_trials": 1,
+            "midtone_chroma": 450.0,
+            "neutral_chroma": float("nan"),
+        }),
+        _Span("finalize", "finalize", detail={
+            "final_trial_balance_kind": "creative_grade_intent",
+            "final_trial_dominant_cast": "teal_cyan",
+            "creative_grade_trials": 1,
+        }),
+    )
+    assert export_otel_spans("r44-otel-cb", spans) is True
+    span_map = dict(recorded_spans)
+    assert span_map["photocoach.agent.observe.observe"]["color_balance.balance_kind"] == "split_tone_clean"
+    assert span_map["photocoach.agent.observe.observe"]["color_balance.roi_balance_kind"] == "skin_tone_shift"
+    assert "color_balance.balance_kind" not in span_map["photocoach.agent.reflect.propose_and_preview_trial"]
+    assert "color_balance.guard_triggered" not in span_map["photocoach.agent.reflect.propose_and_preview_trial"]
+    assert "color_balance.wb_conflict_trials" not in span_map["photocoach.agent.reflect.propose_and_preview_trial"]
+    assert span_map["photocoach.agent.reflect.propose_and_preview_trial"]["color_balance.midtone_chroma"] == 300.0
+    assert "color_balance.neutral_chroma" not in span_map["photocoach.agent.reflect.propose_and_preview_trial"]
+    assert span_map["photocoach.agent.reflect.propose_and_preview_trial"]["color_balance.skin_shift_trials"] == 1
+    assert span_map["photocoach.agent.finalize.finalize"]["color_balance.final_balance_kind"] == "creative_grade_intent"
+
+
+def test_telemetry_mask_stack_grounding_sanitization_formatting_and_otel(monkeypatch):
+    from dataclasses import dataclass, field
+
+    dirty = {
+        "run_id": "r46-ms-test",
+        "turns_used": 2,
+        "diagnostics": {
+            "mask_stack_grounding": {
+                "baseline_stack_kind": "clean",
+                "baseline_active_masks": 9,
+                "baseline_overlap_percent": 150.0,
+                "baseline_peak_ev": 18.0,
+                "final_stack_kind": "isolated_stack",
+                "final_backdrop_bleed_kind": "low_luma_backdrop",
+                "final_active_masks": 2,
+                "final_overlap_percent": 22.5,
+                "final_peak_ev": -19.0,
+                "mask_trials": 3,
+                "stack_overfill_trials": 1,
+                "backdrop_bleed_trials": 1,
+                "isolation_dropped_trials": 0,
+                "feather_hard_trials": 0,
+                "isolated_stack_trials": 1,
+                "extra_secret": "C:\\Users\\alice\\shot.ARW",
+            }
+        },
+    }
+    summ = summarize_trace_diagnostics(dirty)
+    assert summarize_trace_diagnostics(summ) == summ
+    ms = summ["mask_stack_grounding"]
+    assert "baseline_active_masks" not in ms
+    assert ms["final_active_masks"] == 2
+    assert ms["baseline_overlap_percent"] == 100.0
+    assert ms["baseline_peak_ev"] == 12.0
+    assert ms["final_peak_ev"] == -12.0
+    assert "extra_secret" not in ms
+
+    en_txt = format_run_diagnostics_text([summ], zh=False)
+    zh_txt = format_run_diagnostics_text([summ], zh=True)
+    html_txt = format_run_diagnostics_html([summ], zh=False)
+    assert "Mask stack:" in en_txt and "final=isolated_stack" in en_txt and "alice" not in en_txt
+    assert "局部蒙版核验：" in zh_txt and "终版=隔离保护组合" in zh_txt
+    assert "#9fc6ff" in html_txt and "Mask stack:" in html_txt
+
+    plain = summarize_trace_diagnostics({"run_id": "r46-ms-plain", "turns_used": 1})
+    assert plain.get("mask_stack_grounding") is None
+    assert "Mask stack:" not in format_run_diagnostics_text([plain], zh=False)
+    assert "局部蒙版核验：" not in format_run_diagnostics_text([plain], zh=True)
+
+    recorded_spans: list[tuple[str, dict]] = []
+
+    class _FakeSpanCtx:
+        def __init__(self, name, attributes):
+            recorded_spans.append((name, dict(attributes or {})))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+    class _RecorderTracer:
+        def start_as_current_span(self, name, attributes=None):
+            return _FakeSpanCtx(name, attributes)
+
+    fake_trace_mod = types.SimpleNamespace(get_tracer=lambda _name: _RecorderTracer())
+    monkeypatch.setitem(sys.modules, "opentelemetry", types.SimpleNamespace(trace=fake_trace_mod))
+    monkeypatch.setitem(sys.modules, "opentelemetry.trace", fake_trace_mod)
+
+    @dataclass
+    class _Span:
+        node: str
+        name: str
+        status: str = "ok"
+        duration_ms: float = 10.0
+        input_tokens: int | None = 80
+        output_tokens: int | None = 20
+        detail: dict = field(default_factory=dict)
+
+    spans = (
+        _Span("observe", "observe", detail={
+            "mask_stack_kind": "clean",
+            "active_mask_count": 2,
+            "isolated_mask_count": 1,
+            "mask_overlap_percent": 18.5,
+            "mask_peak_ev": 0.95,
+        }),
+        _Span("reflect", "propose_and_preview_trial", detail={
+            "mask_stack_kind": "bogus_kind",
+            "backdrop_bleed_kind": "invalid_bleed",
+            "mask_guard_triggered": True,
+            "active_mask_count": 99,
+            "backdrop_bleed_trials": 10**400,
+            "stack_overfill_trials": 1,
+            "mask_overlap_percent": 140.0,
+            "mask_peak_ev": float("nan"),
+        }),
+        _Span("finalize", "finalize", detail={
+            "final_stack_kind": "isolated_stack",
+            "final_backdrop_bleed_kind": "none",
+            "final_active_masks": 2,
+            "final_overlap_percent": 12.0,
+            "final_peak_ev": 0.55,
+        }),
+    )
+    assert export_otel_spans("r46-otel-ms", spans) is True
+    span_map = dict(recorded_spans)
+    assert span_map["photocoach.agent.observe.observe"]["mask_stack.stack_kind"] == "clean"
+    assert span_map["photocoach.agent.observe.observe"]["mask_stack.active_masks"] == 2
+    assert "mask_stack.stack_kind" not in span_map["photocoach.agent.reflect.propose_and_preview_trial"]
+    assert "mask_stack.backdrop_bleed_kind" not in span_map["photocoach.agent.reflect.propose_and_preview_trial"]
+    assert "mask_stack.active_masks" not in span_map["photocoach.agent.reflect.propose_and_preview_trial"]
+    assert "mask_stack.backdrop_bleed_trials" not in span_map["photocoach.agent.reflect.propose_and_preview_trial"]
+    assert "mask_stack.peak_ev" not in span_map["photocoach.agent.reflect.propose_and_preview_trial"]
+    assert span_map["photocoach.agent.reflect.propose_and_preview_trial"]["mask_stack.guard_triggered"] is True
+    assert span_map["photocoach.agent.reflect.propose_and_preview_trial"]["mask_stack.overlap_percent"] == 100.0
+    assert span_map["photocoach.agent.reflect.propose_and_preview_trial"]["mask_stack.stack_overfill_trials"] == 1
+    assert span_map["photocoach.agent.finalize.finalize"]["mask_stack.final_stack_kind"] == "isolated_stack"
+    assert span_map["photocoach.agent.finalize.finalize"]["mask_stack.final_active_masks"] == 2
+
+
+def test_grounding_specs_enum_parity_formatting_and_otel_hardening(monkeypatch):
+    """Verify declarative GROUNDING_SPECS matches coach_agent enums, enforces uniform bounds, and stays headless."""
+    import ast
+    from dataclasses import dataclass, field
+    import pytest
+    from photocoach.agent_runtime import replay_run_record
+    from photocoach.coach_agent import (
+        COLOR_BALANCE_KINDS,
+        COLOR_CAST_DIRECTIONS,
+        CURVE_STATUS_KINDS,
+        HIGHLIGHT_CLIP_KINDS,
+        MASK_STACK_KINDS,
+        SHADOW_CHROMATIC_TONES,
+        SHADOW_CRUSH_KINDS,
+    )
+    from photocoach.telemetry import (
+        GROUNDING_DIAG_PREFIXES,
+        GROUNDING_SPECS,
+        GROUNDING_SPECS_BY_NAME,
+        _VALID_CLIP_KINDS,
+        _VALID_COLOR_BALANCE_KINDS,
+        _VALID_COLOR_CAST_DIRECTIONS,
+        _VALID_CURVE_STATUSES,
+        _VALID_MASK_STACK_KINDS,
+        _VALID_SHADOW_CHROMATIC_TONES,
+        _VALID_SHADOW_CRUSH_KINDS,
+        format_grounding_diagnostics_line,
+        populate_grounding_finalize_detail,
+        sanitize_grounding_block,
+    )
+
+    assert [s.name for s in GROUNDING_SPECS] == [
+        "clipping_grounding",
+        "shadow_grounding",
+        "curve_grounding",
+        "color_balance_grounding",
+        "mask_stack_grounding",
+    ]
+    assert set(GROUNDING_SPECS_BY_NAME) == {s.name for s in GROUNDING_SPECS}
+    assert _VALID_CLIP_KINDS == frozenset(HIGHLIGHT_CLIP_KINDS)
+    assert _VALID_SHADOW_CRUSH_KINDS == frozenset(SHADOW_CRUSH_KINDS)
+    assert _VALID_SHADOW_CHROMATIC_TONES == frozenset(SHADOW_CHROMATIC_TONES)
+    assert _VALID_CURVE_STATUSES == frozenset(CURVE_STATUS_KINDS)
+    assert _VALID_COLOR_BALANCE_KINDS == frozenset(COLOR_BALANCE_KINDS)
+    assert _VALID_COLOR_CAST_DIRECTIONS == frozenset(COLOR_CAST_DIRECTIONS)
+    assert _VALID_MASK_STACK_KINDS == frozenset(MASK_STACK_KINDS)
+    assert len(GROUNDING_DIAG_PREFIXES) == 10
+    for spec in GROUNDING_SPECS:
+        assert spec.en_prefix.rstrip() in GROUNDING_DIAG_PREFIXES
+        assert spec.zh_prefix in GROUNDING_DIAG_PREFIXES
+
+    # Leaf purity: telemetry.py must never import coach_agent, agent_runtime, PySide6, or histogram.
+    tel_tree = ast.parse(
+        (Path(__file__).resolve().parents[1] / "src" / "photocoach" / "telemetry.py").read_text(encoding="utf-8")
+    )
+    forbidden_mods = (
+        "coach_grounding", "coach_mask_grounding", "coach_scoring",
+        "coach_agent", "agent_runtime", "PySide6", "histogram",
+    )
+    for node in ast.walk(tel_tree):
+        if isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            names = [alias.name for alias in node.names]
+            for forbidden in forbidden_mods:
+                assert forbidden not in mod.split("."), f"telemetry.py imports {mod}"
+                assert forbidden not in names, f"telemetry.py imports {mod}.{forbidden}"
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                for forbidden in forbidden_mods:
+                    assert forbidden not in alias.name.split("."), f"telemetry.py imports {alias.name}"
+
+    # Uniform 0..10_000 int bound & strict non-float int check across clipping, shadow & curve.
+    clip_clean = sanitize_grounding_block(GROUNDING_SPECS_BY_NAME["clipping_grounding"], {
+        "whole_clip_kind": "none", "whole_white_percent": -1.0, "whole_all_white_percent": 0.0,
+        "chromatic_only_trials": 1.0, "neutral_blowout_trials": 10_001, "roi_blowout_trials": 2,
+    })
+    assert clip_clean is not None and "whole_white_percent" not in clip_clean
+    assert "chromatic_only_trials" not in clip_clean and "neutral_blowout_trials" not in clip_clean
+    assert clip_clean["roi_blowout_trials"] == 2
+    sh_clean = sanitize_grounding_block(GROUNDING_SPECS_BY_NAME["shadow_grounding"], {
+        "whole_shadow_kind": "none", "whole_shadow_tone": "neutral",
+        "whole_black_percent": -2.0, "whole_any_black_percent": 0.0, "whole_all_near_black_percent": 0.0,
+        "roi_shadow_crush_trials": 10_001, "blocked_black_trials": 2,
+    })
+    assert sh_clean is not None and "whole_black_percent" not in sh_clean
+    assert "roi_shadow_crush_trials" not in sh_clean and sh_clean["blocked_black_trials"] == 2
+    crv_clean = sanitize_grounding_block(GROUNDING_SPECS_BY_NAME["curve_grounding"], {
+        "baseline_status": "identity", "baseline_black_point_y": -0.25, "baseline_midtone_max_slope": 2.0,
+        "steep_midtone_trials": 10_001, "curve_trials": 1,
+    })
+    assert crv_clean is not None and crv_clean["baseline_black_point_y"] == 0.0
+    assert "steep_midtone_trials" not in crv_clean and crv_clean["curve_trials"] == 1
+
+    # populate_grounding_finalize_detail zero-noise on idle, exact keys on active.
+    idle_diags = {
+        "clipping_grounding": {"whole_clip_kind": "none", "whole_all_white_percent": 0.0, "chromatic_only_trials": 0, "neutral_blowout_trials": 0, "roi_blowout_trials": 0, "final_trial_clip_kind": "neutral_blowout"},
+        "shadow_grounding": {"whole_shadow_kind": "none", "whole_shadow_tone": "neutral", "chromatic_shadow_only_trials": 0, "blocked_black_trials": 0, "near_black_crush_trials": 0, "roi_shadow_crush_trials": 0, "moody_intent_trials": 0, "final_trial_shadow_kind": "none"},
+        "curve_grounding": {"baseline_status": "identity", "curve_trials": 0, "guard_triggered_trials": 0, "matte_intent_trials": 0, "final_curve_status": "identity"},
+        "color_balance_grounding": {"whole_balance_kind": "neutral", "whole_dominant_cast": "neutral", "roi_dominant_cast": "green_cast", "neutral_shift_trials": 0, "midtone_cast_trials": 0, "skin_shift_trials": 0, "wb_conflict_trials": 0, "roi_balance_shift_trials": 0, "creative_grade_trials": 0},
+        "mask_stack_grounding": {"baseline_stack_kind": "none", "baseline_active_masks": 0, "mask_trials": 0, "stack_overfill_trials": 0, "backdrop_bleed_trials": 0, "isolation_dropped_trials": 0, "feather_hard_trials": 0, "isolated_stack_trials": 0, "final_active_masks": 1},
+    }
+    idle_detail: dict = {}
+    populate_grounding_finalize_detail(idle_detail, idle_diags)
+    assert idle_detail == {}
+    # Formatting stays active (non-None) on those signals even when finalize omits them;
+    # roi_dominant_cast / final_active_masks are only printed when their parent kind key is present.
+    assert format_grounding_diagnostics_line(GROUNDING_SPECS_BY_NAME["clipping_grounding"], idle_diags["clipping_grounding"], zh=False) == "Clipping grounding: whole=none · final=neutral_blowout"
+    assert format_grounding_diagnostics_line(GROUNDING_SPECS_BY_NAME["color_balance_grounding"], idle_diags["color_balance_grounding"], zh=False) == "Color balance: whole=neutral"
+    assert format_grounding_diagnostics_line(GROUNDING_SPECS_BY_NAME["mask_stack_grounding"], idle_diags["mask_stack_grounding"], zh=False) == "Mask stack: baseline=none"
+
+    active_detail: dict = {}
+    populate_grounding_finalize_detail(active_detail, {
+        "clipping_grounding": {"whole_clip_kind": "single_channel", "whole_all_white_percent": 0.0, "chromatic_only_trials": 1, "neutral_blowout_trials": 0, "roi_blowout_trials": 0, "final_trial_clip_kind": "single_channel"},
+        "curve_grounding": {"baseline_status": "washed_black", "curve_trials": 2, "guard_triggered_trials": 1, "matte_intent_trials": 0, "final_curve_status": "clean", "final_black_point_y": 0.0, "final_midtone_max_slope": 1.3},
+    })
+    assert active_detail["highlight_clip_kind"] == "single_channel"
+    assert active_detail["curve_baseline_status"] == "washed_black"
+    assert active_detail["curve_black_point_y"] == 0.0
+    assert active_detail["curve_midtone_max_slope"] == 1.3
+
+    # replay_run_record raises ValueError (not TypeError) on unhashable enums in clipping & curve blocks.
+    base_rec = {
+        "schema_version": 1, "turns_used": 1, "tool_calls_used": 0, "trial_renders_used": 0,
+        "spans": [{"step_index": 0, "node": "observe", "name": "obs", "duration_ms": 1.0, "status": "ok", "detail": {}}],
+        "checkpoints": [],
+        "diagnostics": {
+            "per_turn": [],
+            "clipping_grounding": {"whole_clip_kind": ["none"], "whole_white_percent": 0.0, "whole_all_white_percent": 0.0, "chromatic_only_trials": 0, "neutral_blowout_trials": 0, "roi_blowout_trials": 0},
+        },
+    }
+    with pytest.raises(ValueError, match="clipping_grounding.whole_clip_kind"):
+        replay_run_record(base_rec)
+    base_rec["diagnostics"] = {
+        "per_turn": [],
+        "curve_grounding": {"baseline_status": ["identity"], "baseline_black_point_y": 0.0, "baseline_midtone_max_slope": 1.0, "curve_trials": 0, "guard_triggered_trials": 0, "non_monotonic_trials": 0, "washed_black_trials": 0, "crushed_shadow_trials": 0, "steep_midtone_trials": 0, "matte_intent_trials": 0},
+    }
+    with pytest.raises(ValueError, match="curve_grounding.baseline_status"):
+        replay_run_record(base_rec)
+
+    # Hardened OTel export rejects invalid enums, bool-as-int, 10**400, and NaN on clipping.* and curve.*.
+    recorded: list[tuple[str, dict]] = []
+
+    class _FakeSpanCtx:
+        def __init__(self, name, attributes=None):
+            recorded.append((name, dict(attributes or {})))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+    fake_trace = types.SimpleNamespace(get_tracer=lambda _n: types.SimpleNamespace(start_as_current_span=_FakeSpanCtx))
+    monkeypatch.setitem(sys.modules, "opentelemetry", types.SimpleNamespace(trace=fake_trace))
+    monkeypatch.setitem(sys.modules, "opentelemetry.trace", fake_trace)
+
+    @dataclass
+    class _Span:
+        node: str
+        name: str
+        status: str = "ok"
+        duration_ms: float = 5.0
+        input_tokens: int | None = None
+        output_tokens: int | None = None
+        detail: dict = field(default_factory=dict)
+
+    assert export_otel_spans("r47-otel-harden", (
+        _Span("reflect", "bad", detail={
+            "highlight_clip_kind": "bogus",
+            "chromatic_only_trials": True,
+            "neutral_blowout_trials": 10**400,
+            "white_percent": float("nan"),
+            "all_white_percent": 150.0,
+            "chromatic_ceiling_only": 1,
+            "curve_status": "bogus",
+            "curve_trials": False,
+            "curve_guard_triggered_trials": 10**400,
+            "curve_black_point_y": -0.5,
+            "curve_midtone_max_slope": 25_000.0,
+            "curve_guard_triggered": "yes",
+        }),
+    )) is True
+    attrs = dict(recorded)["photocoach.agent.reflect.bad"]
+    for dropped in (
+        "clipping.highlight_clip_kind", "clipping.chromatic_only_trials",
+        "clipping.neutral_blowout_trials", "clipping.white_percent", "clipping.chromatic_ceiling_only",
+        "curve.status", "curve.trials", "curve.guard_triggered_trials", "curve.guard_triggered",
+    ):
+        assert dropped not in attrs
+    assert attrs["clipping.all_white_percent"] == 100.0
+    assert attrs["curve.black_point_y"] == 0.0
+    assert attrs["curve.midtone_max_slope"] == 10_000.0
+
+
+
+
+

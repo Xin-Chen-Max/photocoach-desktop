@@ -1,5 +1,14 @@
 # Release notes
 
+## Unreleased (post-0.12.1 source snapshot)
+
+- **Darkroom UI ergonomics**: Raised Graphite label/value contrast (`#f2f2f2` primary, `#cfd4da` neutral / `#a8d1ff` active values), added a bordered **Compare** group (`Before ▾` / `After` / `Split` / `Hold`), clarified **Save project** vs **Export image** with an amber `● Unsaved` badge and window-title marker, moved **Coach** into a collapsible right-side dock (`0 px` overhead when hidden, full-height photo when open), and replaced the static empty state with an interactive **Open / drag-and-drop hero card** showing supported formats and read-only reassurance.
+- **Modular Agent grounding architecture**: Split `coach_agent.py` into 4 cohesive, acyclic headless modules all under 2,000 lines (`coach_grounding.py`, `coach_mask_grounding.py`, `coach_scoring.py`, `coach_agent.py`) with full backward-compatible re-exports, and consolidated 5-grounding plumbing into declarative `GROUNDING_SPECS` in `telemetry.py` (`-793` net LOC).
+- **Five deterministic grounding dimensions**: Added per-channel highlight clipping, RGB curve tonal contrast, shadow near-black / split-tone, 3-way color grading / neutral-gray balance, and local-mask stack / feather / backdrop halo verification across trial scoring, reflexion, ROI tools, MCP, `AgentRuntime` replay, and EN/ZH Run Diagnostics.
+- **Batch Auto-Retouch & Outcome Triage**: Added `BatchRetouchDialog` outcome counts, non-destructive filter pills (`All` / `Needs review` / `Failed`), expandable verification-gate disclosure, mid-photo cloud-budget termination (`budget_stopped`), and strict JSON-safe sanitized replay.
+- **Evaluation harness growth**: Expanded `photocoach-eval` from 65 to **96 deterministic scenarios / 29 categories** (`v1 27.1% -> v2 100.0%` across 26 rate metrics).
+- **Performance & reliability**: Added `Scratch.stage()` aligned buffer recycling (`-47%` pooled scratch RAM on 33 MP Heavy ROI), micro-tiled `detail.py` / `composition.py` / `lens.py`, and session-scoped offscreen Qt font-cache isolation.
+
 ## 0.12.1
 
 - Added Agent v2 bounded ReAct state-graph runtime (`AgentRuntime`: observe -> reason -> tool_call -> trial_render -> reflect -> finalize) with turn/tool/trial/timeout caps and deterministic checkpoint replay.

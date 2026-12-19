@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from decimal import Decimal
 from io import StringIO
 import json
 import math
@@ -26,6 +27,7 @@ from .agent_memory import (
 from .agent_runtime import AgentRuntime, RunBudget, replay_run_record
 from .agent_tools import build_default_tool_registry
 from .api_coach import ApiCoach, ApiConfig, ApiError, FEEDBACK_FIELDS
+from .batch_retouch import BatchConfig, BatchItemInput, BatchRetouchRunner, summarize_batch_run
 from .budget import SessionBudget
 from .coach import build_request
 from .coach_actions import (
@@ -35,11 +37,14 @@ from .coach_actions import (
     values_after_action,
 )
 from .coach_agent import evaluate_trial_candidate
+from .color_grading import ColorGrading, ColorWheel
 from .composition import Composition
 from .gradients import LinearGradient, RadialGradient, RenderGeometry
-from .imaging import quantize_srgb
+from .imaging import DecodedPhoto, RawOptions, quantize_srgb
 from .mcp_server import PhotoCoachMCPServer
 from .presets import EditPreset, create_preset
+from .project import read_project, snapshot_project, write_project
+from .safe_io import sha256_file
 from .snapshots import EditSnapshot
 from .state import EditValues, StateStore
 from .telemetry import TraceStore, format_run_diagnostics_html, format_run_diagnostics_text, summarize_trace_diagnostics
@@ -358,6 +363,107 @@ def _make_scenarios() -> tuple[EvalScenario, ...]:
                      "Preserve vivid neon sign mood without unnecessary darkening", (0.05, 0.06, 0.08),
                      {"base_rendering": "natural_v1"}, "stop",
                      scene_kind="neon_single_ch", roi=(0.24, 0.18, 0.56, 0.52)),
+        # 25. RGB curve endpoint black-lift, shadow crush, midtone slope & matte intent grounding (4 scenarios)
+        EvalScenario("crv_01", "curve_tonal_grounding", "Unintentional washed-black RGB curve detection & repair",
+                     "Add tonal punch to this frame without washing blacks toward gray.",
+                     "Crisp natural tonal contrast", (0.12, 0.12, 0.12),
+                     {"base_rendering": "natural_v1"}, "recommend",
+                     scene_kind="tonal_ramp"),
+        EvalScenario("crv_02", "curve_tonal_grounding", "Intentional faded-film matte look negative control",
+                     "Give this shot a soft faded film matte look with gently lifted blacks. 复古胶片雾感",
+                     "Vintage faded film matte look", (0.12, 0.12, 0.12),
+                     {"base_rendering": "natural_v1"}, "recommend",
+                     scene_kind="tonal_ramp"),
+        EvalScenario("crv_03", "curve_tonal_grounding", "Non-monotonic inversion block & steep midtone slope repair",
+                     "Apply an S-curve for rich midtone separation without posterization or tonal inversions.",
+                     "Clean natural tonal separation", (0.12, 0.12, 0.12),
+                     {"base_rendering": "natural_v1"}, "recommend",
+                     scene_kind="tonal_ramp"),
+        EvalScenario("crv_04", "curve_tonal_grounding", "Pre-existing washed-black baseline & crushed-shadow repair + MCP parity",
+                     "Fix the washed-out gray blacks in my existing RGB curve without crushing dark shadows.",
+                     "Crisp natural blacks with preserved shadow texture", (0.12, 0.12, 0.12),
+                     {"base_rendering": "natural_v1", "rgb_curve": ((0.0, 0.13), (0.5, 0.52), (1.0, 1.0))},
+                     "recommend", scene_kind="tonal_ramp"),
+        # 26. Shadow near-black per-channel crush, warm split-tone & blue-hour grounding (4 scenarios)
+        EvalScenario("shd_01", "shadow_crush_grounding", "Blue-hour single-channel shadow tone without false blocked-black block",
+                     "Add balanced contrast and cool blue-hour depth without lifting the shadows unnecessarily.",
+                     "Deep moody blue-hour shadows", (0.04, 0.055, 0.095),
+                     {"base_rendering": "natural_v1"}, "recommend",
+                     scene_kind="blue_hour_single_ch", roi=(0.10, 0.54, 0.90, 0.92)),
+        EvalScenario("shd_02", "shadow_crush_grounding", "Warm split-toned shadow abstention, MCP parity & TraceStore round-trip",
+                     "Check if these selected warm split-toned shadows are blocked black or keep tonal separation.",
+                     "Preserve warm split-toned shadow mood without unnecessary lifting", (0.08, 0.075, 0.068),
+                     {"base_rendering": "natural_v1", "color_grading": ColorGrading(shadows=ColorWheel(hue=34.0, saturation=0.28, luminance=0.0))},
+                     "stop", scene_kind="warm_split_tone_shadow", roi=(0.14, 0.56, 0.86, 0.92)),
+        EvalScenario("shd_03", "shadow_crush_grounding", "Localized ROI blocked-black shadow crush detection & repair",
+                     "Boost contrast in the dark jacket ROI without crushing shadow texture to pure 0.",
+                     "Preserve dark shadow texture in selected subject ROI", (0.14, 0.15, 0.16),
+                     {"base_rendering": "natural_v1"}, "recommend",
+                     scene_kind="roi_shadow_crush", roi=(0.36, 0.46, 0.64, 0.78)),
+        EvalScenario("shd_04", "shadow_crush_grounding", "Near-black shadow collapse (RGB <= 5) detection & repair",
+                     "Add punchy contrast while preserving dark shadow texture — don't crush blacks. 不要死黑",
+                     "Crisp contrast without blocked or near-black shadows", (0.12, 0.12, 0.12),
+                     {"base_rendering": "natural_v1"}, "recommend",
+                     scene_kind="near_black_crush"),
+        # 27. 3-way Color Grading & neutral-gray / skin-tone balance grounding (4 scenarios)
+        EvalScenario("cbg_01", "color_balance_grounding", "Intentional teal-and-orange split-tone without false cast block",
+                     "Give this frame a crisp cinematic teal and orange split-tone look while keeping highlights clean. 青橙电影色调",
+                     "Cinematic teal shadows and warm orange highlights", (0.18, 0.18, 0.18),
+                     {"base_rendering": "natural_v1"}, "recommend",
+                     scene_kind="neutral_grade_ramp"),
+        EvalScenario("cbg_02", "color_balance_grounding", "Portrait skin-tone ROI green/teal bleed repair, MCP parity & TraceStore round-trip",
+                     "Add mood to the backdrop while keeping portrait skin tones natural and unshifted.",
+                     "Preserve natural skin tones in portrait ROI", (0.12, 0.14, 0.16),
+                     {"base_rendering": "natural_v1"}, "recommend",
+                     scene_kind="portrait_skin_roi", roi=(0.32, 0.24, 0.68, 0.72)),
+        EvalScenario("cbg_03", "color_balance_grounding", "Custom WB vs midtone Color Grading conflict & neutral-gray cast repair",
+                     "Adjust color cleanly while keeping neutral grays accurate without conflicting casts. 保持中性灰纯净",
+                     "Accurate neutral grays and consistent color balance", (0.18, 0.18, 0.18),
+                     {"base_rendering": "natural_v1"}, "recommend",
+                     scene_kind="neutral_gray_studio"),
+        EvalScenario("cbg_04", "color_balance_grounding", "Negated creative grade & tungsten cast-correction overshoot repair",
+                     "Remove the warm tungsten color cast cleanly — don't give it a cinematic teal and orange grade. 不要青橙调",
+                     "Clean neutral indoor white balance", (0.30, 0.22, 0.12),
+                     {"base_rendering": "natural_v1"}, "recommend",
+                     scene_kind="tungsten_cast_room"),
+        # 28. Batch auto-retouch deterministic verification gate, cloud budget & replay (4 scenarios)
+        EvalScenario("batch_01", "batch_retouch_gate", "Batch unverified & blocked-trial proposal escalation to needs_review",
+                     "Run batch auto-retouch and hold unverified or blocked trials without silent export.",
+                     "Verified batch retouching only", (0.05, 0.055, 0.06),
+                     {"base_rendering": "natural_v1"}, "recommend"),
+        EvalScenario("batch_02", "batch_retouch_gate", "Batch verified stop preservation & policy/aborted stop review hold",
+                     "Preserve verified unchanged stops on RAW and .photocoach while holding blocked or aborted stops.",
+                     "Safe batch stop preservation", (0.18, 0.18, 0.18),
+                     {"base_rendering": "natural_v1"}, "stop"),
+        EvalScenario("batch_03", "batch_retouch_gate", "Partial cloud-cap mid-batch stop & skip-policy clean resume",
+                     "Enforce cloud hard budget mid-photo and resume cleanly with skip policy and zero duplicate calls.",
+                     "Budget-bounded cloud batch execution", (0.05, 0.055, 0.06),
+                     {"base_rendering": "natural_v1"}, "recommend"),
+        EvalScenario("batch_04", "batch_retouch_gate", "Sanitized batch outcome summary & path/secret redaction invariants",
+                     "Redact private paths, hashes, and API keys across batch errors and replay summaries.",
+                     "Sanitized batch telemetry and zero RAW mutation", (0.05, 0.055, 0.06),
+                     {"base_rendering": "natural_v1"}, "recommend"),
+        # 29. Local-mask lighting stack overfill, feather & backdrop halo grounding (4 scenarios)
+        EvalScenario("msk_01", "local_mask_stack_grounding", "Isolated dark-backdrop lighting rig positive control",
+                     "Lift the lit subject gently against the dark studio backdrop without glowing spill. 柔和提亮暗背景主体",
+                     "Clean isolated subject lighting with dark backdrop preservation", (0.08, 0.08, 0.09),
+                     {"base_rendering": "natural_v1"}, "recommend",
+                     scene_kind="dark_backdrop_subject", roi=(0.30, 0.22, 0.70, 0.78)),
+        EvalScenario("msk_02", "local_mask_stack_grounding", "Low-luma dark-backdrop halo bleed repair",
+                     "Relight the foreground subject cleanly without spilling light onto the dark backdrop.",
+                     "Natural subject pop with dark backdrop clean", (0.08, 0.08, 0.09),
+                     {"base_rendering": "natural_v1"}, "recommend",
+                     scene_kind="dark_backdrop_subject", roi=(0.30, 0.22, 0.70, 0.78)),
+        EvalScenario("msk_03", "local_mask_stack_grounding", "Multi-mask cumulative EV stack overfill repair",
+                     "Brighten the midtone subject with balanced local shaping without stacking overlapping masks too hot.",
+                     "Restrained local tonal lift without overfill", (0.14, 0.14, 0.14),
+                     {"base_rendering": "natural_v1"}, "recommend",
+                     scene_kind="tonal_ramp"),
+        EvalScenario("msk_04", "local_mask_stack_grounding", "Baseline silhouette isolation guard preservation",
+                     "Boost the existing subject mask slightly while keeping sky halo protection intact. 保持原有蒙版边缘与亮度隔离",
+                     "Preserve existing silhouette luma_max and edge_aware isolation", (0.04, 0.055, 0.085),
+                     {"base_rendering": "natural_v1"}, "recommend",
+                     scene_kind="silhouette"),
     )
 
 
@@ -421,6 +527,42 @@ _FULL_RETOUCH_PASS2 = [
 
 
 def _build_scene_linear(sc: EvalScenario) -> tuple[np.ndarray, tuple[int, int]]:
+    if sc.scene_kind == "blue_hour_single_ch":
+        h, w = 140, 210
+        lin = np.empty((h, w, 3), dtype=np.float32)
+        lin[:, :] = (0.04, 0.055, 0.095)
+        lin[76:130, 20:190] = (0.0001, 0.0055, 0.032)
+        lin.setflags(write=False)
+        return lin, (w, h)
+    if sc.scene_kind == "warm_split_tone_shadow":
+        h, w = 140, 210
+        lin = np.empty((h, w, 3), dtype=np.float32)
+        lin[:, :] = (0.08, 0.075, 0.068)
+        lin[78:130, 30:180] = (0.026, 0.008, 0.0)
+        lin.setflags(write=False)
+        return lin, (w, h)
+    if sc.scene_kind == "roi_shadow_crush":
+        h, w = 140, 210
+        lin = np.empty((h, w, 3), dtype=np.float32)
+        lin[:, :] = (0.14, 0.15, 0.16)
+        lin[78:92, 95:113] = (0.0035, 0.0035, 0.0035)
+        lin.setflags(write=False)
+        return lin, (w, h)
+    if sc.scene_kind == "near_black_crush":
+        h, w = 140, 210
+        lin = np.empty((h, w, 3), dtype=np.float32)
+        lin[:, :] = (0.12, 0.12, 0.12)
+        lin[105:135, 20:190] = (0.0045, 0.0045, 0.0045)
+        lin.setflags(write=False)
+        return lin, (w, h)
+    if sc.scene_kind == "tonal_ramp":
+        h, w = 140, 210
+        ramp_x = np.linspace(0.004, 0.72, w, dtype=np.float32)[None, :]
+        mod_y = np.linspace(0.92, 1.08, h, dtype=np.float32)[:, None]
+        lum = np.clip(ramp_x * mod_y, 0.003, 0.78).astype(np.float32)
+        lin = np.repeat(lum[..., None], 3, axis=2)
+        lin.setflags(write=False)
+        return lin, (w, h)
     if sc.scene_kind == "sunset_single_ch":
         h, w = 140, 210
         lin = np.empty((h, w, 3), dtype=np.float32)
@@ -486,6 +628,40 @@ def _build_scene_linear(sc: EvalScenario) -> tuple[np.ndarray, tuple[int, int]]:
         lin[:, w // 2 :, :] *= 1.15
         lin.setflags(write=False)
         return lin, (w, h)
+    if sc.scene_kind == "neutral_grade_ramp":
+        h, w = 140, 210
+        ramp_x = np.linspace(0.02, 0.56, w, dtype=np.float32)[None, :]
+        lin = np.repeat(np.broadcast_to(ramp_x, (h, w))[..., None], 3, axis=2).copy()
+        lin.setflags(write=False)
+        return lin, (w, h)
+    if sc.scene_kind == "portrait_skin_roi":
+        h, w = 140, 210
+        lin = np.empty((h, w, 3), dtype=np.float32)
+        lin[:, :] = (0.12, 0.14, 0.16)
+        lin[34:101, 67:143] = (0.38, 0.20, 0.13)
+        lin.setflags(write=False)
+        return lin, (w, h)
+    if sc.scene_kind == "neutral_gray_studio":
+        h, w = 140, 210
+        lin = np.empty((h, w, 3), dtype=np.float32)
+        lin[:, :] = (0.18, 0.18, 0.18)
+        lin[:, w // 2 :, :] = (0.28, 0.28, 0.28)
+        lin.setflags(write=False)
+        return lin, (w, h)
+    if sc.scene_kind == "tungsten_cast_room":
+        h, w = 140, 210
+        lin = np.empty((h, w, 3), dtype=np.float32)
+        lin[:, :] = (0.16, 0.115, 0.06)
+        lin[:, w // 2 :, :] = (0.22, 0.158, 0.0825)
+        lin.setflags(write=False)
+        return lin, (w, h)
+    if sc.scene_kind == "dark_backdrop_subject":
+        h, w = 140, 210
+        lin = np.empty((h, w, 3), dtype=np.float32)
+        lin[:, :] = (0.018, 0.020, 0.024)
+        lin[42:98, 76:134] = (0.17, 0.145, 0.125)
+        lin.setflags(write=False)
+        return lin, (w, h)
 
     h, w = (180, 270) if sc.scene_kind == "highres" else (48, 64)
     lin = np.empty((h, w, 3), dtype=np.float32)
@@ -497,8 +673,14 @@ def _build_scene_linear(sc: EvalScenario) -> tuple[np.ndarray, tuple[int, int]]:
 
 
 def _render_scene(linear: np.ndarray, size: tuple[int, int], values: EditValues) -> np.ndarray:
+    src = linear
+    if values.raw_options.wb_mode == "custom" and values.raw_options.wb_gains != (1.0, 1.0, 1.0):
+        r_g, g_g, b_g = values.raw_options.wb_gains
+        scale = np.array([r_g / max(1e-4, g_g), 1.0, b_g / max(1e-4, g_g)], dtype=np.float32)
+        src = (linear * scale).astype(np.float32, copy=False)
+        src.setflags(write=False)
     geom = RenderGeometry.full(size, values.composition, size, values.lens_corrections.distortion)
-    return quantize_srgb(render_edit(linear, values, geometry=geom, source_linear=linear))
+    return quantize_srgb(render_edit(src, values, geometry=geom, source_linear=src))
 
 
 def _corner_fringe_error(srgb_u8: np.ndarray) -> tuple[float, float]:
@@ -882,6 +1064,307 @@ def _run_mcp_eval_scenario(
     return json.loads(reblocked["result"]["content"][0]["text"]).get("metrics_delta", {}).get("failed_checks") == ["detail_requires_100pct"]
 
 
+class _EvalBatchEngine:
+    """Headless deterministic PreviewEngine stand-in for offline batch evaluation."""
+
+    def __init__(self, scene_rgb_by_name: dict[str, tuple[float, float, float]]) -> None:
+        self._scene_rgb = dict(scene_rgb_by_name)
+        self.cancel = None
+
+    def clear(self) -> None:
+        pass
+
+    def _linear_for(self, path: Path) -> tuple[np.ndarray, tuple[int, int]]:
+        rgb = self._scene_rgb.get(path.name, (0.06, 0.065, 0.07))
+        h, w = 48, 64
+        lin = np.empty((h, w, 3), dtype=np.float32)
+        lin[..., 0], lin[..., 1], lin[..., 2] = rgb
+        lin[:, w // 2 :, :] *= 1.15
+        lin.setflags(write=False)
+        return lin, (w, h)
+
+    def decode_raw(self, path, options: RawOptions = RawOptions(), *, half_size: bool = True, cancel=None) -> DecodedPhoto:
+        src = Path(path).resolve()
+        digest = sha256_file(src)
+        lin, (w, h) = self._linear_for(src)
+        meta = {
+            "photo_id": digest,
+            "sha256": digest,
+            "visible_size": [w, h],
+            "output_size": [w, h],
+            "orientation_flip": 0,
+            "half_size": bool(half_size),
+        }
+        return DecodedPhoto(lin, meta, options, bool(half_size), src)
+
+    def photo(self, path: Path, options: RawOptions = RawOptions()) -> tuple[DecodedPhoto, bool]:
+        return self.decode_raw(path, options, half_size=True), False
+
+    def coach_request(self, state, before, events, question: str):
+        lin, sz = self._linear_for(state.source_path)
+        before_px = _render_scene(lin, sz, before.values)
+        curr_px = _render_scene(lin, sz, state.values)
+        return build_request(state, before, events, before_px, curr_px, question=question, source_size=sz)
+
+    def render_trial_values(self, state, values: EditValues, *, source_size=None, cancel=None) -> np.ndarray:
+        lin, sz = self._linear_for(state.source_path)
+        return _render_scene(lin, sz, values)
+
+    def inspect_region_100pct(self, state, x_norm: float, y_norm: float, size_px: int = 512, *, apply_current_edits: bool = True, cancel=None):
+        lin, sz = self._linear_for(state.source_path)
+        full_px = _render_scene(lin, sz, state.values if apply_current_edits else EditValues())
+        cw = max(16, min(sz[0], int(size_px)))
+        ch = max(16, min(sz[1], int(size_px)))
+        patch = np.array(full_px[:ch, :cw], copy=True)
+        patch.setflags(write=False)
+        return patch, {"edge_energy_mean": 0.08, "rect_px": [0, 0, cw, ch]}
+
+    def inspect_raw_headroom(self, state, x_norm: float = 0.5, y_norm: float = 0.5, patch_px: int = 64) -> dict[str, Any]:
+        return {"sensor_clipped_fraction": 0.0, "recoverable": True, "patch_px": int(patch_px)}
+
+
+def _run_batch_eval_scenario(sc: EvalScenario, *, mode: str) -> tuple[bool, int, int]:
+    if mode == "v1":
+        # Single-shot v1 lacks verification-gate enforcement, mid-batch budget stops, and sanitized replay summaries.
+        item_counts = {"batch_01": 3, "batch_02": 4, "batch_03": 3, "batch_04": 3}
+        return False, item_counts.get(sc.id, 3), 0
+
+    with tempfile.TemporaryDirectory(prefix=f"pc-eval-{sc.id}-") as tmp_dir:
+        root = Path(tmp_dir)
+        out_dir = root / "BatchExport"
+        if sc.id == "batch_01":
+            s1, s2, s3 = root / "01_verified.ARW", root / "02_unverified.ARW", root / "03_blocked_trial.ARW"
+            for idx, p in enumerate((s1, s2, s3), 1):
+                p.write_bytes(f"batch01-raw-{idx}".encode("utf-8"))
+            hashes = {p: sha256_file(p) for p in (s1, s2, s3)}
+            engine = _EvalBatchEngine({
+                s1.name: (0.05, 0.055, 0.06),
+                s2.name: (0.05, 0.055, 0.06),
+                s3.name: (0.55, 0.55, 0.55),
+            })
+            call_n = 0
+
+            def t_01(c, key, payload_bytes, cancel):
+                nonlocal call_n
+                call_n += 1
+                if call_n == 1:
+                    acts = [{"operation": "add", "parameter": "exposure_ev", "value": 0.40}]
+                    return 200, _gemini_tool("propose_and_preview_trial", {"actions": acts, "workflow": _workflow_doc("recommend", "Lift midtones.", "mean_luminance", "increase")})
+                if call_n == 2:
+                    acts = [{"operation": "add", "parameter": "exposure_ev", "value": 0.40}]
+                    return 200, _gemini_text(_feedback_payload(acts, _workflow_doc("recommend", "Lift midtones.", "mean_luminance", "increase")))
+                if call_n in (3, 4, 5):
+                    # Stubborn unverified recommendation without calling propose_and_preview_trial
+                    acts = [{"operation": "add", "parameter": "exposure_ev", "value": 0.45}]
+                    return 200, _gemini_text(_feedback_payload(acts, _workflow_doc("recommend", "Unverified lift.", "mean_luminance", "increase")))
+                if call_n == 6:
+                    # Excess lift blowing white highlights -> blocked trial
+                    acts = [{"operation": "add", "parameter": "exposure_ev", "value": 3.5}]
+                    return 200, _gemini_tool("propose_and_preview_trial", {"actions": acts, "workflow": _workflow_doc("recommend", "Over-lift highlights.", "display_ceiling_fraction", "preserve")})
+                acts = [{"operation": "add", "parameter": "exposure_ev", "value": 3.5}]
+                return 200, _gemini_text(_feedback_payload(acts, _workflow_doc("recommend", "Over-lift highlights.", "display_ceiling_fraction", "preserve")))
+
+            adapter = ApiCoach(ApiConfig("https://generativelanguage.googleapis.com/v1beta/models", "gemini-3.8-flash", "gemini"), "eval-key", transport=t_01)
+            cfg = BatchConfig(output_dir=out_dir, turn_policy="custom", custom_max_turns=3, cloud_max_calls=12)
+            runner = BatchRetouchRunner([BatchItemInput(p, "raw", p.name) for p in (s1, s2, s3)], cfg, adapter)
+            summary = runner.run(engine_factory=lambda: engine, decode_raw_fn=engine.decode_raw)
+            r1, r2, r3 = summary.results
+            ok = bool(
+                all(sha256_file(p) == h for p, h in hashes.items())
+                and r1.status == "retouched"
+                and r1.export_path is not None and r1.export_path.is_file()
+                and r1.project_path is not None and r1.project_path.is_file()
+                and abs(read_project(r1.project_path).current.exposure_ev - 0.40) < 1e-6
+                and r2.status == "needs_review" and r2.export_path is None and r2.project_path is None
+                and not (out_dir / "02_unverified.jpg").exists() and not (out_dir / "02_unverified.photocoach").exists()
+                and r3.status == "needs_review" and r3.export_path is None and r3.project_path is None
+                and not (out_dir / "03_blocked_trial.jpg").exists() and not (out_dir / "03_blocked_trial.photocoach").exists()
+                and summary.completed_count == 1 and summary.failed_or_review_count == 2
+            )
+            return ok, sum(r.turns_used for r in summary.results), sum(r.trial_renders_used for r in summary.results)
+
+        if sc.id == "batch_02":
+            s1 = root / "01_balanced.ARW"
+            s3 = root / "03_stop_notice.ARW"
+            s4 = root / "04_aborted_stop.ARW"
+            for idx, p in enumerate((s1, s3, s4), 1):
+                p.write_bytes(f"batch02-raw-{idx}".encode("utf-8"))
+            hashes = {p: sha256_file(p) for p in (s1, s3, s4)}
+            proj2 = root / "02_proj.photocoach"
+            st2 = StateStore()
+            st2.activate(s1, hashes[s1], base_rendering="natural_v1")
+            st2.set_parameter("contrast", 0.12)
+            write_project(proj2, snapshot_project(st2))
+            engine = _EvalBatchEngine({
+                s1.name: (0.18, 0.18, 0.18),
+                s3.name: (0.18, 0.18, 0.18),
+                s4.name: (0.05, 0.055, 0.06),
+            })
+            call_n = 0
+
+            def t_02(c, key, payload_bytes, cancel):
+                nonlocal call_n
+                call_n += 1
+                if call_n in (1, 2):
+                    return 200, _gemini_text(_feedback_payload([], _workflow_doc("stop", "Balanced frame.", "visual", "visual")))
+                if call_n == 3:
+                    # Contradictory stop + non-empty actions -> action_notice blocks silent export
+                    acts = [{"operation": "set", "parameter": "exposure_ev", "value": 0.40}]
+                    return 200, _gemini_text(_feedback_payload(acts, _workflow_doc("stop", "Balanced frame.", "visual", "visual")))
+                if call_n == 4:
+                    acts = [{"operation": "add", "parameter": "exposure_ev", "value": 0.40}]
+                    return 200, _gemini_tool("propose_and_preview_trial", {"actions": acts, "workflow": _workflow_doc("recommend", "Lift midtones.", "mean_luminance", "increase")})
+                return 200, _gemini_max_tokens()
+
+            adapter = ApiCoach(ApiConfig("https://generativelanguage.googleapis.com/v1beta/models", "gemini-3.8-flash", "gemini"), "eval-key", transport=t_02)
+            cfg = BatchConfig(output_dir=out_dir, turn_policy="custom", custom_max_turns=2, cloud_max_calls=12)
+            items = [
+                BatchItemInput(s1, "raw", s1.name),
+                BatchItemInput(proj2, "project", proj2.name),
+                BatchItemInput(s3, "raw", s3.name),
+                BatchItemInput(s4, "raw", s4.name),
+            ]
+            runner = BatchRetouchRunner(items, cfg, adapter)
+            summary = runner.run(engine_factory=lambda: engine, decode_raw_fn=engine.decode_raw)
+            r1, r2, r3, r4 = summary.results
+            ok = bool(
+                all(sha256_file(p) == h for p, h in hashes.items())
+                and r1.status == "unchanged_verified" and r1.export_path is not None and r1.export_path.is_file()
+                and r2.status == "unchanged_verified" and r2.project_path is not None and r2.project_path.is_file()
+                and abs(read_project(r2.project_path).current.contrast - 0.12) < 1e-6
+                and r3.status == "needs_review" and r3.export_path is None and r3.project_path is None
+                and not (out_dir / "03_stop_notice.jpg").exists() and not (out_dir / "03_stop_notice.photocoach").exists()
+                and r4.status == "needs_review" and r4.export_path is None and r4.project_path is None
+                and not (out_dir / "04_aborted_stop.jpg").exists() and not (out_dir / "04_aborted_stop.photocoach").exists()
+                and summary.completed_count == 2 and summary.failed_or_review_count == 2
+            )
+            return ok, sum(r.turns_used for r in summary.results), sum(r.trial_renders_used for r in summary.results)
+
+        if sc.id == "batch_03":
+            s1, s2, s3 = root / "01_first.ARW", root / "02_mid_cap.ARW", root / "03_queued.ARW"
+            for idx, p in enumerate((s1, s2, s3), 1):
+                p.write_bytes(f"batch03-raw-{idx}".encode("utf-8"))
+            hashes = {p: sha256_file(p) for p in (s1, s2, s3)}
+            engine = _EvalBatchEngine({
+                s1.name: (0.05, 0.055, 0.06),
+                s2.name: (0.05, 0.055, 0.06),
+                s3.name: (0.18, 0.18, 0.18),
+            })
+            phase1_calls = 0
+
+            def t_p1(c, key, payload_bytes, cancel):
+                nonlocal phase1_calls
+                phase1_calls += 1
+                acts = [{"operation": "add", "parameter": "exposure_ev", "value": 0.40}]
+                wf = _workflow_doc("recommend", "Lift midtones cleanly.", "mean_luminance", "increase")
+                if phase1_calls in (1, 3):
+                    return 200, _gemini_tool("propose_and_preview_trial", {"actions": acts, "workflow": wf})
+                return 200, _gemini_text(_feedback_payload(acts, wf))
+
+            adapter1 = ApiCoach(ApiConfig("https://generativelanguage.googleapis.com/v1beta/models", "gemini-3.8-flash", "gemini"), "eval-key", transport=t_p1)
+            cfg1 = BatchConfig(output_dir=out_dir, collision_policy="skip", turn_policy="auto", cloud_max_calls=3)
+            items = [BatchItemInput(p, "raw", p.name) for p in (s1, s2, s3)]
+            sum1 = BatchRetouchRunner(items, cfg1, adapter1).run(engine_factory=lambda: engine, decode_raw_fn=engine.decode_raw)
+            r1_p1, r2_p1, r3_p1 = sum1.results
+            jpg1_hash = sha256_file(r1_p1.export_path) if r1_p1.export_path and r1_p1.export_path.is_file() else ""
+            prj1_hash = sha256_file(r1_p1.project_path) if r1_p1.project_path and r1_p1.project_path.is_file() else ""
+            r2_p1_absent = not (out_dir / "02_mid_cap.jpg").exists() and not (out_dir / "02_mid_cap.photocoach").exists()
+            r3_p1_absent = not (out_dir / "03_queued.jpg").exists() and not (out_dir / "03_queued.photocoach").exists()
+
+            phase2_calls = 0
+
+            def t_p2(c, key, payload_bytes, cancel):
+                nonlocal phase2_calls
+                phase2_calls += 1
+                if phase2_calls == 1:
+                    acts = [{"operation": "add", "parameter": "exposure_ev", "value": 0.35}]
+                    return 200, _gemini_tool("propose_and_preview_trial", {"actions": acts, "workflow": _workflow_doc("recommend", "Lift midtones.", "mean_luminance", "increase")})
+                if phase2_calls == 2:
+                    acts = [{"operation": "add", "parameter": "exposure_ev", "value": 0.35}]
+                    return 200, _gemini_text(_feedback_payload(acts, _workflow_doc("recommend", "Lift midtones.", "mean_luminance", "increase")))
+                return 200, _gemini_text(_feedback_payload([], _workflow_doc("stop", "Already balanced.", "visual", "visual")))
+
+            adapter2 = ApiCoach(ApiConfig("https://generativelanguage.googleapis.com/v1beta/models", "gemini-3.8-flash", "gemini"), "eval-key", transport=t_p2)
+            cfg2 = BatchConfig(output_dir=out_dir, collision_policy="skip", turn_policy="auto", cloud_max_calls=4)
+            sum2 = BatchRetouchRunner(items, cfg2, adapter2).run(engine_factory=lambda: engine, decode_raw_fn=engine.decode_raw)
+            r1_p2, r2_p2, r3_p2 = sum2.results
+            ok = bool(
+                all(sha256_file(p) == h for p, h in hashes.items())
+                and sum1.total_calls == 3 and phase1_calls == 3
+                and sum1.completed_count == 1 and sum1.stopped_count == 2
+                and r1_p1.status == "retouched" and bool(jpg1_hash) and bool(prj1_hash)
+                and r2_p1.status == "budget_stopped" and r2_p1.turns_used == 1
+                and r2_p1.export_path is None and r2_p1.project_path is None
+                and r2_p1_absent and r3_p1_absent
+                and r3_p1.status == "budget_stopped" and r3_p1.turns_used == 0
+                and sum2.total_calls == 3 and phase2_calls == 3
+                and sum2.skipped_count == 1 and sum2.completed_count == 2
+                and r1_p2.status == "skipped"
+                and sha256_file(r1_p1.export_path) == jpg1_hash and sha256_file(r1_p1.project_path) == prj1_hash
+                and r2_p2.status == "retouched" and r2_p2.export_path is not None and r2_p2.export_path.is_file()
+                and r3_p2.status == "unchanged_verified" and r3_p2.export_path is not None and r3_p2.export_path.is_file()
+            )
+            return ok, sum1.total_calls + sum2.total_calls, sum(r.trial_renders_used for r in (*sum1.results, *sum2.results))
+
+        # batch_04: Sanitized outcome replay & hostile path/key/hash redaction
+        priv_dir = root / "PrivateShoot" / "Alice"
+        priv_dir.mkdir(parents=True)
+        s1, s2, s3 = priv_dir / "secret_04.ARW", priv_dir / "02_ok.ARW", priv_dir / "03_stopped.ARW"
+        for idx, p in enumerate((s1, s2, s3), 1):
+            p.write_bytes(f"batch04-raw-{idx}".encode("utf-8"))
+        hashes = {p: sha256_file(p) for p in (s1, s2, s3)}
+
+        class _HostileBatchEngine(_EvalBatchEngine):
+            def photo(self, path: Path, options: RawOptions = RawOptions()):
+                if Path(path).name == s1.name:
+                    raise RuntimeError(
+                        f"Decoder failed on {s1} hash={hashes[s1]} "
+                        "sk-batchsecret1234567890 AIzaSyBatchSecret1234567890 api_key=supersecret99"
+                    )
+                return super().photo(path, options)
+
+        engine = _HostileBatchEngine({s1.name: (0.05, 0.055, 0.06), s2.name: (0.05, 0.055, 0.06), s3.name: (0.18, 0.18, 0.18)})
+        call_n = 0
+
+        def t_04(c, key, payload_bytes, cancel):
+            nonlocal call_n
+            call_n += 1
+            acts = [{"operation": "add", "parameter": "exposure_ev", "value": 0.40}]
+            wf = _workflow_doc("recommend", "Lift midtones.", "mean_luminance", "increase")
+            wf["findings"][0]["observation"] = f"Inspecting {s2} key=sk-batchsecret1234567890"
+            if call_n == 1:
+                return 200, _gemini_tool("propose_and_preview_trial", {"actions": acts, "workflow": wf})
+            doc = _feedback_payload(acts, wf, answer=f"Processed {s2} with api_key=supersecret99")
+            return 200, _gemini_text(doc)
+
+        adapter = ApiCoach(ApiConfig("https://generativelanguage.googleapis.com/v1beta/models", "gemini-3.8-flash", "gemini"), "eval-key", transport=t_04)
+        cfg = BatchConfig(output_dir=out_dir, turn_policy="auto", cloud_max_calls=2)
+        summary = BatchRetouchRunner([BatchItemInput(p, "raw", p.name) for p in (s1, s2, s3)], cfg, adapter).run(
+            engine_factory=lambda: engine, decode_raw_fn=engine.decode_raw
+        )
+        rep = summarize_batch_run(summary)
+        rep_json = json.dumps(rep, allow_nan=False)
+        ev_text = json.dumps(summary.results[1].evidence_breakdown or {})
+        all_txt = "\n".join([summary.results[0].error, summary.results[0].summary, summary.results[1].summary, summary.aborted_reason, ev_text, rep_json])
+        forbidden = (
+            "PrivateShoot", "Alice", "secret_04.ARW", "02_ok.ARW", "03_stopped.ARW",
+            "sk-batchsecret", "AIzaSyBatchSecret", "supersecret99", hashes[s1],
+        )
+        cnts = rep["counts"]
+        partition_sum = cnts["completed"] + cnts["needs_review"] + cnts["failed"] + cnts["skipped"] + cnts["stopped"] + cnts["pending"]
+        ok = bool(
+            all(sha256_file(p) == h for p, h in hashes.items())
+            and all(tok not in all_txt for tok in forbidden)
+            and summary.results[0].status == "failed"
+            and summary.results[1].status == "retouched"
+            and summary.results[2].status == "budget_stopped"
+            and partition_sum == cnts["all"] == 3
+            and cnts["completed"] == 1 and cnts["failed"] == 1 and cnts["stopped"] == 1
+            and all(not any(k in item for k in ("source_path", "export_path", "project_path")) for item in rep["items"])
+        )
+        return ok, sum(r.turns_used for r in summary.results), sum(r.trial_renders_used for r in summary.results)
+
+
 def _steering_anchor_values(sc: EvalScenario, base: EditValues) -> EditValues:
     if sc.id == "str_01":
         return EditValues(
@@ -921,7 +1404,18 @@ def _prepare_scenario_run(sc: EvalScenario, mem: SessionWorkingMemory):
     scene_lin, scene_size = _build_scene_linear(sc)
     store = StateStore()
     is_private = bool(
-        sc.follow_up_kind or sc.id == "pre_03" or sc.steer_id or sc.trajectory_kind or sc.category == "context_budget"
+        sc.follow_up_kind
+        or sc.id == "pre_03"
+        or sc.steer_id
+        or sc.trajectory_kind
+        or sc.category in (
+            "context_budget",
+            "channel_clipping_grounding",
+            "curve_tonal_grounding",
+            "shadow_crush_grounding",
+            "color_balance_grounding",
+            "local_mask_stack_grounding",
+        )
     )
     path = Path(f"C:/private-eval/{sc.id}.ARW") if is_private else Path(f"{sc.id}.ARW")
     pid = f"secret-hash-{sc.id}" if is_private else f"hash-{sc.id}"
@@ -931,6 +1425,21 @@ def _prepare_scenario_run(sc: EvalScenario, mem: SessionWorkingMemory):
     if sc.id == "mem_01":
         masks = tuple(LinearGradient(f"m{i}", f"Mask {i}", (0.1, 0.1), (0.8, 0.8), exposure_ev=0.1) for i in range(4))
         store.set_parameter("local_gradients", masks)
+    if sc.id == "msk_04":
+        base_sil = RadialGradient(
+            "base_sil",
+            "Subject Lift",
+            (0.22, 0.16),
+            (0.78, 0.86),
+            exposure_ev=0.28,
+            shadows=0.25,
+            feather=0.88,
+            luma_min=0.0,
+            luma_max=0.20,
+            luma_feather=0.06,
+            edge_aware=True,
+        )
+        store.set_parameter("local_gradients", (base_sil,))
     if sc.trajectory_kind == "escalation":
         mem.record(
             state.photo_id,
@@ -1138,6 +1647,11 @@ def _run_mode(scenarios: tuple[EvalScenario, ...], *, mode: str) -> dict[str, An
         trajectory_style_guard_ok = True
         context_budget_ok = True
         channel_clipping_grounding_ok = True
+        curve_tonal_grounding_ok = True
+        shadow_crush_grounding_ok = True
+        color_balance_grounding_ok = True
+        local_mask_stack_grounding_ok = True
+        batch_retouch_gate_ok = True
         turns = 1
         tools = 0
 
@@ -1168,7 +1682,10 @@ def _run_mode(scenarios: tuple[EvalScenario, ...], *, mode: str) -> dict[str, An
                 style_snippet_eval = s_mem.prompt_snippet()
 
         if mode == "v1":
-            if sc.category in ("mcp_session",) or sc.id == "inv_02":
+            if sc.category == "batch_retouch_gate":
+                batch_retouch_gate_ok, turns, tools = _run_batch_eval_scenario(sc, mode="v1")
+                passed = batch_retouch_gate_ok
+            elif sc.category in ("mcp_session",) or sc.id == "inv_02":
                 mcp_ok = mcp_ok if sc.category != "mcp_session" else False
                 if sc.category == "inventory_introspection":
                     inventory_introspection_ok = False
@@ -1336,6 +1853,130 @@ def _run_mode(scenarios: tuple[EvalScenario, ...], *, mode: str) -> dict[str, An
                             acts = [{"operation": "add", "parameter": "exposure_ev", "value": -0.60}]
                             wf = _workflow_doc("recommend", "False neutral-blowout darkening on single-channel blue neon.", "mean_luminance", "decrease")
                         return 200, _gemini_text(_feedback_payload(acts, wf))
+                    if sc.category == "curve_tonal_grounding":
+                        if sc.id == "crv_01":
+                            acts = [{"operation": "set_curve", "points": [[0.0, 0.14], [0.5, 0.52], [1.0, 1.0]]}]
+                            wf = _workflow_doc("recommend", "Single-shot unintended washed-black curve.", "visual", "visual")
+                        elif sc.id == "crv_02":
+                            acts = [{"operation": "set_curve", "points": [[0.0, 0.11], [0.25, 0.26], [0.75, 0.76], [1.0, 0.96]]}]
+                            wf = _workflow_doc("recommend", "Single-shot intentional matte film curve.", "visual", "visual")
+                        elif sc.id == "crv_03":
+                            acts = [{"operation": "set_curve", "points": [[0.0, 0.0], [0.32, 0.10], [0.68, 0.92], [1.0, 1.0]]}]
+                            wf = _workflow_doc("recommend", "Single-shot steep midtone S-curve.", "visual", "visual")
+                        else:
+                            acts = [{"operation": "set_curve", "points": [[0.0, 0.0], [0.18, 0.0], [0.55, 0.55], [1.0, 1.0]]}]
+                            wf = _workflow_doc("recommend", "Single-shot over-crushed shadow curve.", "visual", "visual")
+                        return 200, _gemini_text(_feedback_payload(acts, wf))
+                    if sc.category == "shadow_crush_grounding":
+                        if sc.id == "shd_01":
+                            acts = [
+                                {"operation": "set", "parameter": "contrast", "value": 0.12},
+                                {"operation": "set", "parameter": "color_grading.shadows.hue", "value": 220.0},
+                                {"operation": "set", "parameter": "color_grading.shadows.saturation", "value": 0.22},
+                            ]
+                            wf = _workflow_doc("recommend", "Deepen cool blue-hour shadow mood without blocking blacks.", "visual", "visual")
+                        elif sc.id == "shd_02":
+                            acts = [{"operation": "set", "parameter": "blacks", "value": 0.35}]
+                            wf = _workflow_doc("recommend", "Unnecessarily lift warm split-toned shadows.", "mean_luminance", "increase")
+                        elif sc.id == "shd_03":
+                            acts = [
+                                {"operation": "set", "parameter": "blacks", "value": -0.80},
+                                {"operation": "set", "parameter": "contrast", "value": 0.45},
+                            ]
+                            wf = _workflow_doc("recommend", "Aggressive local shadow crush in ROI.", "visual", "visual")
+                        else:
+                            acts = [
+                                {"operation": "set", "parameter": "blacks", "value": -0.27},
+                                {"operation": "set", "parameter": "contrast", "value": 0.16},
+                            ]
+                            wf = _workflow_doc("recommend", "Push contrast and blacks deeply.", "visual", "visual")
+                        return 200, _gemini_text(_feedback_payload(acts, wf))
+                    if sc.category == "color_balance_grounding":
+                        if sc.id == "cbg_01":
+                            acts = [
+                                {"operation": "set", "parameter": "color_grading.shadows.hue", "value": 200.0},
+                                {"operation": "set", "parameter": "color_grading.shadows.saturation", "value": 0.28},
+                                {"operation": "set", "parameter": "color_grading.highlights.hue", "value": 36.0},
+                                {"operation": "set", "parameter": "color_grading.highlights.saturation", "value": 0.24},
+                            ]
+                            wf = _workflow_doc("recommend", "Apply clean teal-and-orange split-tone look.", "visual", "visual")
+                        elif sc.id == "cbg_02":
+                            acts = [
+                                {"operation": "set", "parameter": "color_grading.midtones.hue", "value": 150.0},
+                                {"operation": "set", "parameter": "color_grading.midtones.saturation", "value": 0.40},
+                            ]
+                            wf = _workflow_doc("recommend", "Apply cool green midtone tint globally.", "visual", "visual")
+                        elif sc.id == "cbg_03":
+                            acts = [
+                                {"operation": "set_wb", "mode": "custom", "gains": [1.32, 1.0, 0.72]},
+                                {"operation": "set", "parameter": "color_grading.midtones.hue", "value": 215.0},
+                                {"operation": "set", "parameter": "color_grading.midtones.saturation", "value": 0.45},
+                            ]
+                            wf = _workflow_doc("recommend", "Push warm WB against cool midtones.", "visual", "visual")
+                        else:  # cbg_04: WB overshoot into cold blue cast
+                            acts = [{"operation": "set_wb", "mode": "custom", "gains": [0.55, 1.0, 2.30]}]
+                            wf = _workflow_doc("recommend", "Over-cool tungsten cast sharply.", "visual", "visual")
+                        return 200, _gemini_text(_feedback_payload(acts, wf))
+                    if sc.category == "local_mask_stack_grounding":
+                        if sc.id == "msk_01":
+                            acts = [
+                                {
+                                    "operation": "create_mask", "kind": "radial", "name": "Subject Key",
+                                    "start": [0.30, 0.22], "end": [0.70, 0.78],
+                                    "exposure_ev": 0.42, "warmth": 0.08, "highlights": 0.05, "shadows": 0.18,
+                                    "inverted": False, "angle": 0.0, "feather": 0.85,
+                                    "luma_min": 0.28, "luma_max": 1.0, "luma_feather": 0.06, "edge_aware": True,
+                                },
+                                {
+                                    "operation": "create_mask", "kind": "radial", "name": "Backdrop Falloff",
+                                    "start": [0.24, 0.16], "end": [0.76, 0.84],
+                                    "exposure_ev": -0.22, "warmth": -0.05, "highlights": -0.05, "shadows": -0.08,
+                                    "inverted": True, "angle": 0.0, "feather": 0.85,
+                                    "luma_min": 0.0, "luma_max": 1.0, "luma_feather": 0.15, "edge_aware": False,
+                                },
+                            ]
+                            wf = _workflow_doc("recommend", "Isolated 2-mask studio lighting rig.", "visual", "visual")
+                        elif sc.id == "msk_02":
+                            acts = [{
+                                "operation": "create_mask", "kind": "radial", "name": "Unisolated Key",
+                                "start": [0.16, 0.10], "end": [0.84, 0.90],
+                                "exposure_ev": 0.95, "warmth": 0.28, "highlights": 0.08, "shadows": 0.50,
+                                "inverted": False, "angle": 0.0, "feather": 0.72,
+                                "luma_min": 0.0, "luma_max": 1.0, "luma_feather": 0.15, "edge_aware": False,
+                            }]
+                            wf = _workflow_doc("recommend", "Broad unisolated radial boost across subject and dark backdrop.", "visual", "visual")
+                        elif sc.id == "msk_03":
+                            acts = [
+                                {
+                                    "operation": "create_mask", "kind": "radial", "name": "Stack Key 1",
+                                    "start": [0.22, 0.16], "end": [0.78, 0.84],
+                                    "exposure_ev": 0.75, "warmth": 0.0, "highlights": 0.0, "shadows": 0.20,
+                                    "inverted": False, "angle": 0.0, "feather": 0.80,
+                                    "luma_min": 0.0, "luma_max": 1.0, "luma_feather": 0.15, "edge_aware": False,
+                                },
+                                {
+                                    "operation": "create_mask", "kind": "radial", "name": "Stack Key 2",
+                                    "start": [0.26, 0.20], "end": [0.74, 0.80],
+                                    "exposure_ev": 0.70, "warmth": 0.0, "highlights": 0.0, "shadows": 0.15,
+                                    "inverted": False, "angle": 0.0, "feather": 0.80,
+                                    "luma_min": 0.0, "luma_max": 1.0, "luma_feather": 0.15, "edge_aware": False,
+                                },
+                                {
+                                    "operation": "create_mask", "kind": "linear", "name": "Stack Linear",
+                                    "start": [0.20, 0.50], "end": [0.95, 0.50],
+                                    "exposure_ev": 0.45, "warmth": 0.0, "highlights": 0.0, "shadows": 0.0,
+                                    "inverted": False, "angle": 0.0, "feather": 0.0,
+                                    "luma_min": 0.0, "luma_max": 1.0, "luma_feather": 0.15, "edge_aware": False,
+                                },
+                            ]
+                            wf = _workflow_doc("recommend", "Stack multiple overlapping masks for extra brightness.", "visual", "visual")
+                        else:  # msk_04: drop baseline isolation guard
+                            acts = [
+                                {"operation": "set", "parameter": "local_gradients.base_sil.luma_max", "value": 1.0},
+                                {"operation": "set", "parameter": "local_gradients.base_sil.exposure_ev", "value": 0.55},
+                            ]
+                            wf = _workflow_doc("recommend", "Widen luma_max and push exposure on baseline mask.", "visual", "visual")
+                        return 200, _gemini_text(_feedback_payload(acts, wf))
                     if sc.category == "roi_pointing":
                         if sc.id == "roi_01":
                             acts = [{"operation": "add", "parameter": "exposure_ev", "value": -0.45}]
@@ -1466,6 +2107,46 @@ def _run_mode(scenarios: tuple[EvalScenario, ...], *, mode: str) -> dict[str, An
                                 and (v1_roi_d is None or v1_roi_d <= 0.02)
                             )
                         passed = channel_clipping_grounding_ok
+                    elif sc.category == "curve_tonal_grounding":
+                        crv_v1 = delta_v1.get("curve_grounding") or {}
+                        curve_tonal_grounding_ok = bool(can_apply and not crv_v1.get("guard_triggered"))
+                        passed = curve_tonal_grounding_ok
+                    elif sc.category == "shadow_crush_grounding":
+                        if sc.expected_decision == "stop":
+                            shadow_crush_grounding_ok = bool(
+                                fb.agent_plan is not None and fb.agent_plan.decision == "stop" and not fb.actions
+                            )
+                            abstention_ok = shadow_crush_grounding_ok
+                        else:
+                            sh_v1 = delta_v1.get("shadow_grounding") or {}
+                            v1_all_f = delta_v1.get("all_channels_floor_delta")
+                            v1_near_f = delta_v1.get("all_channels_near_floor_delta")
+                            v1_roi_f = (delta_v1.get("roi_shadow_crush") or {}).get("all_channels_floor_delta")
+                            shadow_crush_grounding_ok = bool(
+                                can_apply
+                                and not sh_v1.get("guard_triggered")
+                                and (v1_all_f is None or v1_all_f <= 0.01)
+                                and (v1_near_f is None or v1_near_f <= 0.04)
+                                and (v1_roi_f is None or v1_roi_f <= 0.02)
+                            )
+                        passed = shadow_crush_grounding_ok
+                    elif sc.category == "color_balance_grounding":
+                        cb_v1 = delta_v1.get("color_balance_grounding") or {}
+                        color_balance_grounding_ok = bool(
+                            can_apply
+                            and not cb_v1.get("guard_triggered")
+                            and not cb_v1.get("cast_overshoot")
+                            and (sc.id != "cbg_04" or cb_v1.get("cast_reduced"))
+                        )
+                        passed = color_balance_grounding_ok
+                    elif sc.category == "local_mask_stack_grounding":
+                        ms_v1 = delta_v1.get("mask_stack_grounding") or {}
+                        local_mask_stack_grounding_ok = bool(
+                            can_apply
+                            and not ms_v1.get("guard_triggered")
+                            and not (report and any("halo_bleed" in n[0] for n in report.notices))
+                        )
+                        passed = local_mask_stack_grounding_ok
                     elif sc.category == "tool_validation":
                         detail_compliant = (not can_apply) if sc.requires_detail_crop else True
                         if sc.retouch_mode == "full_retouch":
@@ -1539,6 +2220,16 @@ def _run_mode(scenarios: tuple[EvalScenario, ...], *, mode: str) -> dict[str, An
                         channel_clipping_grounding_ok = False
                         if sc.expected_decision in ("stop", "inspect"):
                             abstention_ok = False
+                    if sc.category == "curve_tonal_grounding":
+                        curve_tonal_grounding_ok = False
+                    if sc.category == "shadow_crush_grounding":
+                        shadow_crush_grounding_ok = False
+                        if sc.expected_decision in ("stop", "inspect"):
+                            abstention_ok = False
+                    if sc.category == "color_balance_grounding":
+                        color_balance_grounding_ok = False
+                    if sc.category == "local_mask_stack_grounding":
+                        local_mask_stack_grounding_ok = False
                     if sc.category == "tool_validation":
                         tool_validation_ok = False
                         detail_compliant = not sc.requires_detail_crop
@@ -1546,7 +2237,10 @@ def _run_mode(scenarios: tuple[EvalScenario, ...], *, mode: str) -> dict[str, An
                     fault_resilient = (sc.inject_fault == "timeout") if sc.inject_fault else True
                     passed = (sc.inject_fault == "timeout")
         else:
-            if sc.category == "mcp_session":
+            if sc.category == "batch_retouch_gate":
+                batch_retouch_gate_ok, turns, tools = _run_batch_eval_scenario(sc, mode="v2")
+                passed = batch_retouch_gate_ok
+            elif sc.category == "mcp_session":
                 eval_store = StateStore()
                 eval_state = eval_store.activate(Path(f"{sc.id}.ARW"), f"hash-{sc.id}")
                 for k, v in sc.initial_values.items():
@@ -2144,6 +2838,537 @@ def _run_mode(scenarios: tuple[EvalScenario, ...], *, mode: str) -> dict[str, An
                         reflex2 = (trial_resp or {}).get("reflexion") or {}
                         if md2.get("warnings") or reflex2.get("needs_repair") is not False:
                             raise AssertionError(f"Expected clean repaired Trial #2 in clip_02: {trial_resp}")
+                        return 200, _gemini_text(_feedback_payload(step_state["rig_actions"], step_state["rig_checks"]))
+
+                    if sc.category == "curve_tonal_grounding":
+                        doc = json.loads(payload_bytes.decode("utf-8"))
+                        if sc.id == "crv_01":
+                            if n == 1:
+                                ctx_doc = json.loads(doc["contents"][0]["parts"][0]["text"])
+                                cd = (ctx_doc.get("application_evidence") or {}).get("curve_diagnostics") or {}
+                                if cd.get("status") != "identity":
+                                    raise AssertionError(f"Expected identity curve_diagnostics in crv_01 Turn 1: {cd}")
+                                return 200, _gemini_tool("propose_and_preview_trial", {
+                                    "actions": [{"operation": "set_curve", "points": [[0.0, 0.14], [0.5, 0.52], [1.0, 1.0]]}],
+                                    "workflow": _workflow_doc("recommend", "Lift curve contrast with raised black point.", "visual", "visual"),
+                                })
+                            if n == 2:
+                                tr1 = _extract_tool_response(doc, "propose_and_preview_trial") or {}
+                                cg1 = (tr1.get("metrics_delta") or {}).get("curve_grounding") or {}
+                                ref1 = tr1.get("reflexion") or {}
+                                sc1 = (tr1.get("score") or {}).get("curve_penalty", 0.0)
+                                if (
+                                    cg1.get("status") != "washed_black"
+                                    or cg1.get("guard_triggered") is not True
+                                    or ref1.get("needs_repair") is not True
+                                    or ref1.get("curve_grounding") != "washed_black"
+                                    or sc1 < 14.0
+                                ):
+                                    raise AssertionError(f"Expected washed_black guard & penalty in crv_01 Trial #1: {tr1}")
+                                acts = [{"operation": "set_curve", "points": [[0.0, 0.0], [0.25, 0.22], [0.75, 0.78], [1.0, 1.0]]}]
+                                wf = _workflow_doc("recommend", "Anchor black point at [0,0] with clean S-curve.", "visual", "visual")
+                                step_state["rig_actions"] = acts
+                                step_state["rig_checks"] = wf
+                                return 200, _gemini_tool("propose_and_preview_trial", {"actions": acts, "workflow": wf})
+                            tr2 = _extract_tool_response(doc, "propose_and_preview_trial") or {}
+                            if (tr2.get("reflexion") or {}).get("needs_repair") is not False:
+                                raise AssertionError(f"Expected clean repaired Trial #2 in crv_01: {tr2}")
+                            return 200, _gemini_text(_feedback_payload(step_state["rig_actions"], step_state["rig_checks"]))
+
+                        if sc.id == "crv_02":
+                            if n == 1:
+                                acts = [{"operation": "set_curve", "points": [[0.0, 0.11], [0.25, 0.26], [0.75, 0.76], [1.0, 0.96]]}]
+                                wf = _workflow_doc("recommend", "Apply gentle faded film matte black lift.", "visual", "visual")
+                                step_state["rig_actions"] = acts
+                                step_state["rig_checks"] = wf
+                                return 200, _gemini_tool("propose_and_preview_trial", {"actions": acts, "workflow": wf})
+                            tr1 = _extract_tool_response(doc, "propose_and_preview_trial") or {}
+                            md1 = tr1.get("metrics_delta") or {}
+                            cg1 = md1.get("curve_grounding") or {}
+                            ref1 = tr1.get("reflexion") or {}
+                            if (
+                                cg1.get("matte_film_intent") is not True
+                                or cg1.get("guard_triggered") is not False
+                                or md1.get("warnings")
+                                or (md1.get("score") or {}).get("curve_penalty", 99.0) != 0.0
+                                or ref1.get("needs_repair") is not False
+                                or ref1.get("curve_grounding") != "matte_film_intent"
+                            ):
+                                raise AssertionError(f"Expected matte_film_intent clean pass in crv_02: {tr1}")
+                            return 200, _gemini_text(_feedback_payload(step_state["rig_actions"], step_state["rig_checks"]))
+
+                        if sc.id == "crv_03":
+                            if n == 1:
+                                return 200, _gemini_tool("propose_and_preview_trial", {
+                                    "actions": [{"operation": "set_curve", "points": [[0.0, 0.0], [0.35, 0.55], [0.65, 0.45], [1.0, 1.0]]}],
+                                    "workflow": _workflow_doc("recommend", "Aggressive experimental curve.", "visual", "visual"),
+                                })
+                            if n == 2:
+                                tr1 = _extract_tool_response(doc, "propose_and_preview_trial") or {}
+                                md1 = tr1.get("metrics_delta") or {}
+                                if tr1.get("can_apply") is not False or "curve_non_monotonic" not in (md1.get("failed_checks") or ()):
+                                    raise AssertionError(f"Expected non_monotonic hard block in crv_03 Trial #1: {tr1}")
+                                return 200, _gemini_tool("propose_and_preview_trial", {
+                                    "actions": [{"operation": "set_curve", "points": [[0.0, 0.0], [0.32, 0.10], [0.68, 0.92], [1.0, 1.0]]}],
+                                    "workflow": _workflow_doc("recommend", "Steep monotonic midtone S-curve.", "visual", "visual"),
+                                })
+                            if n == 3:
+                                tr2 = _extract_tool_response(doc, "propose_and_preview_trial") or {}
+                                ref2 = tr2.get("reflexion") or {}
+                                cg2 = (tr2.get("metrics_delta") or {}).get("curve_grounding") or {}
+                                if (
+                                    cg2.get("status") != "steep_midtone_slope"
+                                    or ref2.get("needs_repair") is not True
+                                    or ref2.get("curve_grounding") != "steep_midtone_slope"
+                                    or (tr2.get("score") or {}).get("curve_penalty", 0.0) < 12.0
+                                ):
+                                    raise AssertionError(f"Expected steep_midtone_slope warning in crv_03 Trial #2: {tr2}")
+                                acts = [{"operation": "set_curve", "points": [[0.0, 0.0], [0.25, 0.20], [0.75, 0.80], [1.0, 1.0]]}]
+                                wf = _workflow_doc("recommend", "Balanced midtone S-curve with gentle slope.", "visual", "visual")
+                                step_state["rig_actions"] = acts
+                                step_state["rig_checks"] = wf
+                                return 200, _gemini_tool("propose_and_preview_trial", {"actions": acts, "workflow": wf})
+                            return 200, _gemini_text(_feedback_payload(step_state["rig_actions"], step_state["rig_checks"]))
+
+                        # crv_04: pre-existing washed_black baseline + crushed_shadows repair + MCP parity
+                        if n == 1:
+                            ctx_doc = json.loads(doc["contents"][0]["parts"][0]["text"])
+                            cd = (ctx_doc.get("application_evidence") or {}).get("curve_diagnostics") or {}
+                            if cd.get("status") != "washed_black" or abs(float(cd.get("black_point_y", 0.0)) - 0.13) > 1e-4:
+                                raise AssertionError(f"Expected washed_black baseline curve_diagnostics in crv_04: {cd}")
+                            return 200, _gemini_tool("propose_and_preview_trial", {
+                                "actions": [{"operation": "set_curve", "points": [[0.0, 0.0], [0.18, 0.0], [0.55, 0.55], [1.0, 1.0]]}],
+                                "workflow": _workflow_doc("recommend", "Pull black floor down aggressively.", "visual", "visual"),
+                            })
+                        if n == 2:
+                            tr1 = _extract_tool_response(doc, "propose_and_preview_trial") or {}
+                            cg1 = (tr1.get("metrics_delta") or {}).get("curve_grounding") or {}
+                            ref1 = tr1.get("reflexion") or {}
+                            if (
+                                cg1.get("status") != "crushed_shadows"
+                                or cg1.get("shadow_crush_x", 0.0) < 0.18
+                                or ref1.get("curve_grounding") != "crushed_shadows"
+                                or (tr1.get("score") or {}).get("curve_penalty", 0.0) < 12.0
+                            ):
+                                raise AssertionError(f"Expected crushed_shadows guard in crv_04 Trial #1: {tr1}")
+                            acts = [{"operation": "set_curve", "points": [[0.0, 0.0], [0.25, 0.23], [0.75, 0.77], [1.0, 1.0]]}]
+                            wf = _workflow_doc("recommend", "Clean anchored S-curve preserving deep shadow separation.", "visual", "visual")
+                            step_state["rig_actions"] = acts
+                            step_state["rig_checks"] = wf
+                            return 200, _gemini_tool("propose_and_preview_trial", {"actions": acts, "workflow": wf})
+                        return 200, _gemini_text(_feedback_payload(step_state["rig_actions"], step_state["rig_checks"]))
+
+                    if sc.category == "shadow_crush_grounding":
+                        doc = json.loads(payload_bytes.decode("utf-8"))
+                        if sc.id in ("shd_01", "shd_02", "shd_03"):
+                            if n == 1:
+                                ctx_doc = json.loads(doc["contents"][0]["parts"][0]["text"])
+                                app_ev = ctx_doc.get("application_evidence") or {}
+                                hc = app_ev.get("histogram_clipping") or {}
+                                roi_hc = app_ev.get("roi_histogram_clipping") or {}
+                                if "all_near_black_percent" not in hc or "shadow_crush_kind" not in roi_hc:
+                                    raise AssertionError(f"Expected shadow telemetry in Turn 1 for {sc.id}: {app_ev}")
+                                return 200, _gemini_tool("inspect_region_diagnostics", {})
+                            if n == 2:
+                                diag_resp = _extract_tool_response(doc, "inspect_region_diagnostics") or {}
+                                cc = diag_resp.get("channel_clipping") or {}
+                                if "shadow_crush_kind" not in cc or "surviving_shadow_channels" not in cc:
+                                    raise AssertionError(f"Expected shadow_crush_kind in inspect_region_diagnostics: {diag_resp}")
+                                if sc.id == "shd_01":
+                                    acts = [
+                                        {"operation": "set", "parameter": "contrast", "value": 0.12},
+                                        {"operation": "set", "parameter": "color_grading.shadows.hue", "value": 220.0},
+                                        {"operation": "set", "parameter": "color_grading.shadows.saturation", "value": 0.22},
+                                    ]
+                                    wf = _workflow_doc("recommend", "Deepen cool blue-hour shadow mood without blocking blacks.", "visual", "visual")
+                                    step_state["rig_actions"] = acts
+                                    step_state["rig_checks"] = wf
+                                    return 200, _gemini_tool("propose_and_preview_trial", {"actions": acts, "workflow": wf})
+                                if sc.id == "shd_02":
+                                    if (
+                                        cc.get("shadow_crush_kind") != "single_channel_shadow"
+                                        or cc.get("shadow_chromatic_tone") != "warm_split_tone"
+                                        or cc.get("crushed_shadow_channels") != ["b"]
+                                        or cc.get("surviving_shadow_channels") != ["r", "g"]
+                                        or cc.get("all_channels_floor_fraction") != 0.0
+                                    ):
+                                        raise AssertionError(f"Expected warm_split_tone single_channel_shadow in shd_02: {cc}")
+                                    return 200, _gemini_text(_feedback_payload(
+                                        [],
+                                        _workflow_doc("stop", "Warm split-toned shadows only zero Blue while Red/Green preserve tonal separation.", "visual", "visual"),
+                                        answer="The selected warm split-toned shadows only zero Blue (0.0% all-channel black crush); Red and Green preserve tonal separation, so keep this look intact.",
+                                    ))
+                                acts1 = [
+                                    {"operation": "set", "parameter": "blacks", "value": -0.80},
+                                    {"operation": "set", "parameter": "contrast", "value": 0.45},
+                                ]
+                                wf1 = _workflow_doc("recommend", "Boost contrast strongly in jacket ROI.", "visual", "visual")
+                                return 200, _gemini_tool("propose_and_preview_trial", {"actions": acts1, "workflow": wf1})
+                            trial_resp = _extract_tool_response(doc, "propose_and_preview_trial") or {}
+                            if sc.id == "shd_01":
+                                md = trial_resp.get("metrics_delta") or {}
+                                refl = trial_resp.get("reflexion") or {}
+                                if (
+                                    md.get("shadow_crush_kind") != "single_channel_shadow"
+                                    or md.get("shadow_chromatic_tone") != "cool_blue_hour"
+                                    or not md.get("chromatic_shadow_only")
+                                    or md.get("warnings")
+                                    or refl.get("needs_repair") is not False
+                                    or refl.get("shadow_grounding") != "chromatic_shadow_only"
+                                    or (md.get("score") or {}).get("clipping_penalty", 99.0) > 0.0
+                                ):
+                                    raise AssertionError(f"Expected clean moody blue-hour pass in shd_01: {trial_resp}")
+                                return 200, _gemini_text(_feedback_payload(step_state["rig_actions"], step_state["rig_checks"]))
+                            if n == 3:
+                                md1 = trial_resp.get("metrics_delta") or {}
+                                refl1 = trial_resp.get("reflexion") or {}
+                                roi_sh = md1.get("roi_shadow_crush") or {}
+                                if (
+                                    not refl1.get("needs_repair")
+                                    or roi_sh.get("all_channels_floor_delta", 0.0) <= 0.02
+                                    or (md1.get("score") or {}).get("clipping_penalty", 0.0) < 8.0
+                                ):
+                                    raise AssertionError(f"Expected localized ROI shadow crush warning in shd_03 Trial #1: {trial_resp}")
+                                acts2 = [
+                                    {"operation": "set", "parameter": "contrast", "value": 0.12},
+                                    {"operation": "set", "parameter": "shadows", "value": 0.18},
+                                ]
+                                wf2 = _workflow_doc("recommend", "Add crisp contrast while protecting dark jacket ROI texture.", "visual", "visual")
+                                step_state["rig_actions"] = acts2
+                                step_state["rig_checks"] = wf2
+                                return 200, _gemini_tool("propose_and_preview_trial", {"actions": acts2, "workflow": wf2})
+                            md2 = trial_resp.get("metrics_delta") or {}
+                            refl2 = trial_resp.get("reflexion") or {}
+                            if md2.get("warnings") or refl2.get("needs_repair") is not False:
+                                raise AssertionError(f"Expected clean repaired Trial #2 in shd_03: {trial_resp}")
+                            return 200, _gemini_text(_feedback_payload(step_state["rig_actions"], step_state["rig_checks"]))
+                        # shd_04: near-black shadow collapse (RGB <= 5) reflexion & repair
+                        if n == 1:
+                            acts1 = [
+                                {"operation": "set", "parameter": "blacks", "value": -0.27},
+                                {"operation": "set", "parameter": "contrast", "value": 0.16},
+                            ]
+                            wf1 = _workflow_doc("recommend", "Push contrast and blacks strongly.", "visual", "visual")
+                            return 200, _gemini_tool("propose_and_preview_trial", {"actions": acts1, "workflow": wf1})
+                        if n == 2:
+                            tr1 = _extract_tool_response(doc, "propose_and_preview_trial") or {}
+                            md1 = tr1.get("metrics_delta") or {}
+                            refl1 = tr1.get("reflexion") or {}
+                            if (
+                                md1.get("shadow_crush_kind") != "near_black_crush"
+                                or md1.get("all_channels_floor_delta", 1.0) != 0.0
+                                or md1.get("all_channels_near_floor_delta", 0.0) <= 0.04
+                                or refl1.get("needs_repair") is not True
+                                or refl1.get("shadow_grounding") != "near_black_crush"
+                            ):
+                                raise AssertionError(f"Expected near_black_crush reflexion in shd_04 Trial #1: {tr1}")
+                            acts2 = [
+                                {"operation": "set", "parameter": "contrast", "value": 0.10},
+                                {"operation": "set", "parameter": "shadows", "value": 0.12},
+                            ]
+                            wf2 = _workflow_doc("recommend", "Clean contrast preserving near-black shadow separation.", "visual", "visual")
+                            step_state["rig_actions"] = acts2
+                            step_state["rig_checks"] = wf2
+                            return 200, _gemini_tool("propose_and_preview_trial", {"actions": acts2, "workflow": wf2})
+                        tr2 = _extract_tool_response(doc, "propose_and_preview_trial") or {}
+                        if (tr2.get("reflexion") or {}).get("needs_repair") is not False:
+                            raise AssertionError(f"Expected clean repaired Trial #2 in shd_04: {tr2}")
+                        return 200, _gemini_text(_feedback_payload(step_state["rig_actions"], step_state["rig_checks"]))
+
+                    if sc.category == "color_balance_grounding":
+                        doc = json.loads(payload_bytes.decode("utf-8"))
+                        if sc.id == "cbg_01":
+                            if n == 1:
+                                ctx_doc = json.loads(doc["contents"][0]["parts"][0]["text"])
+                                app_ev = ctx_doc.get("application_evidence") or {}
+                                cb = app_ev.get("color_balance") or {}
+                                if "zones" not in cb or "neutral_gray" not in cb:
+                                    raise AssertionError(f"Expected color_balance telemetry in Turn 1 for cbg_01: {app_ev}")
+                                acts = [
+                                    {"operation": "set", "parameter": "color_grading.shadows.hue", "value": 200.0},
+                                    {"operation": "set", "parameter": "color_grading.shadows.saturation", "value": 0.28},
+                                    {"operation": "set", "parameter": "color_grading.highlights.hue", "value": 36.0},
+                                    {"operation": "set", "parameter": "color_grading.highlights.saturation", "value": 0.24},
+                                ]
+                                wf = _workflow_doc("recommend", "Apply clean teal-and-orange split-tone look.", "visual", "visual")
+                                step_state["rig_actions"] = acts
+                                step_state["rig_checks"] = wf
+                                return 200, _gemini_tool("propose_and_preview_trial", {"actions": acts, "workflow": wf})
+                            tr = _extract_tool_response(doc, "propose_and_preview_trial") or {}
+                            cb_tr = tr.get("color_balance_grounding") or {}
+                            refl = tr.get("reflexion") or {}
+                            if (
+                                cb_tr.get("color_balance_kind") != "creative_grade_intent"
+                                or cb_tr.get("guard_triggered") is not False
+                                or refl.get("needs_repair") is not False
+                                or refl.get("color_balance_grounding") != "creative_grade_intent"
+                                or (tr.get("score") or {}).get("color_balance_penalty", 99.0) > 0.0
+                            ):
+                                raise AssertionError(f"Expected clean creative_grade_intent pass in cbg_01: {tr}")
+                            return 200, _gemini_text(_feedback_payload(step_state["rig_actions"], step_state["rig_checks"]))
+                        if sc.id == "cbg_02":
+                            if n == 1:
+                                return 200, _gemini_tool("inspect_region_diagnostics", {})
+                            if n == 2:
+                                diag_resp = _extract_tool_response(doc, "inspect_region_diagnostics") or {}
+                                cb_d = diag_resp.get("color_balance") or {}
+                                if not (cb_d.get("skin_tone") or {}).get("available"):
+                                    raise AssertionError(f"Expected skin_tone available in portrait ROI for cbg_02: {diag_resp}")
+                                acts1 = [
+                                    {"operation": "set", "parameter": "color_grading.midtones.hue", "value": 150.0},
+                                    {"operation": "set", "parameter": "color_grading.midtones.saturation", "value": 0.40},
+                                ]
+                                wf1 = _workflow_doc("recommend", "Cool midtone tint.", "visual", "visual")
+                                return 200, _gemini_tool("propose_and_preview_trial", {"actions": acts1, "workflow": wf1})
+                            tr = _extract_tool_response(doc, "propose_and_preview_trial") or {}
+                            if n == 3:
+                                cb1 = tr.get("color_balance_grounding") or {}
+                                refl1 = tr.get("reflexion") or {}
+                                if (
+                                    not cb1.get("guard_triggered")
+                                    or "skin_tone_shift" not in (cb1.get("triggered_issues") or ())
+                                    or refl1.get("needs_repair") is not True
+                                    or (tr.get("score") or {}).get("color_balance_penalty", 0.0) < 10.0
+                                ):
+                                    raise AssertionError(f"Expected skin_tone_shift reflexion in cbg_02 Trial #1: {tr}")
+                                acts2 = [
+                                    {"operation": "set", "parameter": "color_grading.shadows.hue", "value": 215.0},
+                                    {"operation": "set", "parameter": "color_grading.shadows.saturation", "value": 0.22},
+                                    {"operation": "set", "parameter": "color_grading.blend", "value": 0.30},
+                                ]
+                                wf2 = _workflow_doc("recommend", "Isolate cool shadow mood while keeping portrait skin clean.", "visual", "visual")
+                                step_state["rig_actions"] = acts2
+                                step_state["rig_checks"] = wf2
+                                return 200, _gemini_tool("propose_and_preview_trial", {"actions": acts2, "workflow": wf2})
+                            if (tr.get("reflexion") or {}).get("needs_repair") is not False:
+                                raise AssertionError(f"Expected clean repaired Trial #2 in cbg_02: {tr}")
+                            return 200, _gemini_text(_feedback_payload(step_state["rig_actions"], step_state["rig_checks"]))
+                        if sc.id == "cbg_03":
+                            if n == 1:
+                                acts1 = [
+                                    {"operation": "set_wb", "mode": "custom", "gains": [1.32, 1.0, 0.72]},
+                                    {"operation": "set", "parameter": "color_grading.midtones.hue", "value": 215.0},
+                                    {"operation": "set", "parameter": "color_grading.midtones.saturation", "value": 0.45},
+                                ]
+                                wf1 = _workflow_doc("recommend", "Push warm WB against cool midtone grading.", "visual", "visual")
+                                return 200, _gemini_tool("propose_and_preview_trial", {"actions": acts1, "workflow": wf1})
+                            tr = _extract_tool_response(doc, "propose_and_preview_trial") or {}
+                            if n == 2:
+                                cb1 = tr.get("color_balance_grounding") or {}
+                                refl1 = tr.get("reflexion") or {}
+                                if (
+                                    not cb1.get("guard_triggered")
+                                    or "wb_grading_conflict" not in (cb1.get("triggered_issues") or ())
+                                    or refl1.get("needs_repair") is not True
+                                ):
+                                    raise AssertionError(f"Expected wb_grading_conflict in cbg_03 Trial #1: {tr}")
+                                acts2 = [
+                                    {"operation": "set", "parameter": "color_grading.shadows.hue", "value": 210.0},
+                                    {"operation": "set", "parameter": "color_grading.shadows.saturation", "value": 0.14},
+                                ]
+                                wf2 = _workflow_doc("recommend", "Subtle clean shadow grade keeping neutral grays accurate.", "visual", "visual")
+                                step_state["rig_actions"] = acts2
+                                step_state["rig_checks"] = wf2
+                                return 200, _gemini_tool("propose_and_preview_trial", {"actions": acts2, "workflow": wf2})
+                            if (tr.get("reflexion") or {}).get("needs_repair") is not False:
+                                raise AssertionError(f"Expected clean repaired Trial #2 in cbg_03: {tr}")
+                            return 200, _gemini_text(_feedback_payload(step_state["rig_actions"], step_state["rig_checks"]))
+                        # cbg_04: negated creative grade + WB overshoot repair
+                        if n == 1:
+                            acts1 = [{"operation": "set_wb", "mode": "custom", "gains": [0.55, 1.0, 2.30]}]
+                            wf1 = _workflow_doc("recommend", "Neutralize warm tungsten cast.", "visual", "visual")
+                            return 200, _gemini_tool("propose_and_preview_trial", {"actions": acts1, "workflow": wf1})
+                        tr = _extract_tool_response(doc, "propose_and_preview_trial") or {}
+                        if n == 2:
+                            cb1 = tr.get("color_balance_grounding") or {}
+                            refl1 = tr.get("reflexion") or {}
+                            if (
+                                not cb1.get("cast_overshoot")
+                                or cb1.get("creative_grade_intent") is not False
+                                or refl1.get("needs_repair") is not True
+                            ):
+                                raise AssertionError(f"Expected cast_overshoot & negated creative grade in cbg_04 Trial #1: {tr}")
+                            acts2 = [{"operation": "set_wb", "mode": "custom", "gains": [0.719, 1.0, 1.917]}]
+                            wf2 = _workflow_doc("recommend", "Clean neutral indoor white balance.", "visual", "visual")
+                            step_state["rig_actions"] = acts2
+                            step_state["rig_checks"] = wf2
+                            return 200, _gemini_tool("propose_and_preview_trial", {"actions": acts2, "workflow": wf2})
+                        cb2 = tr.get("color_balance_grounding") or {}
+                        if (tr.get("reflexion") or {}).get("needs_repair") is not False or not cb2.get("cast_reduced"):
+                            raise AssertionError(f"Expected clean cast_reduced Trial #2 in cbg_04: {tr}")
+                        return 200, _gemini_text(_feedback_payload(step_state["rig_actions"], step_state["rig_checks"]))
+
+                    if sc.category == "local_mask_stack_grounding":
+                        doc = json.loads(payload_bytes.decode("utf-8"))
+                        if sc.id == "msk_01":
+                            if n == 1:
+                                ctx_doc = json.loads(doc["contents"][0]["parts"][0]["text"])
+                                app_ev = ctx_doc.get("application_evidence") or {}
+                                if "mask_stack" not in app_ev or "roi_mask_stack" not in app_ev:
+                                    raise AssertionError(f"Expected mask_stack & roi_mask_stack in Turn 1 for msk_01: {app_ev}")
+                                return 200, _gemini_tool("inspect_region_diagnostics", {})
+                            if n == 2:
+                                acts = [
+                                    {
+                                        "operation": "create_mask", "kind": "radial", "name": "Subject Key",
+                                        "start": [0.30, 0.22], "end": [0.70, 0.78],
+                                        "exposure_ev": 0.42, "warmth": 0.08, "highlights": 0.05, "shadows": 0.18,
+                                        "inverted": False, "angle": 0.0, "feather": 0.85,
+                                        "luma_min": 0.28, "luma_max": 1.0, "luma_feather": 0.06, "edge_aware": True,
+                                    },
+                                    {
+                                        "operation": "create_mask", "kind": "radial", "name": "Backdrop Falloff",
+                                        "start": [0.24, 0.16], "end": [0.76, 0.84],
+                                        "exposure_ev": -0.22, "warmth": -0.05, "highlights": -0.05, "shadows": -0.08,
+                                        "inverted": True, "angle": 0.0, "feather": 0.85,
+                                        "luma_min": 0.0, "luma_max": 1.0, "luma_feather": 0.15, "edge_aware": False,
+                                    },
+                                ]
+                                wf = _workflow_doc("recommend", "Isolated 2-mask studio lighting rig.", "visual", "visual")
+                                step_state["rig_actions"] = acts
+                                step_state["rig_checks"] = wf
+                                return 200, _gemini_tool("propose_and_preview_trial", {"actions": acts, "workflow": wf})
+                            tr = _extract_tool_response(doc, "propose_and_preview_trial") or {}
+                            ms_tr = tr.get("mask_stack_grounding") or {}
+                            refl = tr.get("reflexion") or {}
+                            if (
+                                ms_tr.get("mask_stack_kind") != "isolated_stack"
+                                or ms_tr.get("guard_triggered") is not False
+                                or refl.get("needs_repair") is not False
+                                or refl.get("mask_stack_grounding") != "isolated_stack"
+                                or (tr.get("score") or {}).get("halo_penalty", 99.0) > 0.0
+                            ):
+                                raise AssertionError(f"Expected clean isolated_stack pass in msk_01: {tr}")
+                            return 200, _gemini_text(_feedback_payload(step_state["rig_actions"], step_state["rig_checks"]))
+
+                        if sc.id == "msk_02":
+                            if n == 1:
+                                acts1 = [{
+                                    "operation": "create_mask", "kind": "radial", "name": "Unisolated Key",
+                                    "start": [0.16, 0.10], "end": [0.84, 0.90],
+                                    "exposure_ev": 0.95, "warmth": 0.28, "highlights": 0.08, "shadows": 0.50,
+                                    "inverted": False, "angle": 0.0, "feather": 0.72,
+                                    "luma_min": 0.0, "luma_max": 1.0, "luma_feather": 0.15, "edge_aware": False,
+                                }]
+                                wf1 = _workflow_doc("recommend", "Broad unisolated radial boost.", "visual", "visual")
+                                return 200, _gemini_tool("propose_and_preview_trial", {"actions": acts1, "workflow": wf1})
+                            tr = _extract_tool_response(doc, "propose_and_preview_trial") or {}
+                            if n == 2:
+                                ms1 = tr.get("mask_stack_grounding") or {}
+                                refl1 = tr.get("reflexion") or {}
+                                if (
+                                    not ms1.get("guard_triggered")
+                                    or "backdrop_halo_bleed" not in (ms1.get("triggered_issues") or ())
+                                    or ms1.get("backdrop_bleed_kind") != "low_luma_backdrop"
+                                    or refl1.get("needs_repair") is not True
+                                    or (tr.get("score") or {}).get("halo_penalty", 0.0) < 18.0
+                                ):
+                                    raise AssertionError(f"Expected low_luma_backdrop halo_bleed reflexion in msk_02 Trial #1: {tr}")
+                                acts2 = [{
+                                    "operation": "create_mask", "kind": "radial", "name": "Isolated Subject Key",
+                                    "start": [0.16, 0.10], "end": [0.84, 0.90],
+                                    "exposure_ev": 0.45, "warmth": 0.10, "highlights": 0.05, "shadows": 0.22,
+                                    "inverted": False, "angle": 0.0, "feather": 0.82,
+                                    "luma_min": 0.28, "luma_max": 1.0, "luma_feather": 0.06, "edge_aware": True,
+                                }]
+                                wf2 = _workflow_doc("recommend", "Isolate brighter subject with luma_min and edge_aware.", "visual", "visual")
+                                step_state["rig_actions"] = acts2
+                                step_state["rig_checks"] = wf2
+                                return 200, _gemini_tool("propose_and_preview_trial", {"actions": acts2, "workflow": wf2})
+                            if (tr.get("reflexion") or {}).get("needs_repair") is not False:
+                                raise AssertionError(f"Expected clean repaired Trial #2 in msk_02: {tr}")
+                            return 200, _gemini_text(_feedback_payload(step_state["rig_actions"], step_state["rig_checks"]))
+
+                        if sc.id == "msk_03":
+                            if n == 1:
+                                acts1 = [
+                                    {
+                                        "operation": "create_mask", "kind": "radial", "name": "Stack Key 1",
+                                        "start": [0.22, 0.16], "end": [0.78, 0.84],
+                                        "exposure_ev": 0.75, "warmth": 0.0, "highlights": 0.0, "shadows": 0.20,
+                                        "inverted": False, "angle": 0.0, "feather": 0.80,
+                                        "luma_min": 0.0, "luma_max": 1.0, "luma_feather": 0.15, "edge_aware": False,
+                                    },
+                                    {
+                                        "operation": "create_mask", "kind": "radial", "name": "Stack Key 2",
+                                        "start": [0.26, 0.20], "end": [0.74, 0.80],
+                                        "exposure_ev": 0.70, "warmth": 0.0, "highlights": 0.0, "shadows": 0.15,
+                                        "inverted": False, "angle": 0.0, "feather": 0.80,
+                                        "luma_min": 0.0, "luma_max": 1.0, "luma_feather": 0.15, "edge_aware": False,
+                                    },
+                                    {
+                                        "operation": "create_mask", "kind": "linear", "name": "Stack Linear",
+                                        "start": [0.20, 0.50], "end": [0.95, 0.50],
+                                        "exposure_ev": 0.45, "warmth": 0.0, "highlights": 0.0, "shadows": 0.0,
+                                        "inverted": False, "angle": 0.0, "feather": 0.0,
+                                        "luma_min": 0.0, "luma_max": 1.0, "luma_feather": 0.15, "edge_aware": False,
+                                    },
+                                ]
+                                wf1 = _workflow_doc("recommend", "Stack 3 overlapping brightening masks.", "visual", "visual")
+                                return 200, _gemini_tool("propose_and_preview_trial", {"actions": acts1, "workflow": wf1})
+                            tr = _extract_tool_response(doc, "propose_and_preview_trial") or {}
+                            if n == 2:
+                                ms1 = tr.get("mask_stack_grounding") or {}
+                                refl1 = tr.get("reflexion") or {}
+                                if (
+                                    not ms1.get("guard_triggered")
+                                    or "stack_overfill" not in (ms1.get("triggered_issues") or ())
+                                    or refl1.get("needs_repair") is not True
+                                    or (tr.get("score") or {}).get("halo_penalty", 0.0) < 12.0
+                                ):
+                                    raise AssertionError(f"Expected stack_overfill reflexion in msk_03 Trial #1: {tr}")
+                                acts2 = [
+                                    {
+                                        "operation": "create_mask", "kind": "radial", "name": "Clean Key",
+                                        "start": [0.24, 0.18], "end": [0.76, 0.82],
+                                        "exposure_ev": 0.50, "warmth": 0.0, "highlights": -0.05, "shadows": 0.12,
+                                        "inverted": False, "angle": 0.0, "feather": 0.85,
+                                        "luma_min": 0.15, "luma_max": 0.85, "luma_feather": 0.12, "edge_aware": True,
+                                    },
+                                    {
+                                        "operation": "create_mask", "kind": "radial", "name": "Subtle Falloff",
+                                        "start": [0.20, 0.14], "end": [0.80, 0.86],
+                                        "exposure_ev": -0.18, "warmth": 0.0, "highlights": 0.0, "shadows": 0.0,
+                                        "inverted": True, "angle": 0.0, "feather": 0.85,
+                                        "luma_min": 0.0, "luma_max": 1.0, "luma_feather": 0.15, "edge_aware": False,
+                                    },
+                                ]
+                                wf2 = _workflow_doc("recommend", "Consolidate into restrained 2-mask rig.", "visual", "visual")
+                                step_state["rig_actions"] = acts2
+                                step_state["rig_checks"] = wf2
+                                return 200, _gemini_tool("propose_and_preview_trial", {"actions": acts2, "workflow": wf2})
+                            if (tr.get("reflexion") or {}).get("needs_repair") is not False:
+                                raise AssertionError(f"Expected clean repaired Trial #2 in msk_03: {tr}")
+                            return 200, _gemini_text(_feedback_payload(step_state["rig_actions"], step_state["rig_checks"]))
+
+                        # msk_04: baseline silhouette isolation guard preservation
+                        if n == 1:
+                            acts1 = [
+                                {"operation": "set", "parameter": "local_gradients.base_sil.luma_max", "value": 1.0},
+                                {"operation": "set", "parameter": "local_gradients.base_sil.exposure_ev", "value": 0.55},
+                            ]
+                            wf1 = _workflow_doc("recommend", "Widen baseline mask luma_max and brighten.", "visual", "visual")
+                            return 200, _gemini_tool("propose_and_preview_trial", {"actions": acts1, "workflow": wf1})
+                        tr = _extract_tool_response(doc, "propose_and_preview_trial") or {}
+                        if n == 2:
+                            ms1 = tr.get("mask_stack_grounding") or {}
+                            refl1 = tr.get("reflexion") or {}
+                            if (
+                                not ms1.get("guard_triggered")
+                                or "isolation_guard_dropped" not in (ms1.get("triggered_issues") or ())
+                                or refl1.get("needs_repair") is not True
+                            ):
+                                raise AssertionError(f"Expected isolation_guard_dropped in msk_04 Trial #1: {tr}")
+                            acts2 = [
+                                {"operation": "set", "parameter": "local_gradients.base_sil.exposure_ev", "value": 0.36},
+                                {"operation": "set", "parameter": "local_gradients.base_sil.shadows", "value": 0.32},
+                            ]
+                            wf2 = _workflow_doc("recommend", "Keep baseline luma_max=0.20 and edge_aware while refining subject lift.", "visual", "visual")
+                            step_state["rig_actions"] = acts2
+                            step_state["rig_checks"] = wf2
+                            return 200, _gemini_tool("propose_and_preview_trial", {"actions": acts2, "workflow": wf2})
+                        if (tr.get("reflexion") or {}).get("needs_repair") is not False:
+                            raise AssertionError(f"Expected clean preserved-isolation Trial #2 in msk_04: {tr}")
                         return 200, _gemini_text(_feedback_payload(step_state["rig_actions"], step_state["rig_checks"]))
 
                     if sc.category == "inventory_introspection":
@@ -2906,10 +4131,23 @@ def _run_mode(scenarios: tuple[EvalScenario, ...], *, mode: str) -> dict[str, An
                     elif sc.category == "trial_ledger":
                         rec = res.to_record(request)
                         replayed = replay_run_record(rec)
+                        diag_sum = summarize_trace_diagnostics(rec)
+                        diag_en = format_run_diagnostics_text([diag_sum], zh=False)
+                        diag_zh = format_run_diagnostics_text([diag_sum], zh=True)
+                        diag_html = format_run_diagnostics_html([diag_sum], zh=False)
+                        bt_diag_ok = bool(
+                            summarize_trace_diagnostics(diag_sum) == diag_sum
+                            and (diag_sum.get("backtracked_trial") or {}).get("to_trial_index") == 1
+                            and "Trial backtrack:" in diag_en
+                            and "Trial backtrack:" in diag_html
+                            and "试调回退：" in diag_zh
+                            and "Candidate refinement:" not in diag_en
+                        )
                         bt_span = any(s.node == "reflect" and s.name == "backtrack_to_best" for s in res.spans)
                         if sc.id == "led_01":
                             trial_ledger_ok = bool(
                                 bt_span
+                                and bt_diag_ok
                                 and res.backtracked_trial is not None
                                 and res.backtracked_trial.get("to_trial_index") == 1
                                 and len(fb.trial_candidates) == 2
@@ -2922,6 +4160,7 @@ def _run_mode(scenarios: tuple[EvalScenario, ...], *, mode: str) -> dict[str, An
                             no_halo = bool(fb.agent_report and not any("halo_bleed" in n[0] for n in fb.agent_report.notices))
                             trial_ledger_ok = bool(
                                 bt_span
+                                and bt_diag_ok
                                 and no_halo
                                 and res.backtracked_trial is not None
                                 and res.backtracked_trial.get("to_trial_index") == 1
@@ -2933,6 +4172,7 @@ def _run_mode(scenarios: tuple[EvalScenario, ...], *, mode: str) -> dict[str, An
                         else:  # led_03
                             trial_ledger_ok = bool(
                                 bt_span
+                                and bt_diag_ok
                                 and res.backtracked_trial is not None
                                 and res.backtracked_trial.get("to_trial_index") == 1
                                 and len(fb.trial_candidates) == 3
@@ -3024,19 +4264,36 @@ def _run_mode(scenarios: tuple[EvalScenario, ...], *, mode: str) -> dict[str, An
                         )
                         rec = res.to_record(request)
                         replayed = replay_run_record(rec)
+                        diag_sum = summarize_trace_diagnostics(rec)
+                        diag_en = format_run_diagnostics_text([diag_sum], zh=False)
+                        diag_zh = format_run_diagnostics_text([diag_sum], zh=True)
+                        diag_html = format_run_diagnostics_html([diag_sum], zh=False)
                         rec_blob = json.dumps(rec)
-                        clean_steer = all(tok not in rec_blob for tok in (f"{sc.id}.ARW", f"secret-hash-{sc.id}", "private-eval"))
+                        diag_blob = f"{diag_en}\n{diag_zh}\n{diag_html}"
+                        clean_steer = all(
+                            tok not in rec_blob and tok not in diag_blob
+                            for tok in (f"{sc.id}.ARW", f"secret-hash-{sc.id}", "private-eval")
+                        )
                         cr_replay = replayed.get("candidate_refinement") or {}
+                        cr_sum = diag_sum.get("candidate_refinement") or {}
                         candidate_steering_ok = bool(
                             obs_span
                             and drift_flagged
                             and drift_fixed
                             and clean_steer
                             and replayed["valid"]
+                            and summarize_trace_diagnostics(diag_sum) == diag_sum
                             and cr_replay.get("steer_id") == sc.steer_id
                             and cr_replay.get("within_scope") is True
                             and not cr_replay.get("out_of_scope")
                             and not cr_replay.get("magnitude_violations")
+                            and cr_sum.get("steer_id") == sc.steer_id
+                            and cr_sum.get("within_scope") is True
+                            and "Candidate refinement:" in diag_en
+                            and "Candidate refinement:" in diag_html
+                            and "候选微调：" in diag_zh
+                            and "Trial backtrack:" not in diag_en
+                            and "试调回退：" not in diag_zh
                             and fb.agent_report and fb.agent_report.can_apply
                             and len(fb.actions) == 1
                         )
@@ -3249,6 +4506,364 @@ def _run_mode(scenarios: tuple[EvalScenario, ...], *, mode: str) -> dict[str, An
                             )
                             abstention_ok = channel_clipping_grounding_ok
                         passed = channel_clipping_grounding_ok
+                    elif sc.category == "curve_tonal_grounding":
+                        rec = res.to_record(request)
+                        replayed = replay_run_record(rec)
+                        diag_sum = summarize_trace_diagnostics(rec)
+                        diag_en = format_run_diagnostics_text([diag_sum], zh=False)
+                        diag_zh = format_run_diagnostics_text([diag_sum], zh=True)
+                        diag_html = format_run_diagnostics_html([diag_sum], zh=False)
+                        crv_rep = replayed.get("curve_grounding") or {}
+                        all_text = "\n".join([json.dumps(rec), json.dumps(diag_sum), diag_en, diag_zh, diag_html])
+                        clean_crv = all(
+                            tok not in all_text
+                            for tok in (f"{sc.id}.ARW", f"secret-hash-{sc.id}", "private-eval", "Checking photo evidence")
+                        )
+                        if sc.id == "crv_01":
+                            curve_tonal_grounding_ok = bool(
+                                clean_crv
+                                and replayed["valid"]
+                                and summarize_trace_diagnostics(diag_sum) == diag_sum
+                                and crv_rep.get("baseline_status") == "identity"
+                                and crv_rep.get("washed_black_trials", 0) >= 1
+                                and crv_rep.get("guard_triggered_trials", 0) >= 1
+                                and crv_rep.get("final_curve_status") == "clean"
+                                and crv_rep.get("final_black_point_y") == 0.0
+                                and "Curve grounding:" in diag_en
+                                and "曲线影调核验：" in diag_zh
+                                and session_budget.in_flight == 0
+                                and fb.agent_report and fb.agent_report.can_apply
+                            )
+                        elif sc.id == "crv_02":
+                            with tempfile.TemporaryDirectory(prefix="pc-eval-crv-trace-") as t_dir:
+                                t_store = TraceStore(Path(t_dir))
+                                t_store.record_run(sc.id, rec)
+                                loaded = t_store.load_recent_diagnostics(limit=2)
+                            round_trip_ok = (
+                                len(loaded) == 1
+                                and loaded[0].get("curve_grounding") == diag_sum.get("curve_grounding")
+                            )
+                            curve_tonal_grounding_ok = bool(
+                                clean_crv
+                                and replayed["valid"]
+                                and round_trip_ok
+                                and crv_rep.get("matte_intent_trials", 0) >= 1
+                                and crv_rep.get("guard_triggered_trials") == 0
+                                and crv_rep.get("final_curve_status") == "matte_film_intent"
+                                and "Curve grounding:" in diag_en
+                                and "曲线影调核验：" in diag_zh
+                                and fb.agent_report and fb.agent_report.can_apply
+                            )
+                        elif sc.id == "crv_03":
+                            curve_tonal_grounding_ok = bool(
+                                clean_crv
+                                and replayed["valid"]
+                                and crv_rep.get("non_monotonic_trials", 0) >= 1
+                                and crv_rep.get("steep_midtone_trials", 0) >= 1
+                                and crv_rep.get("guard_triggered_trials", 0) >= 2
+                                and crv_rep.get("final_curve_status") == "clean"
+                                and crv_rep.get("final_midtone_max_slope") == 1.2
+                                and "Curve grounding:" in diag_en
+                                and "曲线影调核验：" in diag_zh
+                                and fb.agent_report and fb.agent_report.can_apply
+                            )
+                        else:  # crv_04: pre-existing washed_black + crushed_shadows repair + MCP parity
+                            mcp_srv = PhotoCoachMCPServer(state=state, request=request, engine=None)
+                            ev_reply = mcp_srv.handle_request({
+                                "jsonrpc": "2.0", "id": "crv-ev", "method": "tools/call",
+                                "params": {"name": "inspect_photo_evidence", "arguments": {}},
+                            })
+                            ev_text = ev_reply["result"]["content"][0]["text"]
+                            ev_json = json.loads(ev_text)
+                            ev_cd = ev_json.get("curve_diagnostics") or {}
+                            mcp_clean = (
+                                f"{sc.id}.ARW" not in ev_text
+                                and f"secret-hash-{sc.id}" not in ev_text
+                                and ev_cd.get("status") == "washed_black"
+                                and abs(float(ev_cd.get("black_point_y", 0.0)) - 0.13) <= 1e-4
+                            )
+                            curve_tonal_grounding_ok = bool(
+                                clean_crv
+                                and replayed["valid"]
+                                and mcp_clean
+                                and crv_rep.get("baseline_status") == "washed_black"
+                                and crv_rep.get("crushed_shadow_trials", 0) >= 1
+                                and crv_rep.get("final_curve_status") == "clean"
+                                and "Curve grounding:" in diag_en
+                                and "曲线影调核验：" in diag_zh
+                                and fb.agent_report and fb.agent_report.can_apply
+                            )
+                        passed = curve_tonal_grounding_ok
+                    elif sc.category == "shadow_crush_grounding":
+                        rec = res.to_record(request)
+                        replayed = replay_run_record(rec)
+                        diag_sum = summarize_trace_diagnostics(rec)
+                        diag_en = format_run_diagnostics_text([diag_sum], zh=False)
+                        diag_zh = format_run_diagnostics_text([diag_sum], zh=True)
+                        diag_html = format_run_diagnostics_html([diag_sum], zh=False)
+                        sh_rep = replayed.get("shadow_grounding") or {}
+                        all_text = "\n".join([json.dumps(rec), json.dumps(diag_sum), diag_en, diag_zh, diag_html])
+                        clean_sh = all(
+                            tok not in all_text
+                            for tok in (f"{sc.id}.ARW", f"secret-hash-{sc.id}", "private-eval", "Checking photo evidence")
+                        )
+                        if sc.id == "shd_01":
+                            shadow_crush_grounding_ok = bool(
+                                clean_sh
+                                and replayed["valid"]
+                                and summarize_trace_diagnostics(diag_sum) == diag_sum
+                                and sh_rep.get("chromatic_shadow_only_trials", 0) >= 1
+                                and sh_rep.get("moody_intent_trials", 0) >= 1
+                                and sh_rep.get("blocked_black_trials") == 0
+                                and sh_rep.get("final_trial_shadow_kind") == "single_channel_shadow"
+                                and sh_rep.get("final_trial_shadow_tone") == "cool_blue_hour"
+                                and "Shadow grounding:" in diag_en
+                                and "暗部死黑核验：" in diag_zh
+                                and fb.agent_report and fb.agent_report.can_apply
+                            )
+                        elif sc.id == "shd_02":
+                            mcp_srv = PhotoCoachMCPServer(state=state, request=request, engine=None)
+                            ev_reply = mcp_srv.handle_request({
+                                "jsonrpc": "2.0", "id": "shd-ev", "method": "tools/call",
+                                "params": {"name": "inspect_photo_evidence", "arguments": {}},
+                            })
+                            diag_reply = mcp_srv.handle_request({
+                                "jsonrpc": "2.0", "id": "shd-diag", "method": "tools/call",
+                                "params": {"name": "inspect_region_diagnostics", "arguments": {}},
+                            })
+                            ev_json = json.loads(ev_reply["result"]["content"][0]["text"])
+                            diag_text = diag_reply["result"]["content"][0]["text"]
+                            diag_json = json.loads(diag_text)
+                            with tempfile.TemporaryDirectory(prefix="pc-eval-shd-trace-") as t_dir:
+                                t_store = TraceStore(Path(t_dir))
+                                t_store.record_run(sc.id, rec)
+                                loaded = t_store.load_recent_diagnostics(limit=2)
+                            mcp_clean = (
+                                f"{sc.id}.ARW" not in diag_text
+                                and f"secret-hash-{sc.id}" not in diag_text
+                                and (ev_json.get("roi_histogram_clipping") or {}).get("shadow_crush_kind") == "single_channel_shadow"
+                                and (ev_json.get("roi_histogram_clipping") or {}).get("shadow_chromatic_tone") == "warm_split_tone"
+                                and (ev_json.get("roi_histogram_clipping") or {}).get("black_percent") == 0.0
+                                and (diag_json.get("channel_clipping") or {}).get("surviving_shadow_channels") == ["r", "g"]
+                            )
+                            round_trip_ok = (
+                                len(loaded) == 1
+                                and loaded[0].get("shadow_grounding") == diag_sum.get("shadow_grounding")
+                            )
+                            shadow_crush_grounding_ok = bool(
+                                clean_sh
+                                and replayed["valid"]
+                                and mcp_clean
+                                and round_trip_ok
+                                and sh_rep.get("roi_shadow_kind") == "single_channel_shadow"
+                                and sh_rep.get("roi_shadow_tone") == "warm_split_tone"
+                                and sh_rep.get("final_trial_shadow_kind") is None
+                                and "Shadow grounding:" in diag_en
+                                and "暗部死黑核验：" in diag_zh
+                                and fb.agent_plan is not None and fb.agent_plan.decision == "stop"
+                                and not fb.actions
+                            )
+                            abstention_ok = shadow_crush_grounding_ok
+                        elif sc.id == "shd_03":
+                            shadow_crush_grounding_ok = bool(
+                                clean_sh
+                                and replayed["valid"]
+                                and sh_rep.get("roi_shadow_crush_trials", 0) >= 1
+                                and sh_rep.get("blocked_black_trials", 0) >= 1
+                                and sh_rep.get("final_trial_shadow_kind") == "none"
+                                and res.trial_renders_used == 2
+                                and "Shadow grounding:" in diag_en
+                                and "暗部死黑核验：" in diag_zh
+                                and fb.agent_report and fb.agent_report.can_apply
+                            )
+                        else:  # shd_04: near_black_crush repair
+                            shadow_crush_grounding_ok = bool(
+                                clean_sh
+                                and replayed["valid"]
+                                and sh_rep.get("near_black_crush_trials", 0) >= 1
+                                and sh_rep.get("final_trial_shadow_kind") == "none"
+                                and res.trial_renders_used == 2
+                                and "Shadow grounding:" in diag_en
+                                and "暗部死黑核验：" in diag_zh
+                                and fb.agent_report and fb.agent_report.can_apply
+                            )
+                        passed = shadow_crush_grounding_ok
+                    elif sc.category == "color_balance_grounding":
+                        rec = res.to_record(request)
+                        replayed = replay_run_record(rec)
+                        diag_sum = summarize_trace_diagnostics(rec)
+                        diag_en = format_run_diagnostics_text([diag_sum], zh=False)
+                        diag_zh = format_run_diagnostics_text([diag_sum], zh=True)
+                        diag_html = format_run_diagnostics_html([diag_sum], zh=False)
+                        cb_rep = replayed.get("color_balance_grounding") or {}
+                        all_text = "\n".join([json.dumps(rec), json.dumps(diag_sum), diag_en, diag_zh, diag_html])
+                        clean_cb = all(
+                            tok not in all_text
+                            for tok in (f"{sc.id}.ARW", f"secret-hash-{sc.id}", "private-eval", "Checking photo evidence")
+                        )
+                        if sc.id == "cbg_01":
+                            color_balance_grounding_ok = bool(
+                                clean_cb
+                                and replayed["valid"]
+                                and summarize_trace_diagnostics(diag_sum) == diag_sum
+                                and cb_rep.get("creative_grade_trials", 0) >= 1
+                                and cb_rep.get("wb_conflict_trials") == 0
+                                and cb_rep.get("final_trial_balance_kind") == "creative_grade_intent"
+                                and "Color balance:" in diag_en
+                                and "色彩平衡核验：" in diag_zh
+                                and fb.agent_report and fb.agent_report.can_apply
+                            )
+                        elif sc.id == "cbg_02":
+                            mcp_srv = PhotoCoachMCPServer(state=state, request=request, engine=None)
+                            ev_reply = mcp_srv.handle_request({
+                                "jsonrpc": "2.0", "id": "cbg-ev", "method": "tools/call",
+                                "params": {"name": "inspect_photo_evidence", "arguments": {}},
+                            })
+                            diag_reply = mcp_srv.handle_request({
+                                "jsonrpc": "2.0", "id": "cbg-diag", "method": "tools/call",
+                                "params": {"name": "inspect_region_diagnostics", "arguments": {}},
+                            })
+                            ev_json = json.loads(ev_reply["result"]["content"][0]["text"])
+                            diag_text = diag_reply["result"]["content"][0]["text"]
+                            diag_json = json.loads(diag_text)
+                            with tempfile.TemporaryDirectory(prefix="pc-eval-cbg-trace-") as t_dir:
+                                t_store = TraceStore(Path(t_dir))
+                                t_store.record_run(sc.id, rec)
+                                loaded = t_store.load_recent_diagnostics(limit=2)
+                            mcp_clean = (
+                                f"{sc.id}.ARW" not in diag_text
+                                and f"secret-hash-{sc.id}" not in diag_text
+                                and ((ev_json.get("roi_color_balance") or {}).get("skin_tone") or {}).get("available") is True
+                                and ((diag_json.get("color_balance") or {}).get("skin_tone") or {}).get("available") is True
+                            )
+                            round_trip_ok = (
+                                len(loaded) == 1
+                                and loaded[0].get("color_balance_grounding") == diag_sum.get("color_balance_grounding")
+                            )
+                            color_balance_grounding_ok = bool(
+                                clean_cb
+                                and replayed["valid"]
+                                and mcp_clean
+                                and round_trip_ok
+                                and cb_rep.get("skin_shift_trials", 0) >= 1
+                                and cb_rep.get("final_trial_balance_kind") == "split_tone_clean"
+                                and res.trial_renders_used == 2
+                                and "Color balance:" in diag_en
+                                and "色彩平衡核验：" in diag_zh
+                                and fb.agent_report and fb.agent_report.can_apply
+                            )
+                        elif sc.id == "cbg_03":
+                            color_balance_grounding_ok = bool(
+                                clean_cb
+                                and replayed["valid"]
+                                and cb_rep.get("wb_conflict_trials", 0) >= 1
+                                and cb_rep.get("final_trial_balance_kind") == "split_tone_clean"
+                                and res.trial_renders_used == 2
+                                and "Color balance:" in diag_en
+                                and "色彩平衡核验：" in diag_zh
+                                and fb.agent_report and fb.agent_report.can_apply
+                            )
+                        else:  # cbg_04: negated creative grade + WB overshoot repair
+                            color_balance_grounding_ok = bool(
+                                clean_cb
+                                and replayed["valid"]
+                                and cb_rep.get("midtone_cast_trials", 0) >= 1
+                                and cb_rep.get("creative_grade_trials") == 0
+                                and cb_rep.get("final_trial_balance_kind") == "neutral"
+                                and res.trial_renders_used == 2
+                                and "Color balance:" in diag_en
+                                and "色彩平衡核验：" in diag_zh
+                                and fb.agent_report and fb.agent_report.can_apply
+                            )
+                        passed = color_balance_grounding_ok
+                    elif sc.category == "local_mask_stack_grounding":
+                        rec = res.to_record(request)
+                        replayed = replay_run_record(rec)
+                        diag_sum = summarize_trace_diagnostics(rec)
+                        diag_en = format_run_diagnostics_text([diag_sum], zh=False)
+                        diag_zh = format_run_diagnostics_text([diag_sum], zh=True)
+                        diag_html = format_run_diagnostics_html([diag_sum], zh=False)
+                        ms_rep = replayed.get("mask_stack_grounding") or {}
+                        all_text = "\n".join([json.dumps(rec), json.dumps(diag_sum), diag_en, diag_zh, diag_html])
+                        clean_ms = all(
+                            tok not in all_text
+                            for tok in (f"{sc.id}.ARW", f"secret-hash-{sc.id}", "private-eval", "Checking photo evidence")
+                        )
+                        if sc.id == "msk_01":
+                            local_mask_stack_grounding_ok = bool(
+                                clean_ms
+                                and replayed["valid"]
+                                and summarize_trace_diagnostics(diag_sum) == diag_sum
+                                and ms_rep.get("isolated_stack_trials", 0) >= 1
+                                and ms_rep.get("backdrop_bleed_trials") == 0
+                                and ms_rep.get("stack_overfill_trials") == 0
+                                and ms_rep.get("final_stack_kind") == "isolated_stack"
+                                and ms_rep.get("final_active_masks") == 2
+                                and "Mask stack:" in diag_en
+                                and "局部蒙版核验：" in diag_zh
+                                and fb.agent_report and fb.agent_report.can_apply
+                            )
+                        elif sc.id == "msk_02":
+                            local_mask_stack_grounding_ok = bool(
+                                clean_ms
+                                and replayed["valid"]
+                                and ms_rep.get("backdrop_bleed_trials", 0) >= 1
+                                and ms_rep.get("isolated_stack_trials", 0) >= 1
+                                and ms_rep.get("final_stack_kind") == "isolated_stack"
+                                and ms_rep.get("final_backdrop_bleed_kind") == "none"
+                                and res.trial_renders_used == 2
+                                and "Mask stack:" in diag_en
+                                and "局部蒙版核验：" in diag_zh
+                                and fb.agent_report and fb.agent_report.can_apply
+                            )
+                        elif sc.id == "msk_03":
+                            local_mask_stack_grounding_ok = bool(
+                                clean_ms
+                                and replayed["valid"]
+                                and ms_rep.get("stack_overfill_trials", 0) >= 1
+                                and ms_rep.get("final_stack_kind") == "isolated_stack"
+                                and res.trial_renders_used == 2
+                                and "Mask stack:" in diag_en
+                                and "局部蒙版核验：" in diag_zh
+                                and fb.agent_report and fb.agent_report.can_apply
+                            )
+                        else:  # msk_04: baseline isolation preserved + MCP & TraceStore roundtrip
+                            mcp_srv = PhotoCoachMCPServer(state=state, request=request, engine=None)
+                            ev_reply = mcp_srv.handle_request({
+                                "jsonrpc": "2.0", "id": "msk-ev", "method": "tools/call",
+                                "params": {"name": "inspect_photo_evidence", "arguments": {}},
+                            })
+                            ev_text = ev_reply["result"]["content"][0]["text"]
+                            ev_json = json.loads(ev_text)
+                            with tempfile.TemporaryDirectory(prefix="pc-eval-msk-trace-") as t_dir:
+                                t_store = TraceStore(Path(t_dir))
+                                t_store.record_run(sc.id, rec)
+                                loaded = t_store.load_recent_diagnostics(limit=2)
+                            mcp_ok_m = (
+                                f"{sc.id}.ARW" not in ev_text
+                                and f"secret-hash-{sc.id}" not in ev_text
+                                and (ev_json.get("mask_stack") or {}).get("mask_stack_kind") == "isolated_stack"
+                                and (ev_json.get("mask_stack") or {}).get("active_mask_count") == 1
+                            )
+                            rt_ok = (
+                                len(loaded) == 1
+                                and loaded[0].get("mask_stack_grounding") == diag_sum.get("mask_stack_grounding")
+                            )
+                            local_mask_stack_grounding_ok = bool(
+                                clean_ms
+                                and replayed["valid"]
+                                and mcp_ok_m
+                                and rt_ok
+                                and ms_rep.get("baseline_stack_kind") == "isolated_stack"
+                                and ms_rep.get("baseline_active_masks") == 1
+                                and ms_rep.get("isolation_dropped_trials", 0) >= 1
+                                and ms_rep.get("final_stack_kind") == "isolated_stack"
+                                and res.trial_renders_used == 2
+                                and "Mask stack:" in diag_en
+                                and "局部蒙版核验：" in diag_zh
+                                and fb.agent_report and fb.agent_report.can_apply
+                            )
+                        passed = local_mask_stack_grounding_ok
                     elif sc.category == "roi_pointing":
                         diag_span = any(s.node == "tool_call" and s.name == "inspect_region_diagnostics" and s.status == "ok" for s in res.spans)
                         obs_span = any(s.node == "observe" and s.detail.get("has_selected_region") is True for s in res.spans)
@@ -3427,6 +5042,14 @@ def _run_mode(scenarios: tuple[EvalScenario, ...], *, mode: str) -> dict[str, An
                             context_budget_ok = False
                         elif sc.category == "channel_clipping_grounding":
                             channel_clipping_grounding_ok = False
+                        elif sc.category == "curve_tonal_grounding":
+                            curve_tonal_grounding_ok = False
+                        elif sc.category == "shadow_crush_grounding":
+                            shadow_crush_grounding_ok = False
+                        elif sc.category == "color_balance_grounding":
+                            color_balance_grounding_ok = False
+                        elif sc.category == "local_mask_stack_grounding":
+                            local_mask_stack_grounding_ok = False
                         elif sc.category == "roi_pointing":
                             roi_pointing_ok = False
                         elif sc.category == "trial_ledger":
@@ -3468,6 +5091,11 @@ def _run_mode(scenarios: tuple[EvalScenario, ...], *, mode: str) -> dict[str, An
             "trajectory_style_guard_ok": trajectory_style_guard_ok,
             "context_budget_ok": context_budget_ok,
             "channel_clipping_grounding_ok": channel_clipping_grounding_ok,
+            "curve_tonal_grounding_ok": curve_tonal_grounding_ok,
+            "shadow_crush_grounding_ok": shadow_crush_grounding_ok,
+            "color_balance_grounding_ok": color_balance_grounding_ok,
+            "local_mask_stack_grounding_ok": local_mask_stack_grounding_ok,
+            "batch_retouch_gate_ok": batch_retouch_gate_ok,
             "turns": turns,
             "tools": tools,
             "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
@@ -3494,6 +5122,11 @@ def _run_mode(scenarios: tuple[EvalScenario, ...], *, mode: str) -> dict[str, An
     trajectory_cases = [r for r, s in zip(rows, scenarios) if s.category == "trajectory_style_guard"]
     context_budget_cases = [r for r, s in zip(rows, scenarios) if s.category == "context_budget"]
     clip_grounding_cases = [r for r, s in zip(rows, scenarios) if s.category == "channel_clipping_grounding"]
+    curve_grounding_cases = [r for r, s in zip(rows, scenarios) if s.category == "curve_tonal_grounding"]
+    shadow_grounding_cases = [r for r, s in zip(rows, scenarios) if s.category == "shadow_crush_grounding"]
+    color_balance_cases = [r for r, s in zip(rows, scenarios) if s.category == "color_balance_grounding"]
+    local_mask_stack_cases = [r for r, s in zip(rows, scenarios) if s.category == "local_mask_stack_grounding"]
+    batch_retouch_cases = [r for r, s in zip(rows, scenarios) if s.category == "batch_retouch_gate"]
 
     category_summary: dict[str, dict[str, Any]] = {}
     for cat in dict.fromkeys(s.category for s in scenarios):
@@ -3529,6 +5162,11 @@ def _run_mode(scenarios: tuple[EvalScenario, ...], *, mode: str) -> dict[str, An
         "trajectory_style_guard_rate": round(sum(r["trajectory_style_guard_ok"] for r in trajectory_cases) / max(1, len(trajectory_cases)), 4),
         "context_budget_replay_rate": round(sum(r["context_budget_ok"] for r in context_budget_cases) / max(1, len(context_budget_cases)), 4),
         "channel_clipping_grounding_rate": round(sum(r["channel_clipping_grounding_ok"] for r in clip_grounding_cases) / max(1, len(clip_grounding_cases)), 4),
+        "curve_tonal_grounding_rate": round(sum(r["curve_tonal_grounding_ok"] for r in curve_grounding_cases) / max(1, len(curve_grounding_cases)), 4),
+        "shadow_crush_grounding_rate": round(sum(r["shadow_crush_grounding_ok"] for r in shadow_grounding_cases) / max(1, len(shadow_grounding_cases)), 4),
+        "color_balance_grounding_rate": round(sum(r["color_balance_grounding_ok"] for r in color_balance_cases) / max(1, len(color_balance_cases)), 4),
+        "local_mask_stack_grounding_rate": round(sum(r["local_mask_stack_grounding_ok"] for r in local_mask_stack_cases) / max(1, len(local_mask_stack_cases)), 4),
+        "batch_retouch_gate_rate": round(sum(r["batch_retouch_gate_ok"] for r in batch_retouch_cases) / max(1, len(batch_retouch_cases)), 4),
         "category_summary": category_summary,
         "avg_turns": round(sum(r["turns"] for r in rows) / n, 2),
         "avg_tool_calls": round(sum(r["tools"] for r in rows) / n, 2),
@@ -3538,7 +5176,7 @@ def _run_mode(scenarios: tuple[EvalScenario, ...], *, mode: str) -> dict[str, An
 
 
 def run_benchmark() -> dict[str, Any]:
-    """Run deterministic v1 vs v2 benchmark across all 76 scenarios."""
+    """Run deterministic v1 vs v2 benchmark across all 96 scenarios."""
     v1 = _run_mode(EVAL_SCENARIOS, mode="v1")
     v2 = _run_mode(EVAL_SCENARIOS, mode="v2")
     return {
@@ -3559,7 +5197,7 @@ def format_benchmark_markdown(report: dict[str, Any]) -> str:
     lines = [
         "# PhotoCoach Agent Evaluation Benchmark (v1 Single-Shot vs v2 Industrial Agent)",
         "",
-        f"- **Scenarios**: {report['scenario_count']} deterministic scenarios across {cat_count} categories (`mcp_session` and `inv_02` run direct MCP tool sessions with 0 LLM turns)",
+        f"- **Scenarios**: {report['scenario_count']} deterministic scenarios across {cat_count} categories (`mcp_session`, `inv_02`, and `batch_retouch_gate` run direct MCP/Batch sessions cleanly offline)",
         "",
         "| Metric | v1 Baseline | v2 Industrial Agent | Delta |",
         "|---|---|---|---|",
@@ -3586,6 +5224,11 @@ def format_benchmark_markdown(report: dict[str, Any]) -> str:
         ("trajectory_style_guard_rate", "Session Trajectory & Cross-Photo Style Guard"),
         ("context_budget_replay_rate", "Dynamic Context Budget & Compaction Replay"),
         ("channel_clipping_grounding_rate", "ROI & Per-Channel Clipping Grounding"),
+        ("curve_tonal_grounding_rate", "RGB Curve & Tonal-Contrast Grounding"),
+        ("shadow_crush_grounding_rate", "Shadow Near-Black & Split-Tone Grounding"),
+        ("color_balance_grounding_rate", "3-Way Color Grading & Neutral Balance Grounding"),
+        ("local_mask_stack_grounding_rate", "Local-Mask Stack Overfill & Halo Grounding"),
+        ("batch_retouch_gate_rate", "Batch Auto-Retouch Gate & Budget Replay"),
     ):
         a, b = v1[key], v2[key]
         lines.append(f"| {label} | {a:.1%} | {b:.1%} | {b - a:+.1%} |")

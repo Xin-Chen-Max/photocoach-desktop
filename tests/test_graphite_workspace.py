@@ -64,34 +64,160 @@ def test_topbar_info_and_sidebar_width(window):
     assert not window.photo_info_button.isChecked()
 
 
-@pytest.mark.parametrize("requested_height", [180, 250])
-def test_coach_menu_and_height_inputs_survive_navigation(window, requested_height):
+@pytest.mark.parametrize("requested_width", [300, 380])
+def test_coach_menu_and_height_inputs_survive_navigation(window, requested_width):
     app = QApplication.instance()
-    assert not window.pause_coach.isVisible() and window.coach_menu_button.isVisible()
+    assert not window.pause_coach.isVisible() and window.coach_panel.isHidden()
+    assert window.coach_collapse.isVisible()
+    photo_h_collapsed = window.preview.height()
     window.coach_collapse.click()
     app.processEvents()
     assert not window.pause_coach.isVisible() and window.coach_menu_button.isVisible()
-    rectangles = [widget.geometry() for widget in (window.coach_summary, window.coach_selector, window.coach_menu_button, window.coach_collapse)]
-    assert all(not a.intersects(b) for i, a in enumerate(rectangles) for b in rectangles[i+1:])
+    assert window.coach_panel.isVisible() and window.coach_dock_close_button.isVisible()
+    assert window.preview.height() >= photo_h_collapsed - 44  # Side dock preserves photo height (at most toolbar wrap)
+    header_rects = [widget.geometry() for widget in (window.coach_title_label, window.coach_menu_button, window.coach_dock_close_button)]
+    assert all(not a.intersects(b) for i, a in enumerate(header_rects) for b in header_rects[i + 1:])
+    selector_rects = [widget.geometry() for widget in (window.coach_selector, window.coach_summary)]
+    assert not selector_rects[0].intersects(selector_rects[1])
     assert [a.text() for a in window.coach_menu_button.menu().actions()] == [
         "Edit goal", "Usage and diagnostics"]
     window.goal.setText("Natural light")
     window.question.setText("How does the curve work?")
-    window.workspace_splitter.setSizes([700-requested_height, requested_height])
+    total = sum(window.workspace_splitter.sizes())
+    window.workspace_splitter.setSizes([total - requested_width, requested_width])
     app.processEvents()
+    width = window.coach_panel.width()
     height = window.coach_panel.height()
     for name in ("rgb_curve", "saturation", "exposure_ev"):
         window._locate_control(name)
         app.processEvents()
+        assert window.coach_panel.width() == width
         assert window.coach_panel.height() == height
     window.coach_collapse.click(); window.coach_collapse.click()
     app.processEvents()
-    assert abs(window.coach_panel.height() - height) <= 1
+    assert abs(window.coach_panel.width() - width) <= 2
     assert window.goal.text() == "Natural light"
     assert window.question.text() == "How does the curve work?"
     window.coach_menu_button.menu().actions()[1].trigger()
     assert window.coach_details.isVisible() and (window.coach_mode.isVisible() if window.dev_mode else not window.coach_mode.isVisible())
     assert window.api_budget.attempts == window.coach.calls == 0
+
+
+def test_darkroom_ui_polish_compare_group_save_model_and_empty_drop_target(tmp_path, monkeypatch):
+    from PySide6.QtCore import Qt, QMimeData, QUrl, QPointF
+    from PySide6.QtGui import QDropEvent
+    from photocoach import theme
+    from photocoach.i18n import set_global_language
+
+    app = QApplication.instance() or QApplication([])
+    view = MainWindow(settings_store=SettingsStore(tmp_path / "unused.json"))
+    monkeypatch.setattr(view, "request_preview", lambda *a, **k: None)
+    monkeypatch.setattr(view, "request_detail", lambda *a, **k: None)
+    opened_raw = []
+    opened_proj = []
+    monkeypatch.setattr(view, "open_raw", lambda p: opened_raw.append(Path(p)))
+    monkeypatch.setattr(view, "open_project", lambda p: opened_proj.append(Path(p)))
+    try:
+        view.resize(1280, 800)
+        view.show()
+        app.processEvents()
+
+        # 1. Higher contrast darkroom tokens & ParameterLabel styling
+        assert theme.TEXT.lower() == "#f2f2f2"
+        assert theme.MUTED.lower() == "#c8c8c8"
+        assert "#cfd4da" in view.exposure_label.value.styleSheet()
+
+        # 2. Labeled Compare group containing Before / After / Split / Hold only
+        assert view.compare_group_label.text() == "Compare"
+        assert view.compare.text() == "Before"
+        assert view.edited_button.text() == "After"
+        assert view.split_compare_button.text() == "Split"
+        assert view.hold_before_button.text() == "Hold"
+        for btn in (view.compare, view.compare_ref_button, view.edited_button, view.split_compare_button, view.hold_before_button):
+            assert btn.parentWidget() is view.compare_group
+        assert view.composition_button.parentWidget() is not view.compare_group
+
+        # 3. Clarified Save model & unsaved badge
+        assert view.save_project_button.text() == "Save project"
+        assert view.export_button.text() == "Export image"
+        assert not view.unsaved_label.isVisible()
+
+        # 4. Collapsible right-side Coach dock (horizontal splitter)
+        assert view.workspace_splitter.orientation() == Qt.Orientation.Horizontal
+        assert view.coach_panel.isHidden()
+
+        # 5. Prominent empty-state Open / drop target with supported formats & read-only note
+        assert view.preview.empty_drop_card.isVisible()
+        badge_texts = [b.text() for b in view.preview.empty_format_badges]
+        assert "Sony .ARW" in badge_texts and "Nikon .NEF" in badge_texts and ".photocoach" in badge_texts
+        assert "read-only" in view.preview.empty_readonly_label.text().lower()
+        assert view.histogram.isVisible()
+
+        # Drop a supported RAW, a project, and an unsupported file
+        raw_file = tmp_path / "sample.ARW"
+        raw_file.write_bytes(b"fake")
+        proj_file = tmp_path / "edit.photocoach"
+        proj_file.write_text("{}", encoding="utf-8")
+        bad_file = tmp_path / "photo.jpg"
+        bad_file.write_bytes(b"jpg")
+
+        def _drop(file_path: Path):
+            mime = QMimeData()
+            mime.setUrls([QUrl.fromLocalFile(str(file_path))])
+            evt = QDropEvent(QPointF(200, 200), Qt.DropAction.CopyAction, mime, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+            view.preview.dropEvent(evt)
+
+        _drop(raw_file)
+        assert opened_raw == [raw_file]
+        _drop(proj_file)
+        assert opened_proj == [proj_file]
+        _drop(bad_file)
+        assert "Unsupported file" in view.status.text()
+
+        # Activating a photo hides empty hero; dirty edit reveals visible Unsaved pill & title marker
+        view.store.activate(raw_file, "photo-polish")
+        view._set_controls(True)
+        view.preview.configure_photo((800, 600))
+        app.processEvents()
+        assert view.preview.empty_drop_card.isHidden()
+        view.change_exposure(40)
+        view._finish_gesture()
+        app.processEvents()
+        assert view.unsaved_label.isVisible()
+        assert "Unsaved" in view.unsaved_label.text()
+        assert "Unsaved" in view.windowTitle()
+        assert "#a8d1ff" in view.exposure_label.value.styleSheet()
+
+        # Bilingual ZH check
+        view.set_language("zh")
+        app.processEvents()
+        assert view.save_project_button.text() == "保存工程"
+        assert view.export_button.text() == "导出成片"
+        assert "未保存" in view.unsaved_label.text()
+        assert "未保存" in view.windowTitle()
+        assert view.compare_group_label.text() == "对比"
+        assert view.compare.text() == "原片"
+        assert view.edited_button.text() == "修后"
+        assert view.split_compare_button.text() == "分屏"
+        assert view.split_compare_button.accessibleName() == "分屏对比"
+        assert view.hold_before_button.text() == "按住"
+        assert "只读" in view.preview.empty_open_raw_button.toolTip()
+        assert "历史" in view.preview.empty_open_project_button.toolTip()
+
+        # Empty-state window title follows active language
+        view.store.current = None
+        view._refresh_history()
+        assert "单张照片编辑" in view.windowTitle()
+        view.set_language("en")
+        assert "Single-photo editor" in view.windowTitle()
+    finally:
+        set_global_language("en")
+        view._render_timer.stop()
+        view._stop_detail()
+        view._close_approved = True
+        view.close()
+        view.deleteLater()
+        app.processEvents()
 
 
 def test_crop_straighten_entry_points_summary_and_undoable_reset(window):
@@ -195,7 +321,7 @@ def test_all_edit_sliders_support_double_click_reset_accessibility_and_focus_fil
         ),
     )
     try:
-        state = window.store.activate(Path("E:/PhotoCoach/synthetic-reset.ARW"), "photo-reset")
+        state = window.store.activate(Path("tests/fixtures/synthetic-reset.ARW"), "photo-reset")
         window.store.mark_preview(state)
         window._set_controls(True)
         window._show_metadata({"visible_size": [640, 480], "photo_id": "photo-reset"})
@@ -408,7 +534,7 @@ def test_bilingual_zh_chrome_histogram_crop_status_and_history_zero_jitter(
         ),
     )
     try:
-        state = window.store.activate(Path("E:/PhotoCoach/synthetic-i18n.ARW"), "photo-i18n")
+        state = window.store.activate(Path("tests/fixtures/synthetic-i18n.ARW"), "photo-i18n")
         window.store.mark_preview(state)
         window._set_controls(True)
         window._show_metadata({"visible_size": [640, 480], "photo_id": "photo-i18n"})
@@ -821,6 +947,7 @@ def test_tab_order_accessible_names_and_focus_rings(monkeypatch, tmp_path) -> No
             window.redo_button if window.redo_button.isEnabled() else None,
             window.photo_info_button,
             window.lang_button,
+            window.coach_collapse,
             window.export_button,
             window.more_button,
             window.fit_button,
@@ -897,9 +1024,9 @@ def test_tab_order_accessible_names_and_focus_rings(monkeypatch, tmp_path) -> No
             window.reset_curve_button,
             window.reset_button,
             window.help_button,
-            window.coach_selector,
             window.coach_menu_button,
-            window.coach_collapse,
+            window.coach_dock_close_button,
+            window.coach_selector,
             window.coach_response.output,
             window.goal,
             window.question,
@@ -1124,7 +1251,7 @@ def test_tab_order_accessible_names_and_focus_rings(monkeypatch, tmp_path) -> No
 def test_curve_and_histogram_scope_accessibility_and_zero_jitter(monkeypatch, tmp_path) -> None:
     import numpy as np
     from PySide6.QtCore import Qt
-    from PySide6.QtGui import QFontDatabase, QIcon, QPalette
+    from PySide6.QtGui import QIcon, QPalette
     from PySide6.QtWidgets import QLabel
     from photocoach.histogram import histogram_from_pixels
     from photocoach.i18n import set_global_language
@@ -1134,11 +1261,6 @@ def test_curve_and_histogram_scope_accessibility_and_zero_jitter(monkeypatch, tm
     monkeypatch.setenv("APPDATA", str(tmp_path))
     app = QApplication.instance() or QApplication([])
     prev_style = (app.style().objectName(), app.styleSheet(), QPalette(app.palette()), QIcon(app.windowIcon()))
-    font_ids = [
-        QFontDatabase.addApplicationFont(path)
-        for path in ("C:/Windows/Fonts/segoeui.ttf", "C:/Windows/Fonts/msyh.ttc")
-        if Path(path).exists()
-    ]
     configure_appearance(app)
     window = MainWindow(settings_store=SettingsStore(tmp_path / "unused.json"))
     monkeypatch.setattr(window, "request_preview", lambda *a, **k: None)
@@ -1209,7 +1331,79 @@ def test_curve_and_histogram_scope_accessibility_and_zero_jitter(monkeypatch, tm
         app.setStyleSheet(prev_style[1])
         app.setPalette(prev_style[2])
         app.setWindowIcon(prev_style[3])
-        for fid in font_ids:
-            if fid >= 0:
-                QFontDatabase.removeApplicationFont(fid)
+
+
+_R41_PRE_MUTATION_STATE: dict[str, object] = {}
+
+
+def test_round41_offscreen_font_cache_and_style_isolation(monkeypatch, tmp_path) -> None:
+    import os
+    from PySide6.QtGui import QFont, QFontDatabase
+    from photocoach.coach_view import CoachResponsePanel
+    from photocoach.i18n import get_language, set_global_language
+    from photocoach.theme import STYLE, configure_appearance
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    app = QApplication.instance() or QApplication([])
+    _R41_PRE_MUTATION_STATE.clear()
+    _R41_PRE_MUTATION_STATE.update({
+        "style": app.style().objectName() if app.style() is not None else "",
+        "stylesheet": app.styleSheet(),
+        "palette": app.palette(),
+        "icon_key": app.windowIcon().cacheKey(),
+        "font": QFont(app.font()),
+        "lang": get_language(),
+    })
+    assets_dir = (Path(__file__).resolve().parents[1] / "src/photocoach/assets").as_posix()
+
+    panel = CoachResponsePanel()
+    window = MainWindow(settings_store=SettingsStore(tmp_path / "unused.json"))
+    monkeypatch.setattr(window, "request_preview", lambda *a, **k: None)
+    monkeypatch.setattr(window, "request_detail", lambda *a, **k: None)
+    try:
+        panel.setStyleSheet(STYLE.replace("@assets@", assets_dir))
+        configure_appearance(app)
+        custom_font = QFont(app.font())
+        custom_font.setPointSize(16)
+        app.setFont(custom_font)
+        set_global_language("zh")
+        window.resize(1280, 800)
+        window.show()
+        for _ in range(4):
+            app.processEvents()
+
+        if os.environ.get("QT_QPA_PLATFORM") == "offscreen" and Path("C:/Windows/Fonts/segoeui.ttf").is_file():
+            assert "Segoe UI" in QFontDatabase.families()
+            assert window.fit_button.fontMetrics().horizontalAdvance("Fit") < 24
+        assert window.photo_toolbar.two_rows is False
+        assert panel.trial.minimumSizeHint().width() <= 460
+    finally:
+        # Deliberately leave app styling, font, and global language mutated so conftest teardown is exercised.
+        window._render_timer.stop()
+        window._stop_detail()
+        window._close_approved = True
+        window.close()
+        window.deleteLater()
+        panel.trial.close()
+        panel.reader.close()
+        panel.close()
+        panel.deleteLater()
+        app.processEvents()
+
+
+def test_round41_post_teardown_app_isolation_restored() -> None:
+    from photocoach.i18n import get_language
+
+    app = QApplication.instance() or QApplication([])
+    assert get_language() == "en"
+    assert "#3566a5" not in app.styleSheet()
+    if _R41_PRE_MUTATION_STATE:
+        assert (app.style().objectName() if app.style() is not None else "") == _R41_PRE_MUTATION_STATE["style"]
+        assert app.styleSheet() == _R41_PRE_MUTATION_STATE["stylesheet"]
+        assert app.palette() == _R41_PRE_MUTATION_STATE["palette"]
+        assert app.windowIcon().cacheKey() == _R41_PRE_MUTATION_STATE["icon_key"]
+        assert app.font() == _R41_PRE_MUTATION_STATE["font"]
+        assert get_language() == _R41_PRE_MUTATION_STATE["lang"]
+        _R41_PRE_MUTATION_STATE.clear()
 

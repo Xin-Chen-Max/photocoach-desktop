@@ -2437,3 +2437,637 @@ def test_agent_runtime_channel_clipping_grounding_replay_and_validation():
         replay_run_record(bad_huge)
 
 
+def test_agent_runtime_curve_grounding_reflexion_backtrack_and_replay():
+    from dataclasses import replace
+    import numpy as np
+    from photocoach.adjustments import render_edit
+    from photocoach.agent_runtime import AgentRuntime, RunBudget, replay_run_record
+    from photocoach.imaging import quantize_srgb
+
+    store, state, _ = _make_request()
+    state = replace(state, goal="Add crisp S-curve contrast without washed blacks.")
+    lin_px = np.tile(np.linspace(0.02, 0.85, 64, dtype=np.float32), (64, 1))[:, :, None].repeat(3, axis=2)
+    px = quantize_srgb(render_edit(lin_px, state.values))
+    req = build_request(
+        state,
+        state,
+        store.events,
+        px,
+        px,
+        question="Shape a balanced tone curve while keeping blacks deep and crisp.",
+        source_size=(64, 64),
+    )
+    wf = {
+        "version": 1, "decision": "recommend", "objective": "Shape balanced crisp tone curve.",
+        "findings": [{"region": "whole", "observation": "Full tonal ramp.", "interpretation": "Apply clean S-curve.", "category": "technical", "confidence": "high"}],
+        "checks": [{"region": "whole", "metric": "visual", "direction": "visual", "expectation": "Deep anchored blacks."}],
+        "uncertainty": "Reduced preview.",
+    }
+    clean_pts = [[0.0, 0.0], [0.25, 0.22], [0.75, 0.78], [1.0, 1.0]]
+    turns = [
+        # Turn 1: non-monotonic curve -> hard blocked
+        {"status": "completed", "output": [{"type": "function_call", "call_id": "c1", "name": "propose_and_preview_trial", "arguments": json.dumps({"actions": [{"operation": "set_curve", "points": [[0.0, 0.0], [0.30, 0.65], [0.60, 0.35], [1.0, 1.0]]}], "workflow": wf})}], "usage": {"input_tokens": 90, "output_tokens": 35}},
+        # Turn 2: premature finalize right after failed non-monotonic trial -> stopped by verification_gate
+        {"status": "completed", "output": [{"type": "message", "status": "completed", "content": [{"type": "output_text", "text": json.dumps({"answer": "Done early.", "main_change": "Bad curve.", "reason": "N/A", "next_step_or_stop": "Stop.", "observe_and_stop_when": "Blacks.", "observed": "None.", "inferred": "None.", "preference": "None.", "actions": [{"operation": "set_curve", "points": clean_pts}], "workflow": wf})}]}], "usage": {"input_tokens": 95, "output_tokens": 45}},
+        # Turn 3: washed_black candidate -> triggers reflexion guard (needs_repair=True, keeps tool loop open)
+        {"status": "completed", "output": [{"type": "function_call", "call_id": "c2", "name": "propose_and_preview_trial", "arguments": json.dumps({"actions": [{"operation": "set_curve", "points": [[0.0, 0.14], [0.5, 0.52], [1.0, 1.0]]}], "workflow": wf})}], "usage": {"input_tokens": 110, "output_tokens": 40}},
+        # Turn 4: clean anchored S-curve -> repairs washed_black and becomes best candidate in ledger
+        {"status": "completed", "output": [{"type": "function_call", "call_id": "c3", "name": "propose_and_preview_trial", "arguments": json.dumps({"actions": [{"operation": "set_curve", "points": clean_pts}], "workflow": wf})}], "usage": {"input_tokens": 120, "output_tokens": 40}},
+        # Turn 5: finalize with stale washed_black points -> runtime auto-backtracks to best Trial #3 (clean_pts)
+        {"status": "completed", "output": [{"type": "message", "status": "completed", "content": [{"type": "output_text", "text": json.dumps({"answer": "Anchored clean S-curve.", "main_change": "Balanced S-curve.", "reason": "Black point anchored cleanly at [0,0].", "next_step_or_stop": "Apply and stop.", "observe_and_stop_when": "Blacks crisp.", "observed": "Anchored shadows with crisp midtone ramp.", "inferred": "Balanced tone curve.", "preference": "Natural punch.", "actions": [{"operation": "set_curve", "points": [[0.0, 0.14], [0.5, 0.52], [1.0, 1.0]]}], "workflow": wf})}]}], "usage": {"input_tokens": 130, "output_tokens": 60}},
+    ]
+    idx = {"i": 0}
+
+    def _transport(_cfg, _key, _payload, _cancel):
+        doc = turns[min(idx["i"], len(turns) - 1)]
+        idx["i"] += 1
+        return 200, json.dumps(doc).encode()
+
+    rt = AgentRuntime(
+        api.ApiCoach(api.ApiConfig("https://api.openai.com/v1/responses", "gpt-4.1-mini", "responses"), "sk-test", transport=_transport),
+        run_budget=RunBudget(max_llm_turns=6, max_tool_calls=6, max_trial_renders=4),
+    )
+    res = rt.run(req, state=state, render_trial=lambda vals: quantize_srgb(render_edit(lin_px, vals)))
+    assert idx["i"] == 5
+    assert res.verification_gate["gate_rejections"] >= 1
+    assert res.backtracked_trial is not None
+    assert res.feedback.actions[0].new_value == tuple(tuple(p) for p in clean_pts)
+
+    cg = res.curve_grounding
+    assert cg["baseline_status"] == "identity"
+    assert cg["curve_trials"] == 3
+    assert cg["non_monotonic_trials"] == 1
+    assert cg["washed_black_trials"] == 1
+    assert cg["guard_triggered_trials"] >= 2
+    assert cg["final_curve_status"] == "clean"
+    assert cg["final_black_point_y"] == 0.0
+
+    rec = res.to_record(req)
+    assert rec["diagnostics"]["curve_grounding"] == cg
+    replayed = replay_run_record(rec)
+    assert replayed["curve_grounding"] == cg
+
+    ref_spans = [s for s in res.spans if s.node == "reflect"]
+    tr_spans = [s for s in res.spans if s.node == "trial_render"]
+    fin_spans = [s for s in res.spans if s.node == "finalize"]
+    assert any("rgb_curve" in (s.detail.get("params") or ()) for s in tr_spans)
+    assert any(s.detail.get("curve_status") == "washed_black" for s in ref_spans)
+    assert any(s.detail.get("curve_status") == "clean" for s in ref_spans)
+    assert fin_spans and fin_spans[-1].detail["final_curve_status"] == "clean"
+
+    for mut_fn, pat in (
+        (lambda d: d["diagnostics"]["curve_grounding"].__setitem__("extra", 1), "curve_grounding"),
+        (lambda d: d["diagnostics"]["curve_grounding"].__setitem__("final_curve_status", "bogus"), "final_curve_status"),
+        (lambda d: d["diagnostics"]["curve_grounding"].__setitem__("curve_trials", True), "curve_trials"),
+        (lambda d: d["diagnostics"]["curve_grounding"].__setitem__("curve_trials", -1), "curve_trials"),
+        (lambda d: d["diagnostics"]["curve_grounding"].__setitem__("final_black_point_y", 1.5), "final_black_point_y"),
+        (lambda d: d["diagnostics"]["curve_grounding"].__setitem__("final_midtone_max_slope", 10001.0), "final_midtone_max_slope"),
+    ):
+        bad = json.loads(json.dumps(rec))
+        mut_fn(bad)
+        with pytest.raises(ValueError, match=pat):
+            replay_run_record(bad)
+
+
+def test_round41_backtracked_trial_and_steering_finalize_replay_validation():
+    from photocoach.coach_actions import build_candidate_refinement_context
+    from photocoach.state import EditValues
+    from photocoach.telemetry import format_run_diagnostics_text, summarize_trace_diagnostics
+
+    store = StateStore()
+    state = store.activate(Path(r"C:\Private\r41_bt.ARW"), "hash-r41-secret-bt")
+    prev = np.full((64, 64, 3), 110, dtype=np.uint8)
+    anchor = EditValues(exposure_ev=0.25, highlights=-0.20, vibrance=0.20)
+    cand_ref = build_candidate_refinement_context(
+        "protect_highlights", state.values, anchor, trial_index=1, candidate_score=89.0, candidate_can_apply=True,
+    )
+    req = build_request(
+        state, state, store.events, prev, prev,
+        question="Refine Trial 1 (89.0/100, valid): More nuanced highlights.",
+        source_size=(64, 64),
+        candidate_refinement=cand_ref,
+    )
+
+    def render_trial(values: EditValues) -> np.ndarray:
+        # Drastic exposure push clips highlights (>255) on Turn 2 while Turn 1 stays clean
+        val = int(np.clip(110.0 + values.exposure_ev * 220.0 + values.highlights * 10.0, 0, 255))
+        return np.full((64, 64, 3), val, dtype=np.uint8)
+
+    turn = 0
+
+    def transport(cfg, key, payload_bytes, cancel):
+        nonlocal turn
+        turn += 1
+        if turn == 1:
+            return 200, _tool_response("gemini", "propose_and_preview_trial", {
+                "actions": [
+                    {"operation": "set", "parameter": "exposure_ev", "value": 0.25},
+                    {"operation": "set", "parameter": "highlights", "value": -0.35},
+                    {"operation": "set", "parameter": "vibrance", "value": 0.20},
+                ],
+                "workflow": _sample_workflow("recommend", "visual", "visual"),
+            })
+        if turn == 2:
+            # High-exposure Trial #2 triggers severe clipping penalty -> lower score than Trial #1 -> final_score_regressed
+            return 200, _tool_response("gemini", "propose_and_preview_trial", {
+                "actions": [
+                    {"operation": "set", "parameter": "exposure_ev", "value": 0.90},
+                    {"operation": "set", "parameter": "highlights", "value": -0.35},
+                    {"operation": "set", "parameter": "vibrance", "value": 0.20},
+                ],
+                "workflow": _sample_workflow("recommend", "mean_luminance", "increase"),
+            })
+        return 200, _final_response(
+            "gemini",
+            _final_json(
+                actions=[
+                    {"operation": "set", "parameter": "exposure_ev", "value": 0.90},
+                    {"operation": "set", "parameter": "highlights", "value": -0.35},
+                    {"operation": "set", "parameter": "vibrance", "value": 0.20},
+                ],
+                workflow=_sample_workflow("recommend", "mean_luminance", "increase"),
+            ),
+        )
+
+    cfg = api.ApiConfig("https://generativelanguage.googleapis.com/v1beta/models", "gemini-3.8-flash", "gemini")
+    res = AgentRuntime(
+        api.ApiCoach(cfg, "k", transport=transport),
+        build_default_tool_registry(),
+        run_budget=RunBudget(max_llm_turns=5, max_tool_calls=6, max_trial_renders=4, retouch_mode="full_retouch"),
+    ).run(req, state=state, render_trial=render_trial)
+
+    assert res.backtracked_trial is not None
+    assert res.backtracked_trial["from_trial_index"] == 2
+    assert res.backtracked_trial["to_trial_index"] == 1
+    assert res.backtracked_trial["reason"] == "final_score_regressed"
+    assert res.candidate_refinement is not None and res.candidate_refinement["within_scope"] is True
+
+    fin_spans = [s for s in res.spans if s.node == "finalize"]
+    assert fin_spans
+    fin_detail = fin_spans[-1].detail
+    assert fin_detail["backtracked"] is True
+    assert fin_detail["backtrack_from_trial_index"] == 2
+    assert fin_detail["backtrack_to_trial_index"] == 1
+    assert fin_detail["backtrack_reason"] == "final_score_regressed"
+    assert fin_detail["candidate_refinement_has_proposal"] is True
+    assert fin_detail["candidate_refinement_drift_count"] == 0
+
+    rec = res.to_record(req)
+    replayed = replay_run_record(rec)
+    assert replayed["backtracked_trial"]["to_trial_index"] == 1
+    diag_sum = summarize_trace_diagnostics(rec)
+    assert summarize_trace_diagnostics(diag_sum) == diag_sum
+    en_diag = format_run_diagnostics_text([diag_sum], zh=False)
+    zh_diag = format_run_diagnostics_text([diag_sum], zh=True)
+    assert "Candidate refinement:" in en_diag and "Trial backtrack:" in en_diag
+    assert "候选微调：" in zh_diag and "试调回退：" in zh_diag
+    assert "r41_bt" not in en_diag and "r41_bt" not in zh_diag
+
+    for mut_fn, pat in (
+        (lambda d: d["diagnostics"]["backtracked_trial"].__setitem__("extra", 1), "backtracked_trial"),
+        (lambda d: d["diagnostics"]["backtracked_trial"].__setitem__("to_trial_index", True), "backtracked_trial.to_trial_index"),
+        (lambda d: d["diagnostics"]["backtracked_trial"].__setitem__("to_trial_index", 0), "backtracked_trial.to_trial_index"),
+        (lambda d: d["diagnostics"]["backtracked_trial"].__setitem__("to_trial_index", 33), "backtracked_trial.to_trial_index"),
+        (lambda d: d["diagnostics"]["backtracked_trial"].__setitem__("from_trial_index", False), "backtracked_trial.from_trial_index"),
+        (lambda d: d["diagnostics"]["backtracked_trial"].__setitem__("from_trial_index", 0), "backtracked_trial.from_trial_index"),
+        (lambda d: d["diagnostics"]["backtracked_trial"].__setitem__("from_trial_index", 33), "backtracked_trial.from_trial_index"),
+        (lambda d: d["diagnostics"]["backtracked_trial"].__setitem__("from_trial_index", 1), "backtracked_trial.from_trial_index"),
+        (lambda d: d["diagnostics"]["backtracked_trial"].__setitem__("to_score", -0.5), "backtracked_trial.to_score"),
+        (lambda d: d["diagnostics"]["backtracked_trial"].__setitem__("to_score", 101.0), "backtracked_trial.to_score"),
+        (lambda d: d["diagnostics"]["backtracked_trial"].__setitem__("to_score", True), "backtracked_trial.to_score"),
+        (lambda d: d["diagnostics"]["backtracked_trial"].__setitem__("to_score", float("nan")), "backtracked_trial.to_score"),
+        (lambda d: d["diagnostics"]["backtracked_trial"].__setitem__("from_score", 105.0), "backtracked_trial.from_score"),
+        (lambda d: d["diagnostics"]["backtracked_trial"].__setitem__("from_score", float("inf")), "backtracked_trial.from_score"),
+        (lambda d: d["diagnostics"]["backtracked_trial"].__setitem__("reason", "bogus"), "backtracked_trial.reason"),
+        (lambda d: d["diagnostics"]["backtracked_trial"].__setitem__("reason", ["final_blocked"]), "backtracked_trial.reason"),
+    ):
+        bad = json.loads(json.dumps(rec))
+        mut_fn(bad)
+        with pytest.raises(ValueError, match=pat):
+            replay_run_record(bad)
+
+    # Backward-compatible record omitting backtracked_trial.reason or backtracked_trial key
+    compat_no_reason = json.loads(json.dumps(rec))
+    compat_no_reason["diagnostics"]["backtracked_trial"].pop("reason", None)
+    assert replay_run_record(compat_no_reason)["backtracked_trial"]["to_trial_index"] == 1
+    compat_no_bt = json.loads(json.dumps(rec))
+    compat_no_bt["diagnostics"].pop("backtracked_trial", None)
+    assert replay_run_record(compat_no_bt)["backtracked_trial"] is None
+
+
+def test_agent_runtime_shadow_grounding_reflexion_backtrack_and_replay():
+    """Verify runtime shadow_grounding tracking across near-black, ROI crush, blue-hour recovery, and strict replay."""
+    from photocoach.coach import validate_coach_roi
+    from photocoach.state import EditValues
+    from photocoach.telemetry import format_run_diagnostics_text, summarize_trace_diagnostics
+
+    store = StateStore()
+    store.activate(Path("C:/secret-dir/r43_shadow_" + ("q" * 32) + ".ARW"), "q" * 64)
+    store.set_parameter("goal", "Moody blue-hour shadows without losing structure")
+    state = store.current
+    base_px = np.full((200, 200, 3), 90, dtype=np.uint8)
+    roi = validate_coach_roi([0.45, 0.45, 0.55, 0.55])
+    req = build_request(
+        state, state, store.events, base_px, base_px,
+        question="Keep blue-hour moody shadow tone rich without crushing texture.",
+        roi=roi,
+        source_size=(200, 200),
+    )
+
+    def render_trial(values: EditValues) -> np.ndarray:
+        out = base_px.copy()
+        if values.blacks <= -0.75:
+            # Localized ROI blocked blacks (25% of ROI, 0.25% of whole)
+            out[92:102, 92:102] = [0, 0, 0]
+        elif values.blacks <= -0.40:
+            # Widespread near-black collapse outside ROI (33.75% of whole -> exceeds 12% moody cap; all=0 stays 0%)
+            out[10:85, 10:190] = [3, 4, 2]
+        elif values.blacks <= -0.10:
+            # Clean blue-hour single-channel chromatic shadow (R=0, G/B preserved)
+            out[120:170, 20:180] = [0, 20, 64]
+        return out
+
+    turn = 0
+
+    def transport(cfg, key, payload_bytes, cancel):
+        nonlocal turn
+        turn += 1
+        if turn == 1:
+            return 200, _tool_response("gemini", "propose_and_preview_trial", {
+                "actions": [{"operation": "set", "parameter": "blacks", "value": -0.45}],
+                "workflow": _sample_workflow("recommend", "visual", "visual"),
+            })
+        if turn == 2:
+            return 200, _tool_response("gemini", "propose_and_preview_trial", {
+                "actions": [{"operation": "set", "parameter": "blacks", "value": -0.80}],
+                "workflow": _sample_workflow("recommend", "visual", "visual"),
+            })
+        if turn == 3:
+            return 200, _tool_response("gemini", "propose_and_preview_trial", {
+                "actions": [{"operation": "set", "parameter": "blacks", "value": -0.15}],
+                "workflow": _sample_workflow("recommend", "visual", "visual"),
+            })
+        # Final answer regresses to blocked ROI trial -> runtime backtracks to Trial #3 (blue-hour single-channel)
+        return 200, _final_response(
+            "gemini",
+            _final_json(
+                actions=[{"operation": "set", "parameter": "blacks", "value": -0.80}],
+                workflow=_sample_workflow("recommend", "visual", "visual"),
+            ),
+        )
+
+    cfg = api.ApiConfig("https://generativelanguage.googleapis.com/v1beta/models", "gemini-3.8-flash", "gemini")
+    res = AgentRuntime(
+        api.ApiCoach(cfg, "k", transport=transport),
+        build_default_tool_registry(),
+        run_budget=RunBudget(max_llm_turns=6, max_tool_calls=8, max_trial_renders=4, retouch_mode="full_retouch"),
+    ).run(req, state=state, render_trial=render_trial)
+
+    assert res.backtracked_trial is not None and res.backtracked_trial["to_trial_index"] == 3
+    sh = res.shadow_grounding
+    assert sh is not None
+    assert sh["whole_shadow_kind"] == "none"
+    assert sh["whole_shadow_tone"] == "neutral"
+    assert sh["roi_shadow_kind"] == "none"
+    assert sh["final_trial_shadow_kind"] == "single_channel_shadow"
+    assert sh["final_trial_shadow_tone"] == "cool_blue_hour"
+    assert sh["near_black_crush_trials"] == 1
+    assert sh["blocked_black_trials"] == 1
+    assert sh["roi_shadow_crush_trials"] == 1
+    assert sh["chromatic_shadow_only_trials"] == 1
+    assert sh["moody_intent_trials"] == 1
+
+    obs_spans = [s for s in res.spans if s.node == "observe"]
+    ref_spans = [s for s in res.spans if s.node == "reflect"]
+    fin_spans = [s for s in res.spans if s.node == "finalize"]
+    assert obs_spans and obs_spans[0].detail["shadow_crush_kind"] == "none"
+    assert len(ref_spans) >= 3
+    assert ref_spans[0].detail["shadow_crush_kind"] == "near_black_crush"
+    assert ref_spans[0].detail["shadow_guard_triggered"] is True
+    assert ref_spans[1].detail["roi_shadow_crush_kind"] == "blocked_blacks"
+    assert ref_spans[2].detail["chromatic_shadow_only"] is True
+    assert fin_spans and fin_spans[-1].detail["final_trial_shadow_kind"] == "single_channel_shadow"
+    assert fin_spans[-1].detail["final_trial_shadow_tone"] == "cool_blue_hour"
+
+    rec = res.to_record(req)
+    replayed = replay_run_record(rec)
+    assert replayed["shadow_grounding"] == sh
+    diag_sum = summarize_trace_diagnostics(rec)
+    assert summarize_trace_diagnostics(diag_sum) == diag_sum
+    en_diag = format_run_diagnostics_text([diag_sum], zh=False)
+    zh_diag = format_run_diagnostics_text([diag_sum], zh=True)
+    assert "Shadow grounding:" in en_diag and "final=single_channel_shadow [cool_blue_hour]" in en_diag
+    assert "暗部死黑核验：" in zh_diag and "终版=单通道彩色暗部[蓝调冷色]" in zh_diag
+    assert "r43_shadow_" not in en_diag and "q" * 32 not in zh_diag
+
+    for mut_fn, pat in (
+        (lambda d: d["diagnostics"]["shadow_grounding"].__setitem__("extra", 1), "shadow_grounding"),
+        (lambda d: d["diagnostics"]["shadow_grounding"].__setitem__("whole_shadow_kind", "bogus"), "shadow_grounding.whole_shadow_kind"),
+        (lambda d: d["diagnostics"]["shadow_grounding"].__setitem__("whole_shadow_tone", "purple"), "shadow_grounding.whole_shadow_tone"),
+        (lambda d: d["diagnostics"]["shadow_grounding"].__setitem__("roi_shadow_kind", "bogus"), "shadow_grounding.roi_shadow_kind"),
+        (lambda d: d["diagnostics"]["shadow_grounding"].__setitem__("final_trial_shadow_kind", "bad"), "shadow_grounding.final_trial_shadow_kind"),
+        (lambda d: d["diagnostics"]["shadow_grounding"].__setitem__("roi_shadow_tone", "red"), "shadow_grounding.roi_shadow_tone"),
+        (lambda d: d["diagnostics"]["shadow_grounding"].__setitem__("final_trial_shadow_tone", "blue"), "shadow_grounding.final_trial_shadow_tone"),
+        (lambda d: d["diagnostics"]["shadow_grounding"].__setitem__("whole_black_percent", 101.0), "shadow_grounding.whole_black_percent"),
+        (lambda d: d["diagnostics"]["shadow_grounding"].__setitem__("roi_all_near_black_percent", -0.5), "shadow_grounding.roi_all_near_black_percent"),
+        (lambda d: d["diagnostics"]["shadow_grounding"].__setitem__("chromatic_shadow_only_trials", True), "shadow_grounding.chromatic_shadow_only_trials"),
+        (lambda d: d["diagnostics"]["shadow_grounding"].__setitem__("blocked_black_trials", -1), "shadow_grounding.blocked_black_trials"),
+        (lambda d: d["diagnostics"]["shadow_grounding"].__setitem__("near_black_crush_trials", 10**400), "shadow_grounding.near_black_crush_trials"),
+        (lambda d: d["diagnostics"]["shadow_grounding"].__setitem__("whole_shadow_kind", ["blocked_blacks"]), "shadow_grounding.whole_shadow_kind"),
+        (lambda d: d["diagnostics"]["shadow_grounding"].__setitem__("roi_shadow_tone", {}), "shadow_grounding.roi_shadow_tone"),
+        (lambda d: d["diagnostics"]["shadow_grounding"].__setitem__("whole_black_percent", float("nan")), "shadow_grounding.whole_black_percent"),
+    ):
+        bad = json.loads(json.dumps(rec))
+        mut_fn(bad)
+        with pytest.raises(ValueError, match=pat):
+            replay_run_record(bad)
+
+    legacy_rec = json.loads(json.dumps(rec))
+    legacy_rec["diagnostics"].pop("shadow_grounding", None)
+    assert replay_run_record(legacy_rec)["shadow_grounding"] is None
+
+
+def test_agent_runtime_color_balance_grounding_replay_and_telemetry():
+    """Verify color_balance_grounding spans, zero-noise EN/ZH diagnostics, and strict replay_run_record checks."""
+    from dataclasses import replace
+    from photocoach.adjustments import render_edit
+    from photocoach.agent_runtime import AgentRuntime, RunBudget, replay_run_record
+    from photocoach.coach import validate_coach_roi
+    from photocoach.imaging import quantize_srgb
+    from photocoach.telemetry import format_run_diagnostics_text, summarize_trace_diagnostics
+
+    store = StateStore()
+    state = store.activate(Path(r"C:\Private\r44_cb_" + ("z" * 32) + ".ARW"), "z" * 64, base_rendering="natural_v1")
+    state = replace(state, goal="Preserve portrait skin tones while adding subtle shadow mood.")
+    lin = np.full((120, 160, 3), (0.14, 0.14, 0.14), dtype=np.float32)
+    lin[36:84, 48:112] = (0.38, 0.20, 0.13)
+    px = quantize_srgb(render_edit(lin, state.values))
+    roi = validate_coach_roi([0.3, 0.3, 0.7, 0.7])
+    req = build_request(state, state, store.events, px, px,
+                        question="Keep skin tones natural and avoid WB/grading conflict.", roi=roi, source_size=(160, 120))
+
+    def _render_trial(ev):
+        src = lin
+        if ev.raw_options.wb_mode == "custom":
+            r_g, g_g, b_g = ev.raw_options.wb_gains
+            src = (lin * np.array([r_g / g_g, 1.0, b_g / g_g], dtype=np.float32)).astype(np.float32)
+        return quantize_srgb(render_edit(src, ev))
+
+    turn = 0
+
+    def transport(cfg, key, payload_bytes, cancel):
+        nonlocal turn
+        turn += 1
+        if turn == 1:
+            return 200, _tool_response("gemini", "propose_and_preview_trial", {
+                "actions": [
+                    {"operation": "set_wb", "mode": "custom", "gains": [1.30, 1.0, 0.74]},
+                    {"operation": "set", "parameter": "color_grading.midtones.hue", "value": 195.0},
+                    {"operation": "set", "parameter": "color_grading.midtones.saturation", "value": 0.42},
+                ],
+                "workflow": _sample_workflow("recommend", "visual", "visual"),
+            })
+        if turn == 2:
+            return 200, _tool_response("gemini", "propose_and_preview_trial", {
+                "actions": [
+                    {"operation": "set", "parameter": "color_grading.shadows.hue", "value": 215.0},
+                    {"operation": "set", "parameter": "color_grading.shadows.saturation", "value": 0.22},
+                    {"operation": "set", "parameter": "color_grading.blend", "value": 0.30},
+                ],
+                "workflow": _sample_workflow("recommend", "visual", "visual"),
+            })
+        # Regress back to conflicting trial -> runtime auto-backtracks to Trial #2
+        return 200, _final_response("gemini", _final_json(
+            actions=[
+                {"operation": "set_wb", "mode": "custom", "gains": [1.30, 1.0, 0.74]},
+                {"operation": "set", "parameter": "color_grading.midtones.hue", "value": 195.0},
+                {"operation": "set", "parameter": "color_grading.midtones.saturation", "value": 0.42},
+            ],
+            workflow=_sample_workflow("recommend", "visual", "visual"),
+        ))
+
+    cfg = api.ApiConfig("https://generativelanguage.googleapis.com/v1beta/models", "gemini-3.8-flash", "gemini")
+    res = AgentRuntime(
+        api.ApiCoach(cfg, "k", transport=transport),
+        build_default_tool_registry(),
+        run_budget=RunBudget(max_llm_turns=5, max_tool_calls=6, max_trial_renders=4, retouch_mode="full_retouch"),
+    ).run(req, state=state, render_trial=_render_trial)
+
+    assert res.backtracked_trial is not None and res.backtracked_trial["to_trial_index"] == 2
+    cb = res.color_balance_grounding
+    assert cb is not None
+    assert cb["wb_conflict_trials"] == 1
+    assert cb["skin_shift_trials"] == 1
+    assert cb["final_trial_balance_kind"] == "split_tone_clean"
+
+    ref_spans = [s for s in res.spans if s.node == "reflect"]
+    fin_spans = [s for s in res.spans if s.node == "finalize"]
+    assert ref_spans[0].detail["color_balance_guard_triggered"] is True
+    assert fin_spans and fin_spans[-1].detail["final_trial_balance_kind"] == "split_tone_clean"
+
+    rec = res.to_record(req)
+    assert replay_run_record(rec)["color_balance_grounding"] == cb
+    diag_sum = summarize_trace_diagnostics(rec)
+    assert summarize_trace_diagnostics(diag_sum) == diag_sum
+    en_diag = format_run_diagnostics_text([diag_sum], zh=False)
+    zh_diag = format_run_diagnostics_text([diag_sum], zh=True)
+    assert "Color balance:" in en_diag and "final=split_tone_clean" in en_diag
+    assert "色彩平衡核验：" in zh_diag and "终版=分离色调正常" in zh_diag
+    assert "r44_cb_" not in en_diag and "z" * 32 not in zh_diag
+
+    for mut_fn, pat in (
+        (lambda d: d["diagnostics"]["color_balance_grounding"].__setitem__("extra", 1), "color_balance_grounding"),
+        (lambda d: d["diagnostics"]["color_balance_grounding"].__setitem__("whole_balance_kind", "bogus"), "color_balance_grounding.whole_balance_kind"),
+        (lambda d: d["diagnostics"]["color_balance_grounding"].__setitem__("whole_dominant_cast", "purple"), "color_balance_grounding.whole_dominant_cast"),
+        (lambda d: d["diagnostics"]["color_balance_grounding"].__setitem__("roi_balance_kind", ["split_tone_clean"]), "color_balance_grounding.roi_balance_kind"),
+        (lambda d: d["diagnostics"]["color_balance_grounding"].__setitem__("final_trial_dominant_cast", {}), "color_balance_grounding.final_trial_dominant_cast"),
+        (lambda d: d["diagnostics"]["color_balance_grounding"].__setitem__("whole_midtone_chroma", 301.0), "color_balance_grounding.whole_midtone_chroma"),
+        (lambda d: d["diagnostics"]["color_balance_grounding"].__setitem__("whole_neutral_chroma", float("nan")), "color_balance_grounding.whole_neutral_chroma"),
+        (lambda d: d["diagnostics"]["color_balance_grounding"].__setitem__("wb_conflict_trials", True), "color_balance_grounding.wb_conflict_trials"),
+        (lambda d: d["diagnostics"]["color_balance_grounding"].__setitem__("skin_shift_trials", -1), "color_balance_grounding.skin_shift_trials"),
+        (lambda d: d["diagnostics"]["color_balance_grounding"].__setitem__("creative_grade_trials", 10**400), "color_balance_grounding.creative_grade_trials"),
+    ):
+        bad = json.loads(json.dumps(rec))
+        mut_fn(bad)
+        with pytest.raises(ValueError, match=pat):
+            replay_run_record(bad)
+
+    legacy_rec = json.loads(json.dumps(rec))
+    legacy_rec["diagnostics"].pop("color_balance_grounding", None)
+    assert replay_run_record(legacy_rec)["color_balance_grounding"] is None
+
+
+def test_agent_runtime_turn2_budget_exhausted_without_trial_raises_budget_exceeded(tmp_path):
+    from photocoach.budget import BudgetExceeded, SessionBudget
+
+    store = StateStore()
+    state = store.activate(tmp_path / "r45_budget.ARW", "b" * 64)
+    px = np.full((64, 64, 3), 100, dtype=np.uint8)
+    req = build_request(state, state, [], px, px, question="Analyze color zones and lift exposure.")
+
+    def transport(cfg, key, payload_bytes, cancel):
+        return 200, _tool_response("gemini", "analyze_color_zones", {"region": "whole"})
+
+    cfg = api.ApiConfig("https://generativelanguage.googleapis.com/v1beta/models", "gemini-3.8-flash", "gemini")
+    budget = SessionBudget(call_limit=1)
+    rt = AgentRuntime(
+        api.ApiCoach(cfg, "k", transport=transport),
+        build_default_tool_registry(),
+        run_budget=RunBudget(max_llm_turns=3, max_trial_renders=2),
+        session_budget=budget,
+    )
+    with pytest.raises(BudgetExceeded, match="Session request limit reached"):
+        rt.run(req, state=state)
+    assert budget.attempts == 1
+
+
+def test_agent_runtime_mask_stack_grounding_tracking_and_replay_validation():
+    from photocoach.adjustments import render_edit
+    from photocoach.coach import validate_coach_roi
+    from photocoach.gradients import RenderGeometry
+    from photocoach.imaging import quantize_srgb
+    from photocoach.telemetry import format_run_diagnostics_text, summarize_trace_diagnostics
+
+    def _render_spatial(lin: np.ndarray, ev) -> np.ndarray:
+        h, w = lin.shape[:2]
+        geom = RenderGeometry.full((w, h), ev.composition, (w, h), ev.lens_corrections.distortion)
+        return quantize_srgb(render_edit(lin, ev, geometry=geom))
+
+    store = StateStore()
+    store.activate(Path(r"C:\Private\r46_ms_" + ("m" * 32) + ".ARW"), "m" * 64, base_rendering="natural_v1")
+    store.set_parameter("goal", "Relight subject on dark backdrop cleanly without spill or overfill.")
+    state = store.current
+    lin = np.full((140, 210, 3), (0.018, 0.020, 0.024), dtype=np.float32)
+    lin[42:98, 76:134] = (0.17, 0.145, 0.125)
+    px = _render_spatial(lin, state.values)
+    roi = validate_coach_roi([0.30, 0.22, 0.70, 0.78])
+    req = build_request(state, state, store.events, px, px,
+                        question="Relight the subject without spilling onto dark backdrop.", roi=roi, source_size=(210, 140))
+
+    turn = 0
+
+    def transport(cfg, key, payload_bytes, cancel):
+        nonlocal turn
+        turn += 1
+        if turn == 1:
+            return 200, _tool_response("gemini", "propose_and_preview_trial", {
+                "actions": [{
+                    "operation": "create_mask", "kind": "radial", "name": "Unisolated Key",
+                    "start": [0.16, 0.10], "end": [0.84, 0.90],
+                    "exposure_ev": 0.95, "warmth": 0.28, "highlights": 0.08, "shadows": 0.50,
+                    "inverted": False, "angle": 0.0, "feather": 0.72,
+                    "luma_min": 0.0, "luma_max": 1.0, "luma_feather": 0.15, "edge_aware": False,
+                }],
+                "workflow": _sample_workflow("recommend", "visual", "visual"),
+            })
+        if turn == 2:
+            return 200, _tool_response("gemini", "propose_and_preview_trial", {
+                "actions": [{
+                    "operation": "create_mask", "kind": "radial", "name": "Isolated Subject Key",
+                    "start": [0.16, 0.10], "end": [0.84, 0.90],
+                    "exposure_ev": 0.45, "warmth": 0.10, "highlights": 0.05, "shadows": 0.22,
+                    "inverted": False, "angle": 0.0, "feather": 0.82,
+                    "luma_min": 0.28, "luma_max": 1.0, "luma_feather": 0.06, "edge_aware": True,
+                }],
+                "workflow": _sample_workflow("recommend", "visual", "visual"),
+            })
+        # Finalize pointing at Trial #2 directly
+        return 200, _final_response("gemini", _final_json(
+            actions=[{
+                "operation": "create_mask", "kind": "radial", "name": "Isolated Subject Key",
+                "start": [0.16, 0.10], "end": [0.84, 0.90],
+                "exposure_ev": 0.45, "warmth": 0.10, "highlights": 0.05, "shadows": 0.22,
+                "inverted": False, "angle": 0.0, "feather": 0.82,
+                "luma_min": 0.28, "luma_max": 1.0, "luma_feather": 0.06, "edge_aware": True,
+            }],
+            workflow=_sample_workflow("recommend", "visual", "visual"),
+        ))
+
+    cfg = api.ApiConfig("https://generativelanguage.googleapis.com/v1beta/models", "gemini-3.8-flash", "gemini")
+    res = AgentRuntime(
+        api.ApiCoach(cfg, "k", transport=transport),
+        build_default_tool_registry(),
+        run_budget=RunBudget(max_llm_turns=5, max_tool_calls=6, max_trial_renders=4, retouch_mode="full_retouch"),
+    ).run(req, state=state, render_trial=lambda ev: _render_spatial(lin, ev))
+
+    ms = res.mask_stack_grounding
+    assert ms is not None
+    assert ms["backdrop_bleed_trials"] == 1
+    assert ms["isolated_stack_trials"] == 1
+    assert ms["final_stack_kind"] == "isolated_stack"
+    assert ms["final_active_masks"] == 1
+
+    ref_spans = [s for s in res.spans if s.node == "reflect"]
+    fin_spans = [s for s in res.spans if s.node == "finalize"]
+    assert ref_spans[0].detail["mask_guard_triggered"] is True
+    assert fin_spans and fin_spans[-1].detail["final_stack_kind"] == "isolated_stack"
+
+    rec = res.to_record(req)
+    assert replay_run_record(rec)["mask_stack_grounding"] == ms
+    diag_sum = summarize_trace_diagnostics(rec)
+    assert summarize_trace_diagnostics(diag_sum) == diag_sum
+    en_diag = format_run_diagnostics_text([diag_sum], zh=False)
+    zh_diag = format_run_diagnostics_text([diag_sum], zh=True)
+    assert "Mask stack:" in en_diag and "final=isolated_stack" in en_diag
+    assert "局部蒙版核验：" in zh_diag and "终版=隔离保护组合" in zh_diag
+    assert "r46_ms_" not in en_diag and "m" * 32 not in zh_diag
+
+    # Zero-noise omission when a run has no active masks anywhere
+    st_plain = store.activate(Path("plain.ARW"), "p" * 64)
+    px_plain = np.full((64, 64, 3), 120, dtype=np.uint8)
+    req_plain = build_request(st_plain, st_plain, [], px_plain, px_plain, question="Check tone.")
+    t_plain = 0
+
+    def plain_transport(cfg, key, payload_bytes, cancel):
+        nonlocal t_plain
+        t_plain += 1
+        if t_plain == 1:
+            return 200, _tool_response("gemini", "propose_and_preview_trial", {
+                "actions": [{"operation": "set", "parameter": "exposure_ev", "value": 0.25}],
+                "workflow": _sample_workflow("recommend", "mean_luminance", "increase"),
+            })
+        return 200, _final_response("gemini", _final_json(
+            actions=[{"operation": "set", "parameter": "exposure_ev", "value": 0.25}],
+            workflow=_sample_workflow("recommend", "mean_luminance", "increase"),
+        ))
+
+    res_plain = AgentRuntime(
+        api.ApiCoach(cfg, "k", transport=plain_transport),
+        build_default_tool_registry(),
+        run_budget=RunBudget(max_llm_turns=4, max_tool_calls=4, max_trial_renders=2),
+    ).run(req_plain, state=st_plain, render_trial=lambda ev: quantize_srgb(render_edit(np.full((64, 64, 3), 0.14, dtype=np.float32), ev)))
+    assert res_plain.mask_stack_grounding is not None
+    assert res_plain.mask_stack_grounding["baseline_stack_kind"] == "none"
+    assert res_plain.mask_stack_grounding["mask_trials"] == 0
+    assert "mask_stack_kind" not in [s for s in res_plain.spans if s.node == "finalize"][-1].detail
+    assert "Mask stack:" not in format_run_diagnostics_text([summarize_trace_diagnostics(res_plain.to_record(req_plain))], zh=False)
+
+    # Hostile / malformed replay validation
+    for mut_fn, pat in (
+        (lambda d: d["diagnostics"]["mask_stack_grounding"].__setitem__("extra", 1), "mask_stack_grounding"),
+        (lambda d: d["diagnostics"]["mask_stack_grounding"].__setitem__("baseline_stack_kind", "bogus"), "mask_stack_grounding.baseline_stack_kind"),
+        (lambda d: d["diagnostics"]["mask_stack_grounding"].__setitem__("final_stack_kind", ["isolated_stack"]), "mask_stack_grounding.final_stack_kind"),
+        (lambda d: d["diagnostics"]["mask_stack_grounding"].__setitem__("final_backdrop_bleed_kind", "neon"), "mask_stack_grounding.final_backdrop_bleed_kind"),
+        (lambda d: d["diagnostics"]["mask_stack_grounding"].__setitem__("final_active_masks", 5), "mask_stack_grounding.final_active_masks"),
+        (lambda d: d["diagnostics"]["mask_stack_grounding"].__setitem__("baseline_active_masks", True), "mask_stack_grounding.baseline_active_masks"),
+        (lambda d: d["diagnostics"]["mask_stack_grounding"].__setitem__("final_peak_ev", 13.5), "mask_stack_grounding.final_peak_ev"),
+        (lambda d: d["diagnostics"]["mask_stack_grounding"].__setitem__("baseline_overlap_percent", float("nan")), "mask_stack_grounding.baseline_overlap_percent"),
+        (lambda d: d["diagnostics"]["mask_stack_grounding"].__setitem__("backdrop_bleed_trials", -1), "mask_stack_grounding.backdrop_bleed_trials"),
+        (lambda d: d["diagnostics"]["mask_stack_grounding"].__setitem__("stack_overfill_trials", 10**400), "mask_stack_grounding.stack_overfill_trials"),
+    ):
+        bad = json.loads(json.dumps(rec))
+        mut_fn(bad)
+        with pytest.raises(ValueError, match=pat):
+            replay_run_record(bad)
+
+    legacy_rec = json.loads(json.dumps(rec))
+    legacy_rec["diagnostics"].pop("mask_stack_grounding", None)
+    assert replay_run_record(legacy_rec)["mask_stack_grounding"] is None
+
+
+
+
+
+
+
+

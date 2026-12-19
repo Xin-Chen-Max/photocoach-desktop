@@ -59,8 +59,8 @@ from photocoach.composition_ui import CompositionDialog, CROP_NUDGE_STEP
 from photocoach.color_grading import ColorWheel, ColorGrading, apply_color_grading
 from photocoach.spots import SpotRemoval, MAX_SPOTS, apply_spots
 from photocoach.lens import LensCorrections, apply_chromatic_aberration, apply_vignetting, map_to_source
-from photocoach.detail import DetailControls, apply_detail
-from photocoach.gradients import RadialGradient, RenderGeometry, OverlaySpec, clipping_overlay_rgba, local_mask_fields, overlay_pixels
+from photocoach.detail import CAMERA_RAW_DETAIL, DETAIL_HALO_PX, DetailControls, _detail_patch, apply_detail
+from photocoach.gradients import MASK_EDGE_HALO_PX, RadialGradient, RenderGeometry, OverlaySpec, clipping_overlay_rgba, local_mask_fields, overlay_pixels
 from photocoach.histogram import channel_clipping_stats, highlight_indicator_color, histogram_from_pixels, shadow_indicator_color
 from photocoach.preview import DetailRequest, render_region, DISPLAY_CACHE_BYTES
 from photocoach.preview_view import MAX_COMBINED_DISPLAY_BYTES
@@ -70,12 +70,13 @@ from photocoach.imaging import (
     export_target_size, extract_camera_preview, prepare_export_pixels, quantize_srgb,
 )
 from photocoach.batch_retouch import (
-    BatchConfig, BatchItemInput, BatchRetouchRunner, build_batch_session_budget,
-    discover_batch_inputs, resolve_batch_output_paths,
+    BatchConfig, BatchItemInput, BatchRetouchRunner, BatchRunSummary,
+    build_batch_session_budget, discover_batch_inputs, resolve_batch_output_paths,
+    sanitize_batch_text, summarize_batch_run,
 )
-from photocoach.batch_ui import BatchRetouchDialog
-from photocoach.scratch import Scratch
-from photocoach.composition import Composition, output_size
+from photocoach.batch_ui import BatchRetouchDialog, compute_batch_outcome_counts, format_batch_gate_disclosure
+from photocoach.scratch import Scratch, _MAX_FREE_BUFFERS, _MAX_FREE_BYTES
+from photocoach.composition import Composition, output_size, sample_composition
 from photocoach.state import EditValues as _SmokeEV
 from photocoach.snapshots import EditSnapshot, MAX_SNAPSHOTS
 from photocoach.presets import (
@@ -141,7 +142,7 @@ from photocoach.telemetry import (
 )
 from photocoach.coach_view import related_control
 assert len(build_default_tool_registry().specs()) >= 9
-assert len(EVAL_SCENARIOS) == 76
+assert len(EVAL_SCENARIOS) == 96
 from photocoach.agent_memory import (
     _creative_override_axes,
     estimate_prompt_context_budget,
@@ -171,7 +172,55 @@ _r38_ht = _r38_hist_clip(_r38_sunset)
 assert _r38_cc["highlight_clip_kind"] == "single_channel" and _r38_cc["all_channels_ceiling_fraction"] == 0.0
 assert _r38_ht["white_percent"] == 100.0 and _r38_ht["all_white_percent"] == 0.0
 assert _r38_ht["surviving_texture_channels"] == ["g", "b"]
-assert {"trajectory_style_guard", "context_budget", "channel_clipping_grounding"} <= {s.category for s in EVAL_SCENARIOS}
+from photocoach.coach_agent import (
+    analyze_rgb_curve as _r39_curve_analyze,
+    has_faded_matte_goal as _r39_matte_goal,
+)
+from photocoach.agent_tools import analyze_curve_diagnostics as _r39_curve_diag
+assert _r39_matte_goal(goal="vintage film fade") and not _r39_matte_goal(goal="crisp contrast rather than faded blacks")
+assert _r39_curve_analyze(((0.0, 0.14), (0.5, 0.52), (1.0, 1.0)), goal="crisp punch")["status"] == "washed_black"
+assert _r39_curve_analyze(((0.0, 0.11), (0.25, 0.26), (0.75, 0.76), (1.0, 0.96)), goal="vintage film fade")["status"] == "matte_film_intent"
+assert _r39_curve_analyze(((0.0, 0.0), (0.35, 0.55), (0.65, 0.45), (1.0, 1.0)))["status"] == "non_monotonic"
+assert _r39_curve_diag(((0.0, 0.14), (0.5, 0.52), (1.0, 1.0)), baseline_points=((0.0, 0.0), (1.0, 1.0)))["before_delta"]["status_changed"] is True
+from photocoach.coach_agent import (
+    has_moody_shadow_goal as _r43_moody_goal,
+    measure_shadow_crush as _r43_shadow_measure,
+    shadow_crush_telemetry as _r43_shadow_telemetry,
+)
+_r43_px = _r38_np.array([[[0, 20, 64], [3, 4, 2], [0, 0, 0], [48, 20, 0]]], dtype=_r38_np.uint8)
+assert _r43_shadow_measure(_r38_np.array([[[0, 20, 64]]], dtype=_r38_np.uint8))["shadow_crush_kind"] == "single_channel_shadow"
+assert _r43_shadow_measure(_r38_np.array([[[0, 20, 64]]], dtype=_r38_np.uint8))["shadow_chromatic_tone"] == "cool_blue_hour"
+assert _r43_shadow_measure(_r38_np.array([[[3, 4, 2]]], dtype=_r38_np.uint8))["shadow_crush_kind"] == "near_black_crush"
+assert _r43_shadow_telemetry(_r43_px)["black_percent"] == 25.0
+assert _r43_moody_goal("blue-hour moody shadows") is True
+assert _r43_moody_goal("Don't lift the shadows, keep moody blue-hour depth") is True
+assert _r43_moody_goal("moody shadows but preserve shadow detail") is False
+assert _r43_moody_goal("Moody blue-hour shadows without blocked blacks") is False
+from photocoach.coach_agent import (
+    measure_color_balance_shift as _r44_cb,
+    has_creative_color_grade_goal as _r44_creative,
+    has_skin_tone_protect_goal as _r44_skin,
+    has_neutral_balance_protect_goal as _r44_neutral,
+)
+assert _r44_creative("Cinematic teal and orange") is True and _r44_creative("Neutralize warm sunset cast") is False
+assert _r44_skin("keep skin natural, warm highlights") is True and _r44_neutral("I don't want a green cast") is True
+_r44_ng_px = _r38_np.full((16, 16, 3), 120, dtype=_r38_np.uint8)
+assert _r44_cb(_r44_ng_px)["color_balance_kind"] == "neutral"
+_r44_sk_b = _r38_np.full((16, 16, 3), (218, 164, 135), dtype=_r38_np.uint8)
+_r44_sk_a = _r38_np.full((16, 16, 3), (186, 182, 136), dtype=_r38_np.uint8)
+assert "skin_tone_shift" in _r44_cb(_r44_sk_a, before_pixels=_r44_sk_b, goal="keep skin tones natural")["issues"]
+from photocoach.coach_agent import (
+    MASK_STACK_ISSUE_KINDS as _R46_ISSUE_KINDS,
+    MASK_STACK_KINDS as _R46_STACK_KINDS,
+    measure_local_mask_stack as _r46_mask_stack,
+)
+from photocoach.gradients import RadialGradient as _R46Radial
+_r46_px = _r38_np.full((48, 64, 3), 120, dtype=_r38_np.uint8)
+assert _r46_mask_stack(_r46_px, (), roi=(0.25, 0.25, 0.75, 0.75))["mask_stack_kind"] == "none"
+_r46_m1 = _R46Radial(id="w1", name="W1", start=(0.22, 0.18), end=(0.78, 0.82), exposure_ev=0.95, feather=0.75)
+_r46_m2 = _R46Radial(id="w2", name="W2", start=(0.24, 0.20), end=(0.76, 0.80), exposure_ev=0.90, feather=0.75)
+assert "stack_overfill" in _r46_mask_stack(_r46_px, (_r46_m1, _r46_m2), before_pixels=_r46_px)["issues"]
+assert {"trajectory_style_guard", "context_budget", "channel_clipping_grounding", "curve_tonal_grounding", "shadow_crush_grounding", "color_balance_grounding", "local_mask_stack_grounding", "batch_retouch_gate"} <= {s.category for s in EVAL_SCENARIOS}
 assert {"follow_up", "anti_halo", "full_retouch", "lateral_ca", "tool_validation", "advisory_restraint", "mcp_session", "preset_guidance", "trial_ledger", "roi_pointing", "vlm_fault_recovery", "inventory_introspection", "candidate_steering"} <= {s.category for s in EVAL_SCENARIOS}
 from photocoach.coach import validate_candidate_refinement_context as _r35_val_ref
 from photocoach.coach_actions import (
@@ -243,13 +292,22 @@ assert all(name in w.adjustment_sliders for name in ("whites", "blacks", "vibran
 assert [w.base_rendering.itemData(i) for i in range(3)] == ["natural_v1", "neutral_v1", "legacy_v1"]
 assert w.pick_wb.text() == "Pick neutral white balance"
 assert w.clipping.isCheckable() and not w.clipping.isChecked()
+assert w.save_project_button.text() == "Save project"
+assert w.export_button.text() == "Export image"
+assert w.compare_group_label.text() == "Compare"
+assert w.compare.text() == "Before" and w.edited_button.text() == "After"
 assert w.split_compare_button.isCheckable() and not w.split_compare_button.isChecked()
-assert w.split_compare_button.text() == "Split wipe"
+assert w.split_compare_button.text() == "Split"
 assert not w.split_compare_button.isEnabled()
 assert w.hold_before_button.text() == "Hold"
 assert not w.hold_before_button.isEnabled()
+assert w.preview.empty_drop_card.isVisible()
 w.set_language("zh")
-assert w.split_compare_button.text() == "分屏对比"
+assert w.save_project_button.text() == "保存工程"
+assert w.export_button.text() == "导出成片"
+assert w.compare_group_label.text() == "对比"
+assert w.compare.text() == "原片" and w.edited_button.text() == "修后"
+assert w.split_compare_button.text() == "分屏"
 assert w.hold_before_button.text() == "按住"
 assert w.fit_button.text() == "适应窗口"
 assert w.zoom_preset_actions["fit"].text() == "适应窗口"
@@ -671,15 +729,162 @@ assert resolve_run_budget("ollama", turn_policy="auto").max_llm_turns == 8
 assert SessionBudget(call_limit=None).can_authorize_turns(16) is None
 _bdlg = BatchRetouchDialog(None, connection_summary_provider=lambda: (True, False, "ollama", "qwen · 127.0.0.1"), lang="en")
 assert _bdlg.turn_policy_combo.currentData() == "auto" and _bdlg.accessibleName().strip()
+assert _bdlg.start_button.objectName() == "primaryAction" and _bdlg.queue_table.tabKeyNavigation() is False
+assert _bdlg.body_scroll.focusPolicy() == Qt.FocusPolicy.NoFocus
+_b_items = [
+    BatchItemInput(Path("a.ARW"), "raw", "a.ARW"),
+    BatchItemInput(Path("b&c.ARW"), "raw", "b&c.ARW"),
+    BatchItemInput(Path("d.NEF"), "raw", "d.NEF"),
+]
+_bdlg.set_items(_b_items)
+_bdlg._active_row_indices = [0, 1, 2]
+from photocoach.batch_retouch import BatchItemResult as _SmokeBatchResult
+_bdlg._on_item_finished(0, _SmokeBatchResult(Path("a.ARW"), "raw", "retouched", turns_used=2, score=90.0))
+_bdlg._on_item_finished(1, _SmokeBatchResult(Path("b&c.ARW"), "raw", "needs_review", turns_used=3, error="Highlight clipping check failed"))
+_bdlg._on_item_finished(2, _SmokeBatchResult(Path("d.NEF"), "raw", "failed", turns_used=1, error="Timeout"))
+assert _bdlg.outcome_counts() == {"all": 3, "completed": 1, "needs_review": 1, "failed": 1, "skipped": 0, "stopped": 0, "pending": 0}
+_bdlg.set_outcome_filter("needs_review")
+assert _bdlg.visible_row_indices() == [1] and _bdlg.current_selected_row() == 1
+assert "b&&c.ARW" in _bdlg.gate_disclosure_toggle.text()
+_bdlg.set_gate_disclosure_expanded(True)
+assert _bdlg.is_gate_disclosure_expanded() and "Highlight clipping" in _bdlg.gate_disclosure_text.toPlainText()
+_bdlg.set_language("zh")
+assert _bdlg.filter_needs_review_button.text() == "待复核 (1)"
 _bdlg.close()
 _bdlg.deleteLater()
 app.processEvents()
+try:
+    BatchConfig(output_dir=Path("."), cloud_max_calls=0)
+    raise AssertionError("Expected BatchConfig bounds ValueError")
+except ValueError:
+    pass
+_r45_clean = sanitize_batch_text(r"Err C:\Secret\Client\shot_1.ARW //nas/share/Priv Dir/x.jpg sk-smoke123456789")
+assert "Secret" not in _r45_clean and "//nas/share" not in _r45_clean and "sk-smoke" not in _r45_clean
+_r45_sum = summarize_batch_run(BatchRunSummary(
+    results=(_SmokeBatchResult(Path("C:/Secret/a.ARW"), "raw", "retouched", score=float("nan"), summary="Done sk-leak987654321"),),
+    total_calls=1,
+    elapsed_seconds=-1.0,
+))
+_r45_dumped = json.dumps(_r45_sum, allow_nan=False)
+assert "Secret" not in _r45_dumped and "sk-leak" not in _r45_dumped and _r45_sum["counts"]["completed"] == 1 and _r45_sum["elapsed_seconds"] == 0.0
+assert DETAIL_HALO_PX == 20 and MASK_EDGE_HALO_PX == 16
+_r40_sc = Scratch()
+_r40_keep = _r40_sc.get("k", (64, 64), np.float32)
+with _r40_sc.stage():
+    _r40_tmp = _r40_sc.get("tmp", (128, 64), np.float32)
+    assert ("tmp", np.dtype(np.float32)) in _r40_sc._buffers
+assert ("k", np.dtype(np.float32)) in _r40_sc._buffers and ("tmp", np.dtype(np.float32)) not in _r40_sc._buffers
+assert len(_r40_sc._free) <= _MAX_FREE_BUFFERS and _r40_sc._free_bytes <= _MAX_FREE_BYTES
+_r40_src = np.linspace(0.05, 0.90, 540 * 960 * 3, dtype=np.float32).reshape(540, 960, 3)
+_r40_comp = Composition((0.05, 0.05, 0.95, 0.95), angle=2.0)
+_r40_c1 = sample_composition(_r40_src, _r40_comp, target_size=(540, 500), distortion=10.0, workers=1)
+_r40_c2 = sample_composition(_r40_src, _r40_comp, target_size=(540, 500), distortion=10.0, workers=2)
+np.testing.assert_array_equal(_r40_c1.view(np.uint32), _r40_c2.view(np.uint32))
+_r40_ad_ref = _detail_patch(_r40_src, CAMERA_RAW_DETAIL, scratch=Scratch())
+_r40_ad_par = apply_detail(_r40_src.copy(), CAMERA_RAW_DETAIL, workers=2)
+np.testing.assert_array_equal(_r40_ad_ref.view(np.uint32), _r40_ad_par.view(np.uint32))
+_r41_diag = summarize_trace_diagnostics({
+    "run_id": "r41-smoke",
+    "protocol": "ollama",
+    "model": "qwen3.6:27b",
+    "turns_used": 2,
+    "decision": "recommend",
+    "can_apply": True,
+    "diagnostics": {
+        "candidate_refinement": {
+            "steer_id": "protect_highlights",
+            "trial_index": 2,
+            "selected_subset_only": True,
+            "has_proposal": True,
+            "within_scope": True,
+            "changed": ["highlights", "unknown_token"],
+        },
+        "backtracked_trial": {
+            "from_trial_index": 2,
+            "to_trial_index": 1,
+            "from_score": 68.0,
+            "to_score": 91.5,
+            "reason": "final_score_regressed",
+        },
+    },
+})
+_r41_en = format_run_diagnostics_text([_r41_diag], zh=False)
+_r41_zh = format_run_diagnostics_text([_r41_diag], zh=True)
+_r41_html = format_run_diagnostics_html([_r41_diag], zh=False)
+assert "Candidate refinement:" in _r41_en and "Trial backtrack:" in _r41_en and "unknown_token" not in _r41_en
+assert "候选微调：" in _r41_zh and "试调回退：" in _r41_zh
+assert "#9fc6ff" in _r41_html and "#f1c58c" in _r41_html
+_r41_plain = summarize_trace_diagnostics({"run_id": "r41-plain", "turns_used": 1})
+assert "Candidate refinement:" not in format_run_diagnostics_text([_r41_plain], zh=False)
+assert "Trial backtrack:" not in format_run_diagnostics_text([_r41_plain], zh=False)
+_r46_diag = summarize_trace_diagnostics({
+    "run_id": "r46-wheel-ms",
+    "turns_used": 2,
+    "diagnostics": {
+        "mask_stack_grounding": {
+            "baseline_stack_kind": "clean",
+            "baseline_active_masks": 1,
+            "baseline_isolated_masks": 1,
+            "baseline_overlap_percent": 0.0,
+            "baseline_peak_ev": 0.35,
+            "mask_trials": 2,
+            "stack_overfill_trials": 1,
+            "backdrop_bleed_trials": 0,
+            "isolation_dropped_trials": 0,
+            "feather_hard_trials": 0,
+            "isolated_stack_trials": 1,
+            "final_stack_kind": "isolated_stack",
+            "final_active_masks": 2,
+            "final_overlap_percent": 14.2,
+            "final_peak_ev": 0.55,
+            "final_backdrop_bleed_kind": "none",
+        },
+    },
+})
+assert "Mask stack:" in format_run_diagnostics_text([_r46_diag], zh=False)
+assert "局部蒙版核验：" in format_run_diagnostics_text([_r46_diag], zh=True)
+assert "#9fc6ff" in format_run_diagnostics_html([_r46_diag], zh=False)
+assert "Mask stack:" not in format_run_diagnostics_text([_r41_plain], zh=False)
+from photocoach.telemetry import (
+    GROUNDING_DIAG_PREFIXES as _R47_PREFIXES,
+    GROUNDING_SPECS as _R47_SPECS,
+    GROUNDING_SPECS_BY_NAME as _R47_SPECS_BY_NAME,
+    export_grounding_otel_attrs as _r47_export_otel,
+    populate_grounding_finalize_detail as _r47_populate_fin,
+    validate_grounding_block as _r47_validate_block,
+)
+assert [s.name for s in _R47_SPECS] == ["clipping_grounding", "shadow_grounding", "curve_grounding", "color_balance_grounding", "mask_stack_grounding"]
+assert set(_R47_PREFIXES) == {
+    "Clipping grounding:", "高光溢出核验：", "Shadow grounding:", "暗部死黑核验：",
+    "Curve grounding:", "曲线影调核验：", "Color balance:", "色彩平衡核验：", "Mask stack:", "局部蒙版核验：",
+}
+_r47_validate_block(_R47_SPECS_BY_NAME["mask_stack_grounding"], _r46_diag["mask_stack_grounding"])
+_r47_fin = {}
+_r47_populate_fin(_r47_fin, {"mask_stack_grounding": _r46_diag["mask_stack_grounding"]})
+assert _r47_fin.get("final_stack_kind") == "isolated_stack"
+_r47_otel = {}
+_r47_export_otel({"highlight_clip_kind": "single_channel", "chromatic_only_trials": True}, _r47_otel)
+assert _r47_otel == {"clipping.highlight_clip_kind": "single_channel"}
+from photocoach import (
+    coach_agent as _r48_ca,
+    coach_grounding as _r48_cg,
+    coach_mask_grounding as _r48_cmg,
+    coach_scoring as _r48_cs,
+)
+assert _r48_ca.measure_channel_clipping is _r48_cg.measure_channel_clipping
+assert _r48_ca.measure_shadow_crush is _r48_cg.measure_shadow_crush
+assert _r48_ca.analyze_rgb_curve is _r48_cg.analyze_rgb_curve
+assert _r48_ca.measure_color_balance_shift is _r48_cg.measure_color_balance_shift
+assert _r48_ca.measure_local_mask_stack is _r48_cmg.measure_local_mask_stack
+assert _r48_ca.TrialLedger is _r48_cs.TrialLedger
+assert _r48_ca.score_trial_candidate is _r48_cs.score_trial_candidate
+assert _r48_ca.parse_plan is _r48_cs.parse_plan
 w._close_approved=True
 w.close()
 print(json.dumps({"version":photocoach.__version__,"isolated_module":photocoach.__file__,
                  "eight_hsl_colors":True,"icon_loaded":True,"coach_reader":True,"dialog_a11y":True,"composition_ui":True,
                  "local_gradient_controls":True,"lens_controls":True,"detail_controls":True,
-                 "bilingual_toggle":True,"display_clipping":True,"rgb_channel_clipping":True,"curve_keyboard_a11y":True,"curve_tones_tiling":True,"color_grading_engine":True,"color_grading_ui":True,"snapshots":True,"presets":True,"brush_masks":True,"spots":True,"coach_followup":True,"selective_coach_actions":True,"trial_ledger_backtracking":True,"canvas_roi_diagnostics":True,"vlm_fault_recovery":True,"inventory_introspection":True,"candidate_steering":True,"camera_as_shot_compare":True,"adaptive_turn_verification_gate":True,"batch_auto_retouch":True,"trajectory_style_guard":True,"context_budget_replay":True,"channel_clipping_grounding":True,"api_attempts":0}))
+                 "bilingual_toggle":True,"display_clipping":True,"rgb_channel_clipping":True,"curve_keyboard_a11y":True,"curve_tones_tiling":True,"color_grading_engine":True,"color_grading_ui":True,"snapshots":True,"presets":True,"brush_masks":True,"spots":True,"coach_followup":True,"selective_coach_actions":True,"trial_ledger_backtracking":True,"canvas_roi_diagnostics":True,"vlm_fault_recovery":True,"inventory_introspection":True,"candidate_steering":True,"camera_as_shot_compare":True,"adaptive_turn_verification_gate":True,"batch_auto_retouch":True,"batch_outcome_filter_disclosure":True,"batch_retouch_gate_replay":True,"trajectory_style_guard":True,"context_budget_replay":True,"channel_clipping_grounding":True,"curve_tonal_grounding":True,"shadow_crush_grounding":True,"color_balance_grounding":True,"mask_stack_grounding":True,"grounding_spec_consolidation":True,"coach_agent_module_split":True,"detail_geometry_micro_tiling":True,"steering_backtrack_diagnostics":True,"api_attempts":0}))
 '''
     smoke_script = output / "wheel_smoke.py"
     smoke_script.write_text(code, encoding="utf-8")

@@ -11,7 +11,7 @@ from uuid import uuid4
 
 import numpy as np
 
-from .state import EDIT_PIPELINE_VERSION, EditState, EditValues
+from .state import EDIT_PIPELINE_VERSION, IDENTITY_CURVE, EditState, EditValues
 from .coach_actions import (
     CANDIDATE_STEER_LABELS,
     CANDIDATE_STEER_ORDER,
@@ -463,6 +463,17 @@ def _roi_evidence_line(request: CoachRequest) -> str | None:
         roi,
         before_pixels=request.before_preview,
         geometry_aligned=aligned,
+        color_grading=curr_ev.color_grading,
+        before_color_grading=before_ev.color_grading,
+        raw_options=curr_ev.raw_options,
+        before_raw_options=before_ev.raw_options,
+        local_gradients=curr_ev.local_gradients,
+        composition=curr_ev.composition,
+        distortion=curr_ev.lens_corrections.distortion,
+        source_size=request.source_size,
+        global_exposure_ev=curr_ev.exposure_ev,
+        goal=request.goal,
+        question=getattr(request, "question", ""),
     )
     perc = diag["luminance_perceptual"]
     clip = diag["channel_clipping"]
@@ -488,11 +499,71 @@ def _roi_evidence_line(request: CoachRequest) -> str | None:
         )
     else:
         clip_txt = f"display ceiling {clip['display_ceiling_fraction']:.1%}"
+    shadow_kind = clip.get("shadow_crush_kind", "none")
+    if shadow_kind == "blocked_blacks":
+        floor_txt = (
+            f"floor {clip['display_floor_fraction']:.1%} "
+            f"(all-channel black 0 {clip['all_channels_floor_fraction']:.1%}, "
+            f"near-black <=5 {clip['all_channels_near_floor_fraction']:.1%})"
+        )
+    elif shadow_kind == "near_black_crush":
+        floor_txt = (
+            f"floor {clip['display_floor_fraction']:.1%} "
+            f"(near-black <=5 collapse {clip['all_channels_near_floor_fraction']:.1%})"
+        )
+    elif shadow_kind in ("single_channel_shadow", "dual_channel_shadow"):
+        crushed_sh = "/".join(c.upper() for c in clip.get("crushed_shadow_channels", ())) or "RGB"
+        surv_sh = "/".join(c.upper() for c in clip.get("surviving_shadow_channels", ())) or "none"
+        tone_sh = str(clip.get("shadow_chromatic_tone", "chromatic")).replace("_", " ")
+        floor_txt = (
+            f"floor {clip['display_floor_fraction']:.1%} "
+            f"({shadow_kind.replace('_', ' ')} {crushed_sh}=0 [{tone_sh}]; shadow tone in {surv_sh})"
+        )
+    else:
+        floor_txt = f"floor {clip['display_floor_fraction']:.1%}"
+    cb = diag.get("color_balance") or {}
+    cb_cast = str(cb.get("dominant_cast") or "neutral")
+    cb_skin = cb.get("skin_tone") or {}
+    cb_bits: list[str] = []
+    if cb_cast != "neutral":
+        cb_bits.append(f"color cast {cb_cast.replace('_', ' ')}")
+    if cb_skin.get("available"):
+        cb_bits.append(f"skin-band Lab a*={cb_skin['mean_a']:+.1f}, b*={cb_skin['mean_b']:+.1f}")
+    cb_txt = f", {'; '.join(cb_bits)}" if cb_bits else ""
+    ms_roi = (diag.get("mask_stack") or {}).get("roi_stack") or {}
+    ms_txt = ""
+    if ms_roi.get("active_mask_count_in_roi", 0) > 0:
+        r_pos = float(ms_roi.get("peak_positive_ev", 0.0))
+        r_neg = float(ms_roi.get("peak_negative_ev", 0.0))
+        r_peak = r_neg if abs(r_neg) > abs(r_pos) else r_pos
+        ms_txt = (
+            f", local masks {ms_roi['active_mask_count_in_roi']} active "
+            f"(overlap {ms_roi.get('overlap_fraction', 0.0):.1%}, peak {r_peak:+.2f} EV)"
+        )
     return (
         f"Observed (selected region [{roi[0]:.2f}, {roi[1]:.2f}, {roi[2]:.2f}, {roi[3]:.2f}]): "
         f"perceptual luma p50 {perc['p50']:.2f} (p05 {perc['p05']:.2f}, p95 {perc['p95']:.2f}), "
-        f"{clip_txt}, floor {clip['display_floor_fraction']:.1%}, "
-        f"halo risk {diag['halo_risk']}{delta_txt}."
+        f"{clip_txt}, {floor_txt}, "
+        f"halo risk {diag['halo_risk']}{delta_txt}{cb_txt}{ms_txt}."
+    )
+
+
+def _curve_evidence_line(request: CoachRequest) -> str | None:
+    curr_ev = EditValues.from_dict(request.parameters)
+    if curr_ev.rgb_curve == IDENTITY_CURVE:
+        return None
+    from .coach_agent import analyze_rgb_curve
+
+    diag = analyze_rgb_curve(
+        curr_ev.rgb_curve,
+        contrast=curr_ev.contrast,
+        goal=request.goal,
+        question=getattr(request, "question", ""),
+    )
+    return (
+        f"Observed (RGB curve): status {diag['status']}, black endpoint {diag['black_point_y']:.2f}, "
+        f"shadow crush x {diag['shadow_crush_x']:.2f}, midtone max slope {diag['midtone_max_slope']:.2f} "
+        f"(effective {diag['effective_midtone_slope']:.2f})."
     )
 
 
@@ -655,6 +726,9 @@ class MockCoach:
         roi_line = _roi_evidence_line(request)
         if roi_line is not None:
             evidence = (evidence[0], roi_line, *evidence[1:])
+        curve_line = _curve_evidence_line(request)
+        if curve_line is not None:
+            evidence = (evidence[0], curve_line, *evidence[1:])
         cand_ref = validate_candidate_refinement_context(getattr(request, "candidate_refinement", None))
         if cand_ref is not None:
             steer_label = CANDIDATE_STEER_LABELS.get(cand_ref["steer_id"], (cand_ref["steer_id"],))[0]
@@ -850,6 +924,9 @@ class MockCoach:
         roi_line = _roi_evidence_line(request)
         if roi_line is not None:
             evidence = (evidence[0], roi_line, *evidence[1:])
+        curve_line = _curve_evidence_line(request)
+        if curve_line is not None:
+            evidence = (evidence[0], curve_line, *evidence[1:])
         cand_ref = validate_candidate_refinement_context(getattr(request, "candidate_refinement", None))
         if cand_ref is not None:
             steer_label = CANDIDATE_STEER_LABELS.get(cand_ref["steer_id"], (cand_ref["steer_id"],))[0]
