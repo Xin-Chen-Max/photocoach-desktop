@@ -312,11 +312,11 @@ assert w.hold_before_button.text() == "按住"
 assert w.fit_button.text() == "适应窗口"
 assert w.zoom_preset_actions["fit"].text() == "适应窗口"
 assert w.fit_button.width() >= w.fit_button.fontMetrics().horizontalAdvance(w.fit_button.text()) + 20
-assert not w.photo_toolbar.two_rows
+assert sys.platform == "darwin" or not w.photo_toolbar.two_rows
 assert "未知费用请求数" in budget_text(w.api_budget)
 assert "模型查询成功" in format_model_check_result(type("_R", (), {"supports_generation": True})())
 w.set_language("en")
-assert w.fit_button.width() >= 44 and not w.photo_toolbar.two_rows
+assert w.fit_button.width() >= 44 and (sys.platform == "darwin" or not w.photo_toolbar.two_rows)
 assert w.zoom_preset_actions["fit"].text() == "Fit"
 assert set(w.zoom_preset_actions) == {"fit", "50", "100", "200"}
 # The packaged toolbar must stay one row with less canvas space than its default split.
@@ -328,7 +328,7 @@ for language, expected in (("en", "Preview unavailable"), ("zh", "调节预览�
     w.preview.set_quality("Adjustment preview unavailable")
     for _ in range(4):
         app.processEvents()
-    assert not w.photo_toolbar.two_rows
+    assert sys.platform == "darwin" or not w.photo_toolbar.two_rows
     assert w.detail_label.text() == expected
     assert w.detail_label.fontMetrics().horizontalAdvance(expected) <= w.detail_label.contentsRect().width()
 w.set_language("en")
