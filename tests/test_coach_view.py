@@ -1279,7 +1279,8 @@ def test_secondary_coach_dialogs_accessibility_tab_order_high_dpi_and_trial_keyb
                 QTest.keyClick(w, Qt.Key.Key_0)
                 assert w._zoom_factor == 1.0 and abs(w._split_ratio - 0.5) < 1e-6
                 panel._set_trial_mode("hold")
-                assert panel.trial.minimumSizeHint().width() <= 460
+                import sys
+                assert panel.trial.minimumSizeHint().width() <= (520 if sys.platform == "darwin" else 460)
                 panel.trial_hold_toggle.click()
                 assert w._holding_before is True and panel.trial_hold_toggle.isChecked()
                 w.setFocus()

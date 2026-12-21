@@ -1717,7 +1717,8 @@ def test_round40_scratch_stage_detail_composition_parallel_and_parity(monkeypatc
         rp_vals = EditValues(detail=CAMERA_RAW_DETAIL, composition=comp_rot)
         out_w1 = render_photo(rp_src, rp_vals, max_edge=900, workers=1)
         out_w4 = render_photo(rp_src, rp_vals, max_edge=900, workers=4)
-    assert seen_ad_workers == [1, 4]
+    import os
+    assert seen_ad_workers == [1, min(4, max(1, os.cpu_count() or 1))]
     np.testing.assert_array_equal(out_w1.view(np.uint32), out_w4.view(np.uint32))
 
     # 8. ScratchPool stage recycling memory cap on HEAVY_DETAIL 1280x800 ROI w=4

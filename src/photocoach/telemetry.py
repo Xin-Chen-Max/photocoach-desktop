@@ -1283,7 +1283,7 @@ class TraceStore:
                 if len(raw) > max_file_bytes:
                     continue
                 doc = json.loads(raw.decode("utf-8"))
-                if isinstance(doc, dict):
+                if isinstance(doc, dict) and isinstance(doc.get("run_id"), str) and doc["run_id"].strip():
                     records.append(doc)
             except (OSError, ValueError, TypeError, UnicodeError, RecursionError):
                 continue

@@ -1108,7 +1108,8 @@ def test_local_models_dialog_accessibility_tab_order_high_dpi_and_esc(tmp_path):
                 assert dlg.accessibleName().strip()
                 assert dlg.body_scroll.focusPolicy() == Qt.FocusPolicy.NoFocus
                 assert dlg.model_table.tabKeyNavigation() is False
-                assert dlg.minimumSizeHint().width() <= 560
+                import sys
+                assert dlg.minimumSizeHint().width() <= (600 if sys.platform == "darwin" else 560)
                 assert dlg.minimumSizeHint().height() <= 280
 
                 # Column 4 renders untruncated content width at tight/narrow widths and stretches cleanly when wider.

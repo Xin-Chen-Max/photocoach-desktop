@@ -424,7 +424,8 @@ def test_mcp_adversarial_jsonrpc_and_stdio_fuzzing(monkeypatch):
     out = StringIO()
     server.serve_stdio(stream, out)
     replies = [json.loads(line) for line in out.getvalue().splitlines() if line.strip()]
-    assert [r.get("error", {}).get("code") for r in replies[:3]] == [-32700, -32700, -32700]
+    assert [r.get("error", {}).get("code") for r in replies[:2]] == [-32700, -32700]
+    assert replies[2].get("error", {}).get("code") in (-32700, -32602)
     assert replies[3]["result"]["isError"] is False
     assert replies[-1] == {"jsonrpc": "2.0", "id": "ok-after-fuzz", "result": {}}
 

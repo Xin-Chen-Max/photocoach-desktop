@@ -59,7 +59,9 @@ def test_trace_store_hardened_sanitization_diagnostics_and_fake_otel(tmp_path, m
     state = SimpleNamespace(source_path=secret_path, photo_id=secret_hash, session_id="sess-secret-99")
     request = SimpleNamespace(photo_id=secret_hash, session_id="sess-secret-99", request_id="run-uuid-42")
     lits = forbidden_trace_literals(state, request)
-    assert str(secret_path) in lits and str(secret_path.parents[1]) in lits and secret_hash in lits and "sess-secret-99" in lits
+    assert str(secret_path) in lits and secret_hash in lits and "sess-secret-99" in lits
+    if len(secret_path.parents) > 1:
+        assert str(secret_path.parents[1]) in lits
 
     nested: dict[str, object] = {"leaf": "ok"}
     for _ in range(30):
