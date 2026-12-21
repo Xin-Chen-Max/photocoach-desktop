@@ -67,7 +67,7 @@ jobs:
           retention-days: 14
 
   build-macos:
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 35
     outputs:
       version: ${{ steps.meta.outputs.version }}
