@@ -57,7 +57,7 @@ def main() -> None:
     parser.add_argument("--verify", action="store_true", help="Run offscreen --self-check on built .app")
     args = parser.parse_args()
     if sys.platform != "darwin":
-        parser.error("Build macOS bundles on macOS (e.g. GitHub Actions macos-14 runner).")
+        parser.error("Build macOS bundles on macOS (e.g. GitHub Actions macos-15 runner).")
 
     root = Path(__file__).resolve().parents[1]
     output = args.output.resolve()
