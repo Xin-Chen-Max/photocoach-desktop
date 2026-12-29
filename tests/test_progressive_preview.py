@@ -170,6 +170,8 @@ def test_temporary_allocation_failure_retains_old_image_and_final_recovers(view,
     w, app = view
     monkeypatch.setattr(w.engine, "adjusting", lambda *_: (_ for _ in ()).throw(MemoryError("test budget")))
     w.change_exposure(10)
+    w._render_timer.stop()
+    w._settle_timer.stop()
     w.request_preview(interactive=True)
     wait(app, lambda: w._active is None)
     assert w.preview.has_quick and w.preview.quality == "Adjustment preview unavailable"

@@ -490,9 +490,9 @@ class HomePage(QWidget):
         edge = min(margin, max(14, (self.height() - 600) // 5))
         self.header.setContentsMargins(4, edge - 6, min(margin, width - 394), 8)
         compact = self.height() < 760
-        self.lead_gap.changeSize(0, 14 if compact else 28)
-        self.rule_gap.changeSize(0, 14 if compact else 28)
-        self.stack.setContentsMargins(pad, 4 if compact else 12, pad, 4 if compact else 12)
+        self.lead_gap.changeSize(0, 10 if compact else 28)
+        self.rule_gap.changeSize(0, 10 if compact else 28)
+        self.stack.setContentsMargins(pad, 2 if compact else 12, pad, 2 if compact else 12)
         self.stack.invalidate()
         self.footer.setContentsMargins(pad, 8, pad, edge)
         self.sample.content.setContentsMargins(margin, margin - 14, margin, margin - 6)

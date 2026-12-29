@@ -745,13 +745,19 @@ class _CanvasHints(ElidedLabel):
         QLabel.setText(self, visible)
 
 
+class _CompactHeader(QWidget):
+    """Allow jumping directly below 1140 px before resizeEvent hides Open/Batch labels."""
+    def minimumSizeHint(self) -> QSize:
+        return QSize(0, super().minimumSizeHint().height())
+
+
 def build_workspace(self) -> None:
     body = self.editor_page = QWidget()
     body.setObjectName("editorPage")
     layout = QVBoxLayout(body)
     layout.setContentsMargins(12, 10, 12, 8)
     layout.setSpacing(6)
-    bar = QWidget()
+    bar = _CompactHeader()
     bar.setObjectName("editorHeader")
     toolbar = self.header_layout = QHBoxLayout(bar)
     toolbar.setContentsMargins(0, 0, 0, 0)

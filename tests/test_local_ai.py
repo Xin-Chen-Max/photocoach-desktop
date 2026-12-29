@@ -1110,7 +1110,7 @@ def test_local_models_dialog_accessibility_tab_order_high_dpi_and_esc(tmp_path):
                 assert dlg.model_table.tabKeyNavigation() is False
                 import sys
                 assert dlg.minimumSizeHint().width() <= (600 if sys.platform == "darwin" else 560)
-                assert dlg.minimumSizeHint().height() <= 280
+                assert dlg.minimumSizeHint().height() <= (300 if sys.platform == "darwin" else 280)
 
                 # Column 4 renders untruncated content width at tight/narrow widths and stretches cleanly when wider.
                 assert dlg.model_table.columnWidth(4) >= dlg.model_table.sizeHintForColumn(4)

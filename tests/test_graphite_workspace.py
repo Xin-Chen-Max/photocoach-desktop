@@ -761,7 +761,8 @@ def test_shortcuts_help_dialog_panel_persistence_and_residual_bilingual_polish(
         assert "HTTP 403：" in format_ui_error(ModelCheckError(ApiError("authentication", http_status=403)))
         assert "模型查询成功（HTTP 200）" in format_model_check_result(ModelCheckResult(True))
         assert "连接设置保存失败" in format_ui_error(SettingsError("save"))
-        assert "Windows 凭据管理器" in format_ui_error(CredentialError("write"))
+        from photocoach.platform_support import credential_store_name
+        assert credential_store_name()[1] in format_ui_error(CredentialError("write"))
         assert "模型缓存保存失败" in format_ui_error(CatalogError())
         assert "单次预留金额" in format_ui_error(ValueError("reserve_usd must be positive and finite"))
 
