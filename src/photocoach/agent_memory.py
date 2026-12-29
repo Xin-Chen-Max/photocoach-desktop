@@ -10,7 +10,8 @@ import os
 from pathlib import Path
 import re
 import tempfile
-from typing import Any
+from typing import Any, Sequence
+import weakref
 
 from .agent_tools import ToolResult
 from .imaging import BASE_RENDERINGS
@@ -24,7 +25,7 @@ from .ollama_client import (
     _decode_png_b64_size,
     _ollama_text_tokens,
 )
-from .state import EditState, EditValues
+from .state import EditState, EditValues, HistoryEntry
 
 
 MAX_TRAJECTORY_DIGEST_BYTES = 4096
@@ -72,6 +73,23 @@ _STYLE_PROFILE_AXIS_MAP: dict[str, tuple[float, float, float, float]] = {
     row[0]: row[1:] for row in _STYLE_PROFILE_AXES
 }
 STYLE_PROFILE_AXIS_NAMES: frozenset[str] = frozenset(_STYLE_PROFILE_AXIS_MAP)
+SCENE_STYLE_TAGS: tuple[str, ...] = (
+    "low_light",
+    "high_contrast",
+    "high_key",
+    "warm_golden",
+    "cool_twilight",
+    "balanced",
+)
+_SCENE_TAG_LABELS: dict[str, str] = {
+    "low_light": "low light",
+    "high_contrast": "high contrast",
+    "high_key": "high key",
+    "warm_golden": "warm golden",
+    "cool_twilight": "cool twilight",
+    "balanced": "balanced",
+}
+MAX_SCENE_PREFERENCES = 6
 _FORBIDDEN_DIGEST_KEYS = frozenset({"photo_id", "session_id", "source_path", "api_key", "path", "goal", "question"})
 _UNSAFE_DIGEST_TEXT_TOKENS = (
     ":\\", ":/", "/users/", "/home/", "/var/", "/tmp/", "\\\\",
@@ -500,6 +518,11 @@ class SessionWorkingMemory:
         if matched_events:
             first_ev = matched_events[0]
             first_before = first_ev.get("edit_before")
+            # A gesture end is a no-op in project replay. Its Undo entry spans
+            # all updates and survives even if the begin marker was trimmed.
+            entry = first_ev.get("history_entry")
+            if first_ev["type"] == "gesture" and isinstance(entry, dict) and isinstance(entry.get("before"), dict):
+                first_before = entry["before"]
             if isinstance(first_before, dict):
                 sv_before = first_ev.get("state_version_before")
                 sv_num = sv_before if type(sv_before) is int and sv_before >= 0 else 0
@@ -981,6 +1004,219 @@ def _empty_style_profile() -> dict[str, Any]:
         "preferred_base_rendering": {},
         "axes": {},
     }
+
+
+def normalize_scene_tag(scene_tag: Any) -> str | None:
+    """Return a canonical scene tag if recognized, else ``None``."""
+    if not isinstance(scene_tag, str):
+        return None
+    cleaned = scene_tag.strip().lower()
+    return cleaned if cleaned in SCENE_STYLE_TAGS else None
+
+
+def classify_scene_tag(preview: Any) -> str | None:
+    """Deterministically classify a reduced SDR sRGB uint8 preview into a lighting/tonal scene tag."""
+    if preview is None:
+        return None
+    import numpy as np
+
+    arr = np.asarray(preview)
+    if arr.ndim != 3 or arr.shape[2] != 3 or arr.dtype != np.uint8:
+        return None
+    h, w = int(arr.shape[0]), int(arr.shape[1])
+    if h * w < 4:
+        return None
+    if h * w > 120_000:
+        step = max(1, int(math.ceil(math.sqrt((h * w) / 120_000))))
+        arr = arr[::step, ::step]
+    rgb = arr.astype(np.float32) / 255.0
+    lin = np.where(rgb <= 0.04045, rgb / 12.92, ((rgb + 0.055) / 1.055) ** 2.4)
+    luma = lin @ np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
+    mean_luma = float(luma.mean())
+    p05 = float(np.percentile(luma, 5))
+    p95 = float(np.percentile(luma, 95))
+    lit = luma > 0.02
+    sample = lin[lit] if int(lit.sum()) >= 16 else lin.reshape(-1, 3)
+    r_m = float(sample[:, 0].mean())
+    g_m = float(sample[:, 1].mean())
+    b_m = float(sample[:, 2].mean())
+    warm_bias = (r_m - b_m) / max(0.05, r_m + g_m + b_m)
+    if mean_luma < 0.14 and p95 < 0.58:
+        return "low_light"
+    if (p95 - p05) >= 0.58 and p05 < 0.05 and p95 >= 0.62:
+        return "high_contrast"
+    if mean_luma >= 0.45 and p05 >= 0.08:
+        return "high_key"
+    if warm_bias >= 0.06 and r_m > g_m * 1.03:
+        return "warm_golden"
+    if warm_bias <= -0.06 and b_m > g_m * 1.02:
+        return "cool_twilight"
+    return "balanced"
+
+
+def validate_scene_profiles(raw: Any) -> dict[str, dict[str, Any]]:
+    """Strictly validate per-scene style buckets; raise ValueError on any unknown tag or corrupt entry."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict) or len(raw) > len(SCENE_STYLE_TAGS):
+        raise ValueError("Invalid scene_profiles structure.")
+    out: dict[str, dict[str, Any]] = {}
+    for raw_tag, bucket in raw.items():
+        if not isinstance(raw_tag, str) or raw_tag not in SCENE_STYLE_TAGS:
+            raise ValueError(f"Unknown scene tag in scene_profiles: {raw_tag}")
+        if not isinstance(bucket, dict) or set(bucket) != {"preferences", "style_profile"}:
+            raise ValueError(f"Invalid bucket structure for scene '{raw_tag}'.")
+        raw_prefs = bucket["preferences"]
+        if not isinstance(raw_prefs, list):
+            raise ValueError(f"Invalid preferences list for scene '{raw_tag}'.")
+        prefs = [p.strip() for p in raw_prefs if _is_safe_preference(p)][:MAX_SCENE_PREFERENCES]
+        prof = validate_style_profile(bucket["style_profile"])
+        if prof is None:
+            raise ValueError(f"Missing style_profile for scene '{raw_tag}'.")
+        out[raw_tag] = {"preferences": prefs, "style_profile": prof}
+    return out
+
+
+def _update_profile_dict(profile: dict[str, Any], before: EditValues, after: EditValues, goal: str = "") -> dict[str, Any]:
+    scalars = _extract_trajectory_scalars(after)
+    before_scalars = _extract_trajectory_scalars(before)
+    skip_axes = _creative_override_axes(goal, "")
+    n = int(profile.get("sample_count", 0))
+    alpha = 0.35 if n >= 1 else 1.0
+    axes = dict(profile.get("axes") or {})
+    for axis, (neutral, _, low_b, high_b) in _STYLE_PROFILE_AXIS_MAP.items():
+        if axis in skip_axes or abs(float(scalars[axis]) - float(before_scalars[axis])) < 1e-6:
+            continue  # learn only axes this edit moved, never creative looks
+        val = max(low_b, min(high_b, float(scalars[axis])))
+        abs_val = abs(val - neutral)
+        prev = axes.get(axis)
+        if not isinstance(prev, dict):
+            axes[axis] = {
+                "ema": round(val, 4),
+                "min": round(val, 4),
+                "max": round(val, 4),
+                "typical_abs": round(abs_val, 4),
+            }
+        else:
+            ema_next = (1.0 - alpha) * float(prev["ema"]) + alpha * val
+            typ_next = (1.0 - alpha) * float(prev["typical_abs"]) + alpha * abs_val
+            axes[axis] = {
+                "ema": round(ema_next, 4),
+                "min": round(min(float(prev["min"]), val), 4),
+                "max": round(max(float(prev["max"]), val), 4),
+                "typical_abs": round(typ_next, 4),
+            }
+    pref_base = dict(profile.get("preferred_base_rendering") or {})
+    if after.base_rendering in BASE_RENDERINGS:
+        pref_base[after.base_rendering] = int(pref_base.get(after.base_rendering, 0)) + 1
+    validated = validate_style_profile({
+        "sample_count": n + 1,
+        "preferred_base_rendering": pref_base,
+        "axes": axes,
+    })
+    assert validated is not None
+    return validated
+
+
+def _format_style_snippet(
+    preferences: Sequence[str],
+    profile: dict[str, Any],
+    *,
+    prefix: str = "",
+    max_chars: int = 400,
+) -> str:
+    chunks: list[str] = []
+    if preferences:
+        chunks.append(" ".join(preferences))
+    sample_n = int(profile.get("sample_count", 0))
+    axes = profile.get("axes") or {}
+    if sample_n >= 2 and isinstance(axes, dict):
+        range_bits: list[str] = []
+        for key, label in (
+            ("exposure_ev", "EV"),
+            ("contrast", "Contrast"),
+            ("saturation", "Sat"),
+            ("vibrance", "Vib"),
+        ):
+            st = axes.get(key)
+            if isinstance(st, dict):
+                neutral = _STYLE_PROFILE_AXIS_MAP[key][0]
+                if abs(float(st["ema"]) - neutral) >= 0.03 or (float(st["max"]) - float(st["min"])) >= 0.05:
+                    range_bits.append(
+                        f"{label} {float(st['min']):+.2f}..{float(st['max']):+.2f}"
+                        if neutral == 0.0
+                        else f"{label} {float(st['min']):.2f}..{float(st['max']):.2f}"
+                    )
+        if range_bits:
+            chunks.append(f"Typical applied range ({sample_n} edits): {', '.join(range_bits)}.")
+    if not chunks:
+        return ""
+    body = " ".join(chunks)
+    return f"{prefix}{body}"[:max_chars]
+
+
+def _resolve_profile_scope(
+    global_profile: dict[str, Any],
+    scene_profiles: dict[str, dict[str, Any]],
+    scene_tag: str | None,
+) -> tuple[dict[str, Any], str]:
+    if scene_tag is None:
+        return copy.deepcopy(global_profile), ("global" if global_profile.get("sample_count", 0) > 0 else "none")
+    bucket = scene_profiles.get(scene_tag)
+    if bucket is not None:
+        s_prof = bucket["style_profile"]
+        if int(s_prof.get("sample_count", 0)) >= 2 and s_prof.get("axes"):
+            return copy.deepcopy(s_prof), f"scene:{scene_tag}"
+    tagged_samples = sum(int(b["style_profile"].get("sample_count", 0)) for b in scene_profiles.values())
+    untagged_samples = max(0, int(global_profile.get("sample_count", 0)) - tagged_samples)
+    if tagged_samples > 0 and untagged_samples < 2:
+        return _empty_style_profile(), "none"
+    if int(global_profile.get("sample_count", 0)) >= 2 and global_profile.get("axes"):
+        return copy.deepcopy(global_profile), "global"
+    return _empty_style_profile(), "none"
+
+
+def resolve_scene_style(
+    snapshot: dict[str, Any] | None,
+    preview_or_tag: Any = None,
+    *,
+    max_chars: int = 400,
+) -> tuple[str, dict[str, Any] | None, str | None]:
+    """Thread-safe resolver returning ``(prompt_snippet, active_profile, scene_tag)`` without cross-scene pollution."""
+    if not isinstance(snapshot, dict) or not snapshot.get("enabled"):
+        return "", None, None
+    global_prefs = tuple(snapshot.get("preferences") or ())
+    global_profile = validate_style_profile(snapshot.get("style_profile")) or _empty_style_profile()
+    scene_profiles = validate_scene_profiles(snapshot.get("scene_profiles"))
+    scene_tag = (
+        normalize_scene_tag(preview_or_tag)
+        if isinstance(preview_or_tag, str)
+        else classify_scene_tag(preview_or_tag)
+    )
+    scoped_prof, _scope = _resolve_profile_scope(global_profile, scene_profiles, scene_tag)
+    active_profile = (
+        scoped_prof
+        if (int(scoped_prof.get("sample_count", 0)) >= 2 and scoped_prof.get("axes"))
+        else None
+    )
+    tagged_samples = sum(int(b["style_profile"].get("sample_count", 0)) for b in scene_profiles.values())
+    untagged_samples = max(0, int(global_profile.get("sample_count", 0)) - tagged_samples)
+    if scene_tag is None:
+        snippet = _format_style_snippet(global_prefs, global_profile, max_chars=max_chars)
+    else:
+        bucket = scene_profiles.get(scene_tag)
+        if bucket is not None and (bucket["preferences"] or int(bucket["style_profile"].get("sample_count", 0)) >= 1):
+            snippet = _format_style_snippet(
+                bucket["preferences"],
+                bucket["style_profile"],
+                prefix=f"Scene ({_SCENE_TAG_LABELS[scene_tag]}): ",
+                max_chars=max_chars,
+            )
+        elif tagged_samples == 0 or untagged_samples > 0 or int(global_profile.get("sample_count", 0)) == 0:
+            snippet = _format_style_snippet(global_prefs, global_profile, max_chars=max_chars)
+        else:
+            snippet = ""
+    return snippet, (copy.deepcopy(active_profile) if active_profile is not None else None), scene_tag
 
 
 def validate_style_profile(profile: Any) -> dict[str, Any] | None:
@@ -1619,6 +1855,13 @@ def _strict_json_load(raw: str) -> Any:
     return json.loads(raw, object_pairs_hook=_no_dups, parse_constant=_no_const)
 
 
+@dataclass(frozen=True)
+class _LearnedStyle:
+    preferences: tuple[str, ...]
+    profile: dict[str, Any]
+    scene_profiles: dict[str, dict[str, Any]]
+
+
 class StyleMemoryStore:
     """Opt-in, bounded, path-free user editing style preference store."""
 
@@ -1633,13 +1876,17 @@ class StyleMemoryStore:
         self._enabled = False
         self._preferences: list[str] = []
         self._profile: dict[str, Any] = _empty_style_profile()
+        self._scene_profiles: dict[str, dict[str, Any]] = {}
         self._loaded = False
+        self._history: dict[int, tuple[weakref.ReferenceType[HistoryEntry], _LearnedStyle, _LearnedStyle]] = {}
 
     def load(self) -> None:
         self._loaded = True
+        self._history.clear()
         self._enabled = False
         self._preferences = []
         self._profile = _empty_style_profile()
+        self._scene_profiles = {}
         if not self.path.exists():
             return
         try:
@@ -1648,7 +1895,7 @@ class StyleMemoryStore:
                 raise ValueError
             doc = _strict_json_load(raw.decode("utf-8"))
             req_keys = {"schema_version", "enabled", "preferences"}
-            allowed_keys = req_keys | {"style_profile"}
+            allowed_keys = req_keys | {"style_profile", "scene_profiles"}
             if (
                 type(doc) is not dict
                 or not (req_keys <= set(doc) <= allowed_keys)
@@ -1663,14 +1910,21 @@ class StyleMemoryStore:
                 if "style_profile" in doc
                 else _empty_style_profile()
             )
+            scene_profiles = (
+                validate_scene_profiles(doc["scene_profiles"])
+                if "scene_profiles" in doc
+                else {}
+            )
             assert profile is not None
             self._enabled = doc["enabled"]
             self._preferences = prefs[: self.MAX_PREFERENCES]
             self._profile = profile
+            self._scene_profiles = scene_profiles
         except (OSError, ValueError, TypeError, UnicodeError):
             self._enabled = False
             self._preferences = []
             self._profile = _empty_style_profile()
+            self._scene_profiles = {}
 
     def _ensure_loaded(self) -> None:
         if not self._loaded:
@@ -1690,11 +1944,34 @@ class StyleMemoryStore:
         self._ensure_loaded()
         return tuple(self._preferences)
 
-    def style_profile(self) -> dict[str, Any]:
+    def scene_profiles(self) -> dict[str, dict[str, Any]]:
+        self._ensure_loaded()
+        if not self._enabled:
+            return {}
+        return copy.deepcopy(self._scene_profiles)
+
+    def scene_snapshot(self) -> dict[str, Any]:
+        self._ensure_loaded()
+        return {
+            "enabled": bool(self._enabled),
+            "preferences": list(self._preferences),
+            "style_profile": copy.deepcopy(self._profile),
+            "scene_profiles": copy.deepcopy(self._scene_profiles),
+        }
+
+    def style_profile_for_scene(self, scene_tag: str | None = None) -> tuple[dict[str, Any], str]:
+        self._ensure_loaded()
+        if not self._enabled:
+            return _empty_style_profile(), "none"
+        return _resolve_profile_scope(self._profile, self._scene_profiles, normalize_scene_tag(scene_tag))
+
+    def style_profile(self, *, scene_tag: str | None = None) -> dict[str, Any]:
         self._ensure_loaded()
         if not self._enabled:
             return _empty_style_profile()
-        return copy.deepcopy(self._profile)
+        if scene_tag is None:
+            return copy.deepcopy(self._profile)
+        return self.style_profile_for_scene(scene_tag)[0]
 
     def check_style_drift(
         self,
@@ -1702,10 +1979,11 @@ class StyleMemoryStore:
         *,
         goal: str = "",
         question: str = "",
+        scene_tag: str | None = None,
     ) -> dict[str, Any]:
         self._ensure_loaded()
         return evaluate_cross_photo_style_drift(
-            self.style_profile(),
+            self.style_profile(scene_tag=scene_tag),
             candidate,
             goal=goal,
             question=question,
@@ -1713,6 +1991,12 @@ class StyleMemoryStore:
 
     def add_preference(self, rule: str) -> bool:
         self._ensure_loaded()
+        if not self._remember_rule(rule):
+            return False
+        self.save()
+        return True
+
+    def _remember_rule(self, rule: str) -> bool:
         if not _is_safe_preference(rule):
             return False
         cleaned = rule.strip()
@@ -1720,56 +2004,41 @@ class StyleMemoryStore:
             self._preferences.remove(cleaned)
         self._preferences.append(cleaned)
         self._preferences = self._preferences[-self.MAX_PREFERENCES :]
-        self.save()
         return True
 
     def _update_profile(self, before: EditValues, after: EditValues, goal: str = "") -> None:
-        scalars = _extract_trajectory_scalars(after)
-        before_scalars = _extract_trajectory_scalars(before)
-        skip_axes = _creative_override_axes(goal, "")
-        n = int(self._profile.get("sample_count", 0))
-        alpha = 0.35 if n >= 1 else 1.0
-        axes = dict(self._profile.get("axes") or {})
-        for axis, (neutral, _, low_b, high_b) in _STYLE_PROFILE_AXIS_MAP.items():
-            if axis in skip_axes or abs(float(scalars[axis]) - float(before_scalars[axis])) < 1e-6:
-                continue  # learn only axes this edit moved, never creative looks
-            val = max(low_b, min(high_b, float(scalars[axis])))
-            abs_val = abs(val - neutral)
-            prev = axes.get(axis)
-            if not isinstance(prev, dict):
-                axes[axis] = {
-                    "ema": round(val, 4),
-                    "min": round(val, 4),
-                    "max": round(val, 4),
-                    "typical_abs": round(abs_val, 4),
-                }
-            else:
-                ema_next = (1.0 - alpha) * float(prev["ema"]) + alpha * val
-                typ_next = (1.0 - alpha) * float(prev["typical_abs"]) + alpha * abs_val
-                axes[axis] = {
-                    "ema": round(ema_next, 4),
-                    "min": round(min(float(prev["min"]), val), 4),
-                    "max": round(max(float(prev["max"]), val), 4),
-                    "typical_abs": round(typ_next, 4),
-                }
-        pref_base = dict(self._profile.get("preferred_base_rendering") or {})
-        if after.base_rendering in BASE_RENDERINGS:
-            pref_base[after.base_rendering] = int(pref_base.get(after.base_rendering, 0)) + 1
-        updated = {
-            "sample_count": n + 1,
-            "preferred_base_rendering": pref_base,
-            "axes": axes,
-        }
-        validated = validate_style_profile(updated)
-        assert validated is not None
-        self._profile = validated
+        self._profile = _update_profile_dict(self._profile, before, after, goal)
 
-    def record_applied_edit(self, before: EditValues, after: EditValues, goal: str = "") -> None:
+    def _learned_style(self) -> _LearnedStyle:
+        # Deep-copy scene_profiles so Undo/Redo snapshots remain strictly isolated.
+        return _LearnedStyle(tuple(self._preferences), copy.deepcopy(self._profile), copy.deepcopy(self._scene_profiles))
+
+    def _restore_style(self, snapshot: _LearnedStyle) -> None:
+        self._preferences = list(snapshot.preferences)
+        self._profile = copy.deepcopy(snapshot.profile)
+        self._scene_profiles = copy.deepcopy(snapshot.scene_profiles)
+
+    def follow_history(self, entry: HistoryEntry, *, redo: bool) -> bool:
+        """Reverse/replay only this live transaction. Never learn again on Redo."""
+        record = self._history.get(id(entry))
+        if record is None or record[0]() is not entry:
+            return False
+        _, before, after = record
+        expected, target = (before, after) if redo else (after, before)
+        if (redo and not self._enabled) or self._learned_style() != expected:
+            return False
+        self._restore_style(target)
+        self.save()
+        return True
+
+    def record_applied_edit(self, before: EditValues, after: EditValues, goal: str = "", *,
+                            history_entry: HistoryEntry | None = None,
+                            scene_tag: str | None = None) -> None:
         self._ensure_loaded()
-        if not self._enabled:
+        if not self._enabled or after == before:
             return
         candidates: list[str] = []
-        if after.base_rendering != "legacy_v1":
+        if after.base_rendering != before.base_rendering and after.base_rendering != "legacy_v1":
             candidates.append(f"Uses {after.base_rendering} base rendering.")
         if after.highlights <= -0.10 and after.highlights < before.highlights:
             candidates.append("Protects bright highlights with negative linear Highlights.")
@@ -1783,33 +2052,61 @@ class StyleMemoryStore:
                 candidates.append("Favors warm directional local lighting masks.")
         if after.color_grading != before.color_grading and not after.color_grading.is_identity:
             candidates.append("Uses subtle 3-way Color Grading tonal mood.")
-        if not candidates and after != before:
+        if not candidates:
             candidates.append("Applies conservative incremental adjustments.")
-        profile_updated = False
-        if after != before:
-            self._update_profile(before, after, goal)
-            profile_updated = True
-        saved_rule = False
+        previous = self._learned_style()
+        self._update_profile(before, after, goal)
         for rule in candidates[:2]:
-            if self.add_preference(rule):
-                saved_rule = True
-        if profile_updated and not saved_rule:
+            self._remember_rule(rule)
+        tag = normalize_scene_tag(scene_tag)
+        if tag is not None:
+            existing = self._scene_profiles.get(tag)
+            s_prefs = list(existing["preferences"]) if isinstance(existing, dict) else []
+            s_prof = (
+                copy.deepcopy(existing["style_profile"])
+                if isinstance(existing, dict)
+                else _empty_style_profile()
+            )
+            s_prof = _update_profile_dict(s_prof, before, after, goal)
+            for rule in candidates[:2]:
+                if _is_safe_preference(rule):
+                    cleaned = rule.strip()
+                    if cleaned in s_prefs:
+                        s_prefs.remove(cleaned)
+                    s_prefs.append(cleaned)
+                    s_prefs = s_prefs[-MAX_SCENE_PREFERENCES:]
+            self._scene_profiles[tag] = {"preferences": s_prefs, "style_profile": s_prof}
+        try:
             self.save()
+        except (OSError, ValueError):
+            self._restore_style(previous)
+            raise
+        if history_entry is not None and history_entry.before == before and history_entry.after == after:
+            # Dropping the redo branch or changing photos releases the snapshots.
+            # Identity avoids hashing brush strokes or matching a reopened project.
+            key = id(history_entry)
+            history = self._history
+            ref = weakref.ref(history_entry, lambda _: history.pop(key, None))
+            history[key] = (ref, previous, self._learned_style())
 
     def clear(self) -> None:
         self._loaded = True
+        self._history.clear()
         self._preferences = []
         self._profile = _empty_style_profile()
+        self._scene_profiles = {}
         self.save()
 
     def save(self) -> None:
         self._ensure_loaded()
-        payload = {
+        payload: dict[str, Any] = {
             "schema_version": 1,
             "enabled": bool(self._enabled),
             "preferences": list(self._preferences[-self.MAX_PREFERENCES :]),
             "style_profile": validate_style_profile(self._profile) or _empty_style_profile(),
         }
+        if self._scene_profiles:
+            payload["scene_profiles"] = validate_scene_profiles(self._scene_profiles)
         raw = (json.dumps(payload, ensure_ascii=False, allow_nan=False, indent=2) + "\n").encode("utf-8")
         if len(raw) > self.MAX_BYTES:
             raise ValueError("Style memory exceeds maximum allowed size.")
@@ -1825,33 +2122,11 @@ class StyleMemoryStore:
         finally:
             tmp.unlink(missing_ok=True)
 
-    def prompt_snippet(self, max_chars: int = 400) -> str:
+    def prompt_snippet(self, max_chars: int = 400, *, scene_tag: str | None = None) -> str:
         self._ensure_loaded()
         if not self._enabled:
             return ""
-        chunks: list[str] = []
-        if self._preferences:
-            chunks.append(" ".join(self._preferences))
-        sample_n = int(self._profile.get("sample_count", 0))
-        axes = self._profile.get("axes") or {}
-        if sample_n >= 2 and isinstance(axes, dict):
-            range_bits: list[str] = []
-            for key, label in (
-                ("exposure_ev", "EV"),
-                ("contrast", "Contrast"),
-                ("saturation", "Sat"),
-                ("vibrance", "Vib"),
-            ):
-                st = axes.get(key)
-                if isinstance(st, dict):
-                    neutral = _STYLE_PROFILE_AXIS_MAP[key][0]
-                    if abs(float(st["ema"]) - neutral) >= 0.03 or (float(st["max"]) - float(st["min"])) >= 0.05:
-                        range_bits.append(f"{label} {float(st['min']):+.2f}..{float(st['max']):+.2f}" if neutral == 0.0 else f"{label} {float(st['min']):.2f}..{float(st['max']):.2f}")
-            if range_bits:
-                chunks.append(f"Typical applied range ({sample_n} edits): {', '.join(range_bits)}.")
-        if not chunks:
-            return ""
-        return " ".join(chunks)[:max_chars]
+        return resolve_scene_style(self.scene_snapshot(), scene_tag, max_chars=max_chars)[0]
 
 
 @dataclass(frozen=True)

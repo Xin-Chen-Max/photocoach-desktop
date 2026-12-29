@@ -1,13 +1,31 @@
 # Release notes
 
-## Unreleased (post-0.12.1 source snapshot)
+## 0.12.2 (2026-12-28)
 
-- **Darkroom UI ergonomics**: Raised Graphite label/value contrast (`#f2f2f2` primary, `#cfd4da` neutral / `#a8d1ff` active values), added a bordered **Compare** group (`Before ▾` / `After` / `Split` / `Hold`), clarified **Save project** vs **Export image** with an amber `● Unsaved` badge and window-title marker, moved **Coach** into a collapsible right-side dock (`0 px` overhead when hidden, full-height photo when open), and replaced the static empty state with an interactive **Open / drag-and-drop hero card** showing supported formats and read-only reassurance.
-- **Modular Agent grounding architecture**: Split `coach_agent.py` into 4 cohesive, acyclic headless modules all under 2,000 lines (`coach_grounding.py`, `coach_mask_grounding.py`, `coach_scoring.py`, `coach_agent.py`) with full backward-compatible re-exports, and consolidated 5-grounding plumbing into declarative `GROUNDING_SPECS` in `telemetry.py` (`-793` net LOC).
-- **Five deterministic grounding dimensions**: Added per-channel highlight clipping, RGB curve tonal contrast, shadow near-black / split-tone, 3-way color grading / neutral-gray balance, and local-mask stack / feather / backdrop halo verification across trial scoring, reflexion, ROI tools, MCP, `AgentRuntime` replay, and EN/ZH Run Diagnostics.
-- **Batch Auto-Retouch & Outcome Triage**: Added `BatchRetouchDialog` outcome counts, non-destructive filter pills (`All` / `Needs review` / `Failed`), expandable verification-gate disclosure, mid-photo cloud-budget termination (`budget_stopped`), and strict JSON-safe sanitized replay.
-- **Evaluation harness growth**: Expanded `photocoach-eval` from 65 to **96 deterministic scenarios / 29 categories** (`v1 27.1% -> v2 100.0%` across 26 rate metrics).
-- **Performance & reliability**: Added `Scratch.stage()` aligned buffer recycling (`-47%` pooled scratch RAM on 33 MP Heavy ROI), micro-tiled `detail.py` / `composition.py` / `lens.py`, and session-scoped offscreen Qt font-cache isolation.
+### Gallery Home, Focus View & Precision Darkroom Controls
+- **Gallery Home & Interactive Compare**: Launches on a gallery Home page with drag-and-drop `.ARW`/`.NEF`/`.photocoach` loading, an interactive *Morning Alpenglow* (`denali.jpg`) RGB curve split comparison, **Resume editing** with live preview thumbnail, and local **Recent projects** (`recent_projects.json`, up to 3 paths).
+- **Focus View & Compact Layout**: Press `F` (or click **Focus view**) to hide/restore side panels while preserving splitter widths and zoom; below `1140` logical pixels wide, Coach and editing tools share the right sidebar (**Back to edit**, middle-elided filenames).
+- **40 Precision Sliders & Held-Key Undo**: Direct numeric input with range/decimal validation (`Click`, `F2`, or `Return` on macOS), held-arrow/page adjustment coalesced into one Undo step (`Esc` cancels), **Adjusted** section badges, neutral reset markers, incremental history list updates, refreshed Graphite vector icons & app icon (`PhotoCoach.png`/`.ico`), and non-blocking batched project saves (`64 MiB / 200,000-event` pre-write UTF-8 byte guard).
+
+### Agent v2 Reliability, Streaming, Caching & Backlit Protection
+- **Backlit Selected-Region Conflict Protection**: Freezes the encoded BT.709 bimodal dark-foreground mask on the *before* frame and blocks auto-apply (`SelectedRegionForegroundConflict`) when an aligned user-selected ROI brightens (`> +0.0005` linear) while the dark foreground darkens (`< -0.0005` linear), unless explicitly requested. Trial preview offers a Cancel-default **Apply anyway** confirmation with pre/post-modal state verification; unattended batch routes conflicted reports to `needs_review` with zero exported files.
+- **Selected-Region Bimodal Spotlight Override**: Keeps spotlight isolation scoped strictly to `selected_region` + `spotlight` while preserving recipe parity elsewhere.
+- **Ollama Streaming, Prompt Caching & Loopback OTel**: Added NDJSON `/api/chat` streaming with per-line cancellation and `2 MiB` bounds, session-scoped `prompt_cache_key` for `api.openai.com` with cross-protocol `cached_input_tokens` capture, and loopback-only OpenTelemetry / Arize Phoenix export (`otel_local.py`, `scripts/inspect_otel_traces.py`).
+- **Adaptive Budgets & Per-Run Exact Render Cache**: Added bounded `PerRunRenderCache` (`max_entries=16`, `max_bytes=32 MiB`, keyed strictly by full immutable `EditValues`), Auto-only pruning of exhausted trial tools, and conservative two-consecutive-turn safe finalization.
+- **Scene-Specific Style Memory & Diverse Ranking**: Opt-in per-scene preference buckets (`low_light`, `high_contrast`, `high_key`, `warm_golden`, `cool_twilight`, `balanced`) synced with Undo/Redo, multi-factor candidate tie-breaking with diversity-aware eviction, and **explicit user edit limits** checked before rendering/saving.
+- **Selective Subset Verification & Batch Warning Gate**: Partial AI suggestion checkboxes re-render and verify only selected edits; unattended multi-turn batch routes unresolved warnings to `needs_review` with zero exported files; `TraceStore` uses collision-safe short filenames on Windows paths nearing `MAX_PATH`.
+
+### Cross-Platform Support, Evaluation & P3 Polish
+- **macOS Compatibility**: Added `platform_support.py`, `shortcuts.py`, `local_ai_controller.py`, `MacOSKeychainStore` (macOS Keychain persistence), Apple Silicon unified-memory GPU budgeting, POSIX `fcntl.flock` locking, and native `⌘` shortcut labels.
+- **Benchmark Growth**: Expanded `photocoach-eval` to **101 deterministic scenarios / 30 categories** (`v1 26.7% -> v2 100.0%`).
+- **P3 Fixes**:
+  - macOS slider tooltip and accessible descriptions now report `Return or F2` / `Return` (Windows/Linux keep `F2` / `Enter`).
+  - `verify_windows_bundle.py` checks `recent_projects.json` exclusion; `build_windows.py` bundles `LICENSE` and `THIRD_PARTY_NOTICES.md`.
+  - `candidate_edit_distance` and `_mask_sort_key` now account for mask `angle`, `luma_feather`, and `edge_aware`.
+  - `agent_eval.py` validates `--otel-endpoint` before creating output directories (exit code `2` on non-loopback endpoints).
+  - `scripts/inspect_otel_traces.py` promotes `--trace-dir` (keeping `--trace-file` alias) and rejects regular files with exit code `2`.
+  - `scripts/verify_wheel.py` passes `TMPDIR` and surfaces `pip wheel` `stdout`/`stderr` on failure.
+- **Offline Verification**: **2,281 passed, 4 skipped** (public repo; Windows AMD64, Schema `15` / `phase1-sdr-srgb-v15`, zero new core runtime dependencies).
 
 ## 0.12.1
 

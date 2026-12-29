@@ -9,8 +9,14 @@ from uuid import uuid4
 
 import numpy as np
 
+from .coach_grounding import (
+    _analyze_wb_grading_interaction,
+    _encoded_bimodal_foreground_split,
+    _encoded_preview_luma,
+    _roi_pixel_bounds,
+)
 from .color_mixer import AXES, COLOR_KEYS
-from .color_grading import WHEEL_FIELDS, WHEEL_NAMES
+from .color_grading import WHEEL_FIELDS, WHEEL_NAMES, _wheel_delta
 from .composition import output_size
 from .gradients import (DEFAULT_LUMA_FEATHER, LinearGradient, RadialGradient,
                         validate_gradients, source_point)
@@ -108,6 +114,62 @@ def _box_blur_2d(arr: np.ndarray, ry: int, rx: int) -> np.ndarray:
     return vert.astype(np.float32)
 
 
+def _lighting_limits(luma, edge_energy, bounds, background):
+    """Measure the subject and the smooth upper/side ring used for halo protection."""
+    h, w = luma.shape
+    x0, y0, x1, y1 = bounds
+    p85 = float(np.percentile(luma[y0:y1, x0:x1], 85))
+    sx = max(2, int(round(.10 * w)))
+    sy = max(2, int(round(.10 * h)))
+    ring = np.zeros((h, w), dtype=bool)
+    ring[max(0, y0 - sy):y1, max(0, x0 - sx):min(w, x1 + sx)] = True
+    ring[y0:y1, x0:x1] = False
+    smooth = ring & (edge_energy < .045)
+    surrounding = smooth if int(smooth.sum()) >= 8 else ring
+    p25 = float(np.percentile(luma[surrounding], 25)) if surrounding.any() else background
+    return p85, p25, bool(p25 > p85 + .04)
+
+
+def _selected_spotlight_override(
+    luma: np.ndarray,
+    bounds: tuple[int, int, int, int],
+    p25_ring: float,
+) -> dict[str, Any] | None:
+    """Return spotlight-only isolation stats when a selected ROI wraps a dark foreground against bright backdrop."""
+    x0, y0, x1, y1 = bounds
+    patch = luma[y0:y1, x0:x1]
+    split = _encoded_bimodal_foreground_split(patch)
+    if split is None:
+        return None
+    fg = patch[split["fg_mask"]]
+    fg_p90 = float(np.percentile(fg, 90)) if fg.size >= 8 else split["p50"]
+    bright = patch[split["bg_mask"]]
+    in_bg_p25 = float(np.percentile(bright, 25)) if bright.size >= 8 else p25_ring
+    return {
+        "foreground_luma_p90": fg_p90,
+        "backdrop_luma_p25": max(p25_ring, in_bg_p25),
+        "suppress_falloff": True,
+    }
+
+
+def _selected_subject_id(candidates, roi):
+    """Associate a contrasting shape only when its center and footprint support the match."""
+    left, top, right, bottom = roi
+    area = (right - left) * (bottom - top)
+    best_id, best_overlap = None, .25
+    for candidate in candidates:
+        cx, cy = candidate["center"]
+        if not (left <= cx <= right and top <= cy <= bottom):
+            continue
+        x0, y0, x1, y1 = candidate["bbox"]
+        intersection = (max(0., min(right, x1) - max(left, x0))
+                        * max(0., min(bottom, y1) - max(top, y0)))
+        overlap = intersection / (area + (x1 - x0) * (y1 - y0) - intersection)
+        if overlap > best_overlap:
+            best_id, best_overlap = candidate["id"], overlap
+    return best_id
+
+
 def _detect_foreground_subjects(
     luma: np.ndarray,
     edge_energy: np.ndarray,
@@ -202,19 +264,8 @@ def _detect_foreground_subjects(
             y1_px = max(y0_px + 1, min(h, int(round(bottom * h))))
             x0_px = max(0, min(w - 1, int(round(left * w))))
             x1_px = max(x0_px + 1, min(w, int(round(right * w))))
-            subj_patch = luma[y0_px:y1_px, x0_px:x1_px]
-            subject_luma_p85 = float(np.percentile(subj_patch, 85))
-            ring_x = max(2, int(round(0.10 * w)))
-            ring_y = max(2, int(round(0.10 * h)))
-            rx0, rx1 = max(0, x0_px - ring_x), min(w, x1_px + ring_x)
-            ry0, ry1 = max(0, y0_px - ring_y), y1_px
-            ring = np.zeros((h, w), dtype=bool)
-            ring[ry0:ry1, rx0:rx1] = True
-            ring[y0_px:y1_px, x0_px:x1_px] = False
-            smooth_ring = ring & (edge_energy < 0.045)
-            bg_sel = smooth_ring if int(smooth_ring.sum()) >= 8 else ring
-            backdrop_luma_p25 = float(np.percentile(luma[bg_sel], 25)) if bool(bg_sel.any()) else m_bg
-            sky_backed_silhouette = bool(backdrop_luma_p25 > subject_luma_p85 + 0.04)
+            subject_luma_p85, backdrop_luma_p25, sky_backed_silhouette = _lighting_limits(
+                luma, edge_energy, (x0_px, y0_px, x1_px, y1_px), m_bg)
             scored.append((score, {
                 "center": [round(cx, 3), round(cy, 3)],
                 "bbox": [round(max(0.01, left), 3), round(max(0.01, top), 3),
@@ -248,6 +299,7 @@ def build_overhead_spotlight_actions(
     sky_backed_silhouette: bool = False,
     subject_luma_p85: float | None = None,
     backdrop_luma_p25: float | None = None,
+    suppress_falloff: bool = False,
 ) -> list[dict[str, Any]]:
     """Construct ACTION_SCHEMA-compliant create_mask actions anchored inside the subject with halo guards."""
     left, top, right, bottom = [float(v) for v in bbox]
@@ -392,7 +444,7 @@ def build_overhead_spotlight_actions(
         "luma_feather": luma_feather,
         "edge_aware": True,
     }]
-    if max_masks >= 2 and recipe != "rim_backlight":
+    if max_masks >= 2 and recipe != "rim_backlight" and not (suppress_falloff and recipe == "spotlight"):
         f_x0 = round(_clamp(b_x0 - 0.06, 0.01, 0.70), 3)
         f_y0 = round(_clamp(b_y0 - 0.05, 0.01, 0.72), 3)
         f_x1 = round(_clamp(b_x1 + 0.06, min(0.99, f_x0 + 0.26), 0.99), 3)
@@ -418,13 +470,14 @@ def build_overhead_spotlight_actions(
     return actions
 
 
-def analyze_scene_lighting(preview: np.ndarray, question: str = "", goal: str = "") -> dict[str, Any]:
+def analyze_scene_lighting(preview: np.ndarray, question: str = "", goal: str = "", *,
+                           roi: tuple[float, float, float, float] | None = None) -> dict[str, Any]:
     """Analyze preview pixels to locate the ridge contour, peak, natural light vector, and sunlit slope."""
     h, w = preview.shape[:2]
     if h < 20 or w < 20:
         return {}
     rgb = preview.astype(np.float32) / 255.0
-    luma = 0.2126 * rgb[..., 0] + 0.7152 * rgb[..., 1] + 0.0722 * rgb[..., 2]
+    luma = _encoded_preview_luma(preview)
     if float(luma.max() - luma.min()) < 0.02:
         return {}
     row_luma = luma.mean(axis=1)
@@ -594,7 +647,19 @@ def analyze_scene_lighting(preview: np.ndarray, question: str = "", goal: str = 
     terrain_luma = float(luma[best_r:, :].mean()) if best_r < h else mean_luma
     sky_luma = float(luma[:best_r, :].mean()) if best_r > 0 else mean_luma
     subject_candidates = _detect_foreground_subjects(luma, edge_energy, horizon_y)
-    if (not is_mountain_scene) and subject_candidates:
+    selected_id = None
+    spotlight_override: dict[str, Any] | None = None
+    if roi is not None:
+        selected_id = _selected_subject_id(subject_candidates, roi)
+        primary_box = roi
+        target_x, target_y = (roi[0] + roi[2]) / 2, (roi[1] + roi[3]) / 2
+        bounds = _roi_pixel_bounds(luma.shape, roi)
+        primary_luma_p85, primary_bg_p25, primary_sky_backed = _lighting_limits(
+            luma, edge_energy, bounds, mean_luma)
+        spotlight_override = _selected_spotlight_override(luma, bounds, primary_bg_p25)
+        x0, y0, x1, y1 = bounds
+        primary_dark = bool(luma[y0:y1, x0:x1].mean() < mean_luma - .025)
+    elif (not is_mountain_scene) and subject_candidates:
         primary = subject_candidates[0]
         target_x = _clamp(primary["center"][0], 0.08, 0.92)
         target_y = _clamp(primary["center"][1], 0.14, 0.90)
@@ -614,15 +679,20 @@ def analyze_scene_lighting(preview: np.ndarray, question: str = "", goal: str = 
         primary_sky_backed = False
         primary_luma_p85 = None
         primary_bg_p25 = None
+    sp_sky_backed = True if spotlight_override is not None else primary_sky_backed
+    sp_luma_p85 = spotlight_override["foreground_luma_p90"] if spotlight_override is not None else primary_luma_p85
+    sp_bg_p25 = spotlight_override["backdrop_luma_p25"] if spotlight_override is not None else primary_bg_p25
+    sp_suppress_falloff = bool(spotlight_override and spotlight_override.get("suppress_falloff", False))
     recommended_recipes = {
         "spotlight": build_overhead_spotlight_actions(
             primary_box,
             (round(source_x, 2), round(source_y, 2)),
             is_dark_subject=primary_dark,
             recipe="spotlight",
-            sky_backed_silhouette=primary_sky_backed,
-            subject_luma_p85=primary_luma_p85,
-            backdrop_luma_p25=primary_bg_p25,
+            sky_backed_silhouette=sp_sky_backed,
+            subject_luma_p85=sp_luma_p85,
+            backdrop_luma_p25=sp_bg_p25,
+            suppress_falloff=sp_suppress_falloff,
         ),
         "sunbeam": build_overhead_spotlight_actions(
             primary_box,
@@ -659,6 +729,15 @@ def analyze_scene_lighting(preview: np.ndarray, question: str = "", goal: str = 
         "rec_highlights": rec_highlights,
         "is_mountain_scene": is_mountain_scene,
         "subject_candidates": subject_candidates,
+        "selected_subject_id": selected_id,
+        "lighting_target": {
+            "bbox": list(primary_box), "is_dark_subject": primary_dark,
+            "sky_backed_silhouette": primary_sky_backed, "subject_luma_p85": primary_luma_p85,
+            "backdrop_luma_p25": primary_bg_p25,
+            "source": "selected_region" if roi is not None else (
+                "contrast" if subject_candidates and not is_mountain_scene else "scene"),
+            **({"spotlight_override": spotlight_override} if spotlight_override is not None else {}),
+        },
         "recommended_recipes": recommended_recipes,
     }
 
@@ -1159,6 +1238,19 @@ class CoachActionValueError(ValueError):
         self.reason = reason
 
 
+_MASK_PATCH_BOUNDS: dict[str, tuple[float, float]] = {
+    "exposure_ev": (-3.0, 3.0),
+    "warmth": (-1.0, 1.0),
+    "highlights": (-1.0, 1.0),
+    "shadows": (-1.0, 1.0),
+    "angle": (-90.0, 90.0),
+    "feather": (0.0, 1.0),
+    "luma_min": (0.0, 1.0),
+    "luma_max": (0.0, 1.0),
+    "luma_feather": (0.0, 1.0),
+}
+
+
 def resolve_actions(items, baseline, size=None):
     """Resolve the complete proposal once against the request's immutable edit state."""
     if not isinstance(items, list) or len(items) > 24:
@@ -1168,10 +1260,15 @@ def resolve_actions(items, baseline, size=None):
     focus_control = ""
     masks_needed = sum(isinstance(item, dict) and item.get("operation") == "create_mask" for item in items)
     check_mask_space(values.local_gradients, masks_needed)
+    staged_mask_patches: dict[str, dict[str, Any]] = {}
+    staged_mask_indices: dict[str, int] = {}
+    new_masks: list[LinearGradient] = []
+    touched_local_gradients = False
     for idx, item in enumerate(items):
         if not isinstance(item, dict):
             raise ValueError("Invalid action.")
         op = item.get("operation")
+        deferred_mask_patch = False
         if op in ("set", "add") and set(item) == {"operation", "parameter", "value"}:
             path, number = item["parameter"], item["value"]
             if not isinstance(path, str) or type(number) not in (int, float) or not math.isfinite(number):
@@ -1240,12 +1337,25 @@ def resolve_actions(items, baseline, size=None):
                 target_value = result
             elif len(parts) == 3 and name == "local_gradients":
                 mask = next((g for g in baseline.local_gradients if g.id == parts[1]), None)
-                if mask is None or parts[2] not in ("exposure_ev", "warmth", "highlights", "shadows", "angle", "feather", "luma_min", "luma_max", "luma_feather") or not hasattr(mask, parts[2]):
+                prop = parts[2]
+                if mask is None or prop not in _MASK_PATCH_BOUNDS or not hasattr(mask, prop):
                     raise ValueError("Unknown mask control.")
-                result = target(getattr(mask, parts[2]))
-                value = tuple(replace(g, **{parts[2]: result}) if g.id == mask.id else g for g in values.local_gradients)
+                result = target(getattr(mask, prop))
+                lo, hi = _MASK_PATCH_BOUNDS[prop]
+                if not math.isfinite(result) or not (lo <= float(result) <= hi):
+                    raise CoachActionValueError(
+                        idx,
+                        "out_of_range",
+                        f"Expected a finite number from {lo:g} to {hi:g}.",
+                    )
+                staged_mask_patches.setdefault(mask.id, {})[prop] = float(result)
+                if prop in ("luma_min", "luma_max") or mask.id not in staged_mask_indices:
+                    staged_mask_indices[mask.id] = idx
+                deferred_mask_patch = True
+                touched_local_gradients = True
+                value = None
                 item_kind = "patch_mask"
-                field_path = (parts[2],)
+                field_path = (prop,)
                 mask_id = mask.id
                 target_value = result
             else:
@@ -1328,7 +1438,10 @@ def resolve_actions(items, baseline, size=None):
             name = "local_gradients"
             control = f"{name}.{mask.id}"
             mapped = map_preview_mask(mask, baseline, size)
-            value = (*values.local_gradients, mapped)
+            new_masks.append(mapped)
+            touched_local_gradients = True
+            deferred_mask_patch = True
+            value = None
             extra_notes = []
             if mask.has_luma_range:
                 extra_notes.append(f"luma {mask.luma_min:.2f}..{mask.luma_max:.2f}")
@@ -1354,12 +1467,30 @@ def resolve_actions(items, baseline, size=None):
         else:
             raise ValueError("Unknown or incomplete coach action.")
         if op in ("set_curve", "set_wb") and name in targets:
-            raise ValueError("Conflicting actions.")
-        values = replace(values, **{name: value})
-        targets[name] = getattr(values, name)
+            raise CoachActionValueError(idx, "duplicate_control", "Conflicting actions.", field="operation")
+        if not deferred_mask_patch:
+            values = replace(values, **{name: value})
+            targets[name] = getattr(values, name)
+        else:
+            targets.setdefault("local_gradients", ())
         labels.append(label)
         if not focus_control or name == "local_gradients":
             focus_control = control
+    if touched_local_gradients:
+        rebuilt_existing: list[LinearGradient] = []
+        for g in baseline.local_gradients:
+            patches = staged_mask_patches.get(g.id)
+            if patches:
+                try:
+                    rebuilt_existing.append(replace(g, **patches))
+                except ValueError as exc:
+                    raise CoachActionValueError(staged_mask_indices[g.id], "out_of_range", str(exc)) from exc
+            else:
+                rebuilt_existing.append(g)
+        final_masks = tuple([*rebuilt_existing, *new_masks])
+        validate_gradients(final_masks)
+        values = replace(values, local_gradients=final_masks)
+        targets["local_gradients"] = values.local_gradients
     if values == baseline:
         return ()
     first = next(iter(targets))
@@ -1569,6 +1700,8 @@ def compose_action_subset(
     targets: dict[str, Any] = {}
     labels: list[str] = []
     focus_control = ""
+    staged_mask_patches: dict[str, dict[str, Any]] = {}
+    touched_mask_patch = False
 
     for item in chosen:
         if item.kind == "set_field":
@@ -1610,19 +1743,27 @@ def compose_action_subset(
             mask = next((g for g in values.local_gradients if g.id == item.mask_id), None)
             if mask is None or not hasattr(mask, prop):
                 raise ValueError("Unknown mask control.")
-            updated_masks = tuple(
-                replace(g, **{prop: item.target_value}) if g.id == item.mask_id else g
-                for g in values.local_gradients
-            )
-            validate_gradients(updated_masks)
-            values = replace(values, local_gradients=updated_masks)
+            staged_mask_patches.setdefault(item.mask_id, {})[prop] = item.target_value
+            touched_mask_patch = True
         else:
             raise ValueError(f"Unsupported coach action item kind: {item.kind}")
 
-        targets[item.parameter] = getattr(values, item.parameter)
+        if item.kind != "patch_mask":
+            targets[item.parameter] = getattr(values, item.parameter)
+        else:
+            targets.setdefault("local_gradients", ())
         labels.append(item.label)
         if not focus_control or item.parameter == "local_gradients":
             focus_control = item.focus_control or item.path
+
+    if touched_mask_patch:
+        updated_masks = tuple(
+            replace(g, **staged_mask_patches[g.id]) if g.id in staged_mask_patches else g
+            for g in values.local_gradients
+        )
+        validate_gradients(updated_masks)
+        values = replace(values, local_gradients=updated_masks)
+        targets["local_gradients"] = values.local_gradients
 
     if values == baseline:
         return None
@@ -2242,3 +2383,432 @@ def format_refine_drift_notice(report: dict[str, Any], *, zh: bool = False) -> s
         if zh
         else f"Refinement check ({steer_label}): style drift detected ({sep.join(issues)})."
     )
+
+
+# --- Within-turn multi-action conflict diagnostics (Round 50) ----------------------
+# Pre-render static consistency checks catching self-cancelling or no-op within-turn
+# proposals before consuming a trial render slot, without rejecting legitimate presets
+# or moderate WB+grading combinations meant for pixel-level color_balance_grounding.
+
+ACTION_CONFLICT_CODES: tuple[str, ...] = (
+    "exposure_curve_conflict",
+    "contrast_curve_conflict",
+    "monochrome_color_conflict",
+    "dead_color_wheel_hue",
+    "tone_slider_opposition",
+    "wb_grading_conflict",
+    "local_mask_self_cancel",
+    "no_op_mask",
+)
+
+
+@dataclass(frozen=True)
+class ActionConflict:
+    code: str
+    severity: str  # "block" | "warn"
+    parameters: tuple[str, ...]
+    message: str
+    repair_hint: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "code": str(self.code),
+            "severity": str(self.severity),
+            "parameters": list(self.parameters),
+            "message": str(self.message),
+            "repair_hint": str(self.repair_hint),
+        }
+
+
+def _interp_curve_y(points: tuple[tuple[float, float], ...], xs: tuple[float, ...]) -> list[float]:
+    cx = [float(p[0]) for p in points]
+    cy = [float(p[1]) for p in points]
+    arr = np.interp(xs, cx, cy)
+    return [float(v) for v in arr]
+
+
+def _radial_bbox_iou(m1: RadialGradient, m2: RadialGradient) -> float:
+    x0_1, x1_1 = min(m1.start[0], m1.end[0]), max(m1.start[0], m1.end[0])
+    y0_1, y1_1 = min(m1.start[1], m1.end[1]), max(m1.start[1], m1.end[1])
+    x0_2, x1_2 = min(m2.start[0], m2.end[0]), max(m2.start[0], m2.end[0])
+    y0_2, y1_2 = min(m2.start[1], m2.end[1]), max(m2.start[1], m2.end[1])
+    ix0, iy0 = max(x0_1, x0_2), max(y0_1, y0_2)
+    ix1, iy1 = min(x1_1, x1_2), min(y1_1, y1_2)
+    inter = max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
+    if inter <= 0.0:
+        return 0.0
+    a1 = max(0.0, x1_1 - x0_1) * max(0.0, y1_1 - y0_1)
+    a2 = max(0.0, x1_2 - x0_2) * max(0.0, y1_2 - y0_2)
+    union = a1 + a2 - inter
+    return inter / union if union > 0.0 else 0.0
+
+
+def _radial_near_circular(mask: RadialGradient) -> bool:
+    rx = abs(mask.end[0] - mask.start[0]) * 0.5
+    ry = abs(mask.end[1] - mask.start[1]) * 0.5
+    if min(rx, ry) <= 1e-6:
+        return False
+    ratio = rx / ry
+    return 0.7 <= ratio <= 1.4
+
+
+def _angle_diff_mod180(a1: float, a2: float) -> float:
+    d = abs(float(a1) - float(a2)) % 180.0
+    return min(d, 180.0 - d)
+
+
+_MASK_CANCEL_AXES: tuple[tuple[str, float, str], ...] = (
+    ("exposure_ev", 0.35, "EV"),
+    ("highlights", 0.35, "highlights"),
+    ("shadows", 0.35, "shadows"),
+    ("warmth", 0.30, "warmth"),
+)
+
+
+def _opposing_mask_axes(
+    m1: LinearGradient,
+    m2: LinearGradient,
+) -> tuple[tuple[str, float, float, str], ...]:
+    opposing: list[tuple[str, float, float, str]] = []
+    for field_name, thresh, label in _MASK_CANCEL_AXES:
+        v1 = float(getattr(m1, field_name))
+        v2 = float(getattr(m2, field_name))
+        if (v1 >= thresh and v2 <= -thresh) or (v1 <= -thresh and v2 >= thresh):
+            opposing.append((field_name, v1, v2, label))
+    return tuple(opposing)
+
+
+def _format_mask_cancel_values(
+    axes: Sequence[tuple[str, float, float, str]],
+    *,
+    first: bool,
+) -> str:
+    parts: list[str] = []
+    for field_name, v1, v2, label in axes:
+        val = v1 if first else v2
+        if field_name == "exposure_ev":
+            parts.append(f"{val:+.2f} EV")
+        else:
+            parts.append(f"{label} {val:+.2f}")
+    return ", ".join(parts)
+
+
+def _linear_masks_overlap_heavily(m1: LinearGradient, m2: LinearGradient) -> bool:
+    """Return True when two LinearGradients produce near-identical spatial weights."""
+    s1, e1 = (m1.end, m1.start) if m1.inverted else (m1.start, m1.end)
+    s2, e2 = (m2.end, m2.start) if m2.inverted else (m2.start, m2.end)
+    v1x, v1y = e1[0] - s1[0], e1[1] - s1[1]
+    v2x, v2y = e2[0] - s2[0], e2[1] - s2[1]
+    len1 = math.hypot(v1x, v1y)
+    len2 = math.hypot(v2x, v2y)
+    if len1 <= 1e-6 or len2 <= 1e-6:
+        return False
+    min_len = min(len1, len2)
+    max_len = max(len1, len2)
+    u1x, u1y = v1x / len1, v1y / len1
+    u2x, u2y = v2x / len2, v2y / len2
+    min_dot = 0.94 if min_len < 0.25 else 0.85
+    if (u1x * u2x + u1y * u2y) < min_dot:
+        return False
+    tol = min(0.12, 0.35 * min_len)
+    if (
+        math.hypot(s1[0] - s2[0], s1[1] - s2[1]) <= tol
+        and math.hypot(e1[0] - e2[0], e1[1] - e2[1]) <= tol
+    ):
+        return True
+    both_vertical = abs(u1x) <= 0.03 and abs(u2x) <= 0.03 and abs(u1x - u2x) <= 0.02
+    both_horizontal = abs(u1y) <= 0.03 and abs(u2y) <= 0.03 and abs(u1y - u2y) <= 0.02
+    if (both_vertical or both_horizontal) and max_len <= max(0.20, 2.5 * min_len):
+        ax, ay = u1x + u2x, u1y + u2y
+        alen = math.hypot(ax, ay)
+        if alen <= 1e-6:
+            return False
+        ux, uy = ax / alen, ay / alen
+        ds1 = (s1[0] - 0.5) * ux + (s1[1] - 0.5) * uy
+        de1 = (e1[0] - 0.5) * ux + (e1[1] - 0.5) * uy
+        ds2 = (s2[0] - 0.5) * ux + (s2[1] - 0.5) * uy
+        de2 = (e2[0] - 0.5) * ux + (e2[1] - 0.5) * uy
+        return abs(ds1 - ds2) <= tol and abs(de1 - de2) <= tol
+    return False
+
+
+def _masks_luma_ranges_overlap(m1: LinearGradient, m2: LinearGradient) -> bool:
+    """Return True when two masks share substantial perceptual luminance coverage."""
+    luma_ov = min(m1.luma_max, m2.luma_max) - max(m1.luma_min, m2.luma_min)
+    luma_union = max(m1.luma_max, m2.luma_max) - min(m1.luma_min, m2.luma_min)
+    if luma_ov >= 0.25 - 1e-9 or (luma_ov > 0.0 and luma_union > 1e-6 and (luma_ov / luma_union) >= 0.50 - 1e-9):
+        return True
+    if (
+        (m1.luma_max - m1.luma_min) <= 0.10 + 1e-9
+        and (m2.luma_max - m2.luma_min) <= 0.10 + 1e-9
+        and m1.luma_feather > 0.02
+        and m2.luma_feather > 0.02
+    ):
+        lo1 = max(0.0, m1.luma_min - 0.5 * m1.luma_feather) if m1.luma_min > 0.0 else 0.0
+        hi1 = min(1.0, m1.luma_max + 0.5 * m1.luma_feather) if m1.luma_max < 1.0 else 1.0
+        lo2 = max(0.0, m2.luma_min - 0.5 * m2.luma_feather) if m2.luma_min > 0.0 else 0.0
+        hi2 = min(1.0, m2.luma_max + 0.5 * m2.luma_feather) if m2.luma_max < 1.0 else 1.0
+        eff_ov = min(hi1, hi2) - max(lo1, lo2)
+        eff_union = max(hi1, hi2) - min(lo1, lo2)
+        return eff_ov > 0.0 and eff_union > 1e-6 and (eff_ov / eff_union) >= 0.50 - 1e-9
+    return False
+
+
+def _derive_touched_paths(
+    raw_actions: Sequence[dict[str, Any]] | None,
+    baseline: EditValues,
+    candidate: EditValues,
+) -> tuple[set[str], bool]:
+    """Return (touched_paths, has_create_mask) from raw actions or baseline->candidate diff."""
+    touched: set[str] = set()
+    has_create_mask = False
+    if raw_actions is not None:
+        for item in raw_actions:
+            if not isinstance(item, dict):
+                continue
+            op = item.get("operation")
+            if op in ("set", "add"):
+                param = item.get("parameter")
+                if isinstance(param, str) and param:
+                    touched.add(param)
+            elif op == "set_curve":
+                touched.add("rgb_curve")
+            elif op == "set_wb":
+                touched.add("raw_options")
+            elif op == "create_mask":
+                touched.add("local_gradients")
+                has_create_mask = True
+        return touched, has_create_mask
+
+    for name in SCALARS:
+        if getattr(candidate, name) != getattr(baseline, name):
+            touched.add(name)
+    if candidate.rgb_curve != baseline.rgb_curve:
+        touched.add("rgb_curve")
+    if candidate.raw_options != baseline.raw_options:
+        touched.add("raw_options")
+    for key, b_band, c_band in zip(COLOR_KEYS, baseline.color_mixer.bands, candidate.color_mixer.bands):
+        for axis, bv, cv in zip(AXES, b_band, c_band):
+            if cv != bv:
+                touched.add(f"color_mixer.{key}.{axis}")
+    for zone in WHEEL_NAMES:
+        bw = getattr(baseline.color_grading, zone)
+        cw = getattr(candidate.color_grading, zone)
+        for fld in WHEEL_FIELDS:
+            if getattr(cw, fld) != getattr(bw, fld):
+                touched.add(f"color_grading.{zone}.{fld}")
+    for fld in ("blend", "balance"):
+        if getattr(candidate.color_grading, fld) != getattr(baseline.color_grading, fld):
+            touched.add(f"color_grading.{fld}")
+    base_ids = {g.id for g in baseline.local_gradients}
+    if any(g.id not in base_ids for g in candidate.local_gradients):
+        touched.add("local_gradients")
+        has_create_mask = True
+    elif candidate.local_gradients != baseline.local_gradients:
+        touched.add("local_gradients")
+    return touched, has_create_mask
+
+
+def detect_action_conflicts(
+    raw_actions: Sequence[dict[str, Any]] | None,
+    baseline: EditValues,
+    candidate: EditValues,
+) -> tuple[ActionConflict, ...]:
+    """Detect contradictory or no-op within-turn adjustments before trial rendering."""
+    touched, has_create_mask = _derive_touched_paths(raw_actions, baseline, candidate)
+    conflicts: list[ActionConflict] = []
+
+    exp_delta = float(candidate.exposure_ev - baseline.exposure_ev)
+    if "exposure_ev" in touched and "rgb_curve" in touched:
+        by = _interp_curve_y(baseline.rgb_curve, (0.25, 0.50, 0.75))
+        cy = _interp_curve_y(candidate.rgb_curve, (0.25, 0.50, 0.75))
+        d25, d50, d75 = (cy[0] - by[0], cy[1] - by[1], cy[2] - by[2])
+        mean_d = (d25 + d50 + d75) / 3.0
+        if (
+            (exp_delta >= 0.65 and d50 <= -0.12 and mean_d <= -0.09 and d25 <= -0.03 and d75 <= -0.03)
+            or (exp_delta <= -0.65 and d50 >= 0.12 and mean_d >= 0.09 and d25 >= 0.03 and d75 >= 0.03)
+        ):
+            direction = "positive Exposure with downward RGB curve pull" if exp_delta > 0 else "negative Exposure with upward RGB curve lift"
+            conflicts.append(ActionConflict(
+                code="exposure_curve_conflict",
+                severity="block",
+                parameters=("exposure_ev", "rgb_curve"),
+                message=f"Conflicting {direction} (ΔEV={exp_delta:+.2f}, curve Δmid={d50:+.2f}) cancels brightness across stages.",
+                repair_hint="Use one stage for overall brightness (Exposure) and keep RGB curve gentle for contrast shaping.",
+            ))
+
+    if "contrast" in touched and "rgb_curve" in touched:
+        c_delta = float(candidate.contrast - baseline.contrast)
+        b_y25, b_y75 = _interp_curve_y(baseline.rgb_curve, (0.25, 0.75))
+        c_y25, c_y75 = _interp_curve_y(candidate.rgb_curve, (0.25, 0.75))
+        base_slope = (b_y75 - b_y25) / 0.50
+        cand_slope = (c_y75 - c_y25) / 0.50
+        slope_delta = cand_slope - base_slope
+        if (
+            (candidate.contrast >= 0.40 and c_delta >= 0.40 and cand_slope <= 0.68 and slope_delta <= -0.25)
+            or (candidate.contrast <= -0.40 and c_delta <= -0.40 and cand_slope >= 1.40 and slope_delta >= 0.30)
+        ):
+            conflicts.append(ActionConflict(
+                code="contrast_curve_conflict",
+                severity="block",
+                parameters=("contrast", "rgb_curve"),
+                message=f"Contrast ({candidate.contrast:+.2f}) fights the RGB curve midtone slope ({cand_slope:.2f}, Δ={slope_delta:+.2f}).",
+                repair_hint="Shape midtone contrast with either Contrast or the RGB curve instead of opposing them.",
+            ))
+
+    if candidate.saturation <= 0.01:
+        bad_mono_params: list[str] = []
+        if "vibrance" in touched and abs(float(candidate.vibrance)) >= 0.05:
+            bad_mono_params.append("vibrance")
+        for path in sorted(touched):
+            if not path.startswith("color_mixer."):
+                continue
+            parts = path.split(".")
+            if len(parts) == 3 and parts[1] in COLOR_KEYS and parts[2] in AXES:
+                bi = COLOR_KEYS.index(parts[1])
+                ai = AXES.index(parts[2])
+                if candidate.color_mixer.bands[bi][ai] != baseline.color_mixer.bands[bi][ai] and abs(float(candidate.color_mixer.bands[bi][ai])) > 1e-6:
+                    bad_mono_params.append(path)
+        if bad_mono_params:
+            conflicts.append(ActionConflict(
+                code="monochrome_color_conflict",
+                severity="block",
+                parameters=("saturation", *bad_mono_params[:4]),
+                message="Zero Saturation removes chroma before Vibrance or Color Mixer adjustments can have visible effect.",
+                repair_hint="Remove Vibrance/Color Mixer edits for pure B&W (Color Grading remains valid for split-toned monochrome), or raise Saturation above 0.",
+            ))
+
+    for zone in WHEEL_NAMES:
+        hue_path = f"color_grading.{zone}.hue"
+        if hue_path not in touched:
+            continue
+        bw = getattr(baseline.color_grading, zone)
+        cw = getattr(candidate.color_grading, zone)
+        is_neutral_reset = (cw.hue == 0.0 and (bw.saturation > 1e-4 or bw.hue != 0.0))
+        if cw.saturation <= 1e-4 and cw.hue != bw.hue and not is_neutral_reset:
+            conflicts.append(ActionConflict(
+                code="dead_color_wheel_hue",
+                severity="block",
+                parameters=(hue_path, f"color_grading.{zone}.saturation"),
+                message=f"Color Grading {zone} hue ({cw.hue:g}°) has zero effect while {zone} saturation is 0.",
+                repair_hint=f"Set color_grading.{zone}.saturation > 0 (in [0, 1]) alongside hue, or omit the hue change.",
+            ))
+
+    if {"exposure_ev", "highlights", "shadows"} <= touched:
+        hl_delta = float(candidate.highlights - baseline.highlights)
+        sh_delta = float(candidate.shadows - baseline.shadows)
+        if (
+            (exp_delta >= 0.80 and hl_delta <= -0.55 and sh_delta <= -0.45)
+            or (exp_delta <= -0.80 and hl_delta >= 0.55 and sh_delta >= 0.45)
+        ):
+            conflicts.append(ActionConflict(
+                code="tone_slider_opposition",
+                severity="block",
+                parameters=("exposure_ev", "highlights", "shadows"),
+                message=(
+                    f"Exposure ({exp_delta:+.2f} EV) strongly opposes both Highlights ({hl_delta:+.2f}) "
+                    f"and Shadows ({sh_delta:+.2f})."
+                ),
+                repair_hint="Use a smaller Exposure shift instead of lifting/dropping Exposure while pulling both Highlights and Shadows opposite.",
+            ))
+
+    touched_midtones = any(p.startswith("color_grading.midtones.") for p in touched)
+    if "raw_options" in touched and touched_midtones and candidate.raw_options.wb_mode == "custom":
+        wb_int = _analyze_wb_grading_interaction(candidate.color_grading, candidate.raw_options)
+        if wb_int["interaction_kind"] == "conflict":
+            mid_sat = float(wb_int["midtone_saturation"])
+            wb_warm = float(wb_int["wb_warm_log2"])
+            wb_tint = float(wb_int["wb_tint_log2"])
+            dr, dg, db = (float(v) for v in _wheel_delta(candidate.color_grading.midtones))
+            mid_warm = dr - db
+            mid_tint = dr - dg
+            warm_opp = abs(wb_warm) >= 0.30 and abs(mid_warm) >= 0.06 and (wb_warm * mid_warm < 0.0)
+            tint_opp = abs(wb_tint) >= 0.14 and abs(mid_tint) >= 0.04 and (wb_tint * mid_tint < 0.0)
+            is_severe = mid_sat >= 0.55 and ((warm_opp and abs(wb_warm) >= 1.00) or (tint_opp and abs(wb_tint) >= 0.40))
+            conflicts.append(ActionConflict(
+                code="wb_grading_conflict",
+                severity="block" if is_severe else "warn",
+                parameters=("raw_options", "color_grading.midtones"),
+                message=(
+                    "Custom white balance and Color Grading midtones push strongly opposite tints "
+                    f"(midtone sat {mid_sat:.2f}, WB warm {wb_int['wb_warm_log2']:+.2f}, tint {wb_int['wb_tint_log2']:+.2f})."
+                ),
+                repair_hint="Align custom WB gains and Color Grading midtones, or keep creative tinting in shadows/highlights.",
+            ))
+
+    base_by_id = {g.id: g for g in baseline.local_gradients}
+    new_masks = (
+        tuple(g for g in candidate.local_gradients if g.id not in base_by_id)
+        if has_create_mask
+        else ()
+    )
+    for mask in new_masks:
+        if not mask.active:
+            conflicts.append(ActionConflict(
+                code="no_op_mask",
+                severity="block",
+                parameters=("local_gradients",),
+                message=f"Newly created local mask '{mask.name}' has zero exposure, highlights, shadows, and warmth.",
+                repair_hint="Give the new mask a non-zero adjustment (exposure_ev, highlights, shadows, or warmth) or remove it.",
+            ))
+
+    touched_mask_ids = {g.id for g in new_masks} | {
+        g.id for g in candidate.local_gradients if g.id in base_by_id and g != base_by_id[g.id]
+    }
+    if touched_mask_ids:
+        active_masks = [g for g in candidate.local_gradients if g.active]
+        for i in range(len(active_masks)):
+            m1 = active_masks[i]
+            for j in range(i + 1, len(active_masks)):
+                m2 = active_masks[j]
+                if m1.id not in touched_mask_ids and m2.id not in touched_mask_ids:
+                    continue
+                if type(m1) not in (LinearGradient, RadialGradient) or type(m1) is not type(m2):
+                    continue
+                opposing_axes = _opposing_mask_axes(m1, m2)
+                if not opposing_axes:
+                    continue
+                if not _masks_luma_ranges_overlap(m1, m2):
+                    continue
+                if isinstance(m1, RadialGradient) and isinstance(m2, RadialGradient):
+                    if m1.inverted != m2.inverted:
+                        continue
+                    iou = _radial_bbox_iou(m1, m2)
+                    angle_ok = (
+                        _angle_diff_mod180(m1.angle, m2.angle) <= 30.0
+                        or (_radial_near_circular(m1) and _radial_near_circular(m2))
+                    )
+                    overlaps_heavily = iou >= 0.70 and angle_ok
+                else:
+                    overlaps_heavily = _linear_masks_overlap_heavily(m1, m2)
+                if overlaps_heavily:
+                    m1_desc = _format_mask_cancel_values(opposing_axes, first=True)
+                    m2_desc = _format_mask_cancel_values(opposing_axes, first=False)
+                    hint = (
+                        "Combine cancelling masks, align linear endpoints before inverting, "
+                        "or separate regions/luma ranges."
+                    )
+                    conflicts.append(ActionConflict(
+                        code="local_mask_self_cancel",
+                        severity="block",
+                        parameters=("local_gradients",),
+                        message=(
+                            f"Overlapping local masks '{m1.name}' ({m1_desc}) and "
+                            f"'{m2.name}' ({m2_desc}) cancel each other over the same region."
+                        ),
+                        repair_hint=hint,
+                    ))
+
+    return tuple(conflicts)
+
+
+def format_action_conflict_guidance(conflicts: Sequence[ActionConflict]) -> str:
+    """Format concise deduplicated repair guidance (<= 420 chars) for pre-render conflicts."""
+    hints: list[str] = []
+    for conflict in conflicts:
+        if conflict.repair_hint and conflict.repair_hint not in hints:
+            hints.append(conflict.repair_hint)
+    text = " ".join(hints)
+    if len(text) > 420:
+        text = text[:417].rstrip() + "..."
+    return text

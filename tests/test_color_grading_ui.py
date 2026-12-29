@@ -190,12 +190,12 @@ def test_color_grading_drag_single_undo_baseline_return_swatches_and_resets(wind
     cg.reset_zone.click()
     assert len(window.store.undo_stack) == 8
 
-    # FocusOut eventFilter cleanly ends an active slider drag on all 5 Color Grading sliders.
+    # FocusOut cleanly ends an active slider drag on all 5 Color Grading sliders.
     for key, slider in cg.sliders.items():
         window._begin_parameter_gesture("color_grading")
         assert window.store.gesture_active, key
         slider.setSliderDown(True)
-        window.eventFilter(slider, QFocusEvent(QEvent.Type.FocusOut))
+        QApplication.sendEvent(slider, QFocusEvent(QEvent.Type.FocusOut))
         assert not slider.isSliderDown()
         assert not window.store.gesture_active
 

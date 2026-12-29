@@ -7,6 +7,7 @@ from PySide6.QtCore import QEvent, QPointF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import QLabel, QWidget
 
+from .platform_support import native_shortcut_text
 from .state import IDENTITY_CURVE, validate_curve
 
 CURVE_NUDGE_STEP = 0.01
@@ -74,7 +75,7 @@ class CurveEditor(QWidget):
         zh = self._lang == "zh"
         self.setAccessibleName("RGB 共享色调曲线" if zh else "Shared RGB tone curve")
         self.readout.setAccessibleName("RGB 曲线坐标读数" if zh else "RGB curve coordinate readout")
-        self.setToolTip(self._TOOLTIP_ZH if zh else self._TOOLTIP_EN)
+        self.setToolTip(native_shortcut_text(self._TOOLTIP_ZH if zh else self._TOOLTIP_EN))
         self._update_accessible_description()
 
     def _format_readout(self, kind: str, x: float, y: float) -> str:

@@ -37,6 +37,8 @@ def main():
         read=forbidden
     w=MainWindow(settings_store=store,credentials=Vault(),dev_mode=False)
     w.network_pool.start=forbidden
+    w.store.activate(Path("synthetic.ARW"), "formal-layout")
+    w._set_controls(True)
     w.coach_collapse.setChecked(False)
     w.goal.setText('Preserve natural light')
     w.question.setText('How should I lift the hillside?')
@@ -46,6 +48,7 @@ def main():
         for cid in ('gemini','openai'):
             w._choose_coach_provider(w.coach_provider_picker.findData(cid))
             for _ in range(5):app.processEvents()
+            assert w.coach_panel.isVisible() and not w.home.isVisible()
             heights=w.coach_panel.height()
             dialog = w.coach_selection
             for widget in (w.coach_provider_picker,w.coach_model_picker,w.coach_favorite,w.coach_connection_button):

@@ -1,4 +1,5 @@
 """Readable coach feedback; provider text is always escaped before display."""
+from dataclasses import replace
 from html import escape
 import re
 from typing import Any
@@ -9,6 +10,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox,
                               QLabel, QPushButton, QScrollArea, QSizePolicy, QSplitter, QStyle, QStyleOptionButton,
                               QTextBrowser, QVBoxLayout, QWidget, QPlainTextEdit, QMenu, QToolButton)
 
+from .api_coach import ApiError
 from .coach import CoachFeedback, validate_candidate_refinement_context
 from .coach_actions import (
     ACTION_GROUP_LABELS,
@@ -27,13 +29,16 @@ from .coach_actions import (
     steering_header,
     values_after_action,
 )
-from .coach_agent import region_label
-from .budget import SessionBudget
+from .coach_agent import AgentReport, region_label
+from .coach_scoring import candidate_rank_key, find_near_duplicate
+from .budget import BudgetExceeded, SessionBudget
 from .color_mixer import COLOR_KEYS, COLOR_NAMES
 from .color_grading import WHEEL_FIELDS, WHEEL_NAMES
 from .gradients import RadialGradient
-from .i18n import get_language
-from .telemetry import format_run_diagnostics_html, format_run_diagnostics_text, summarize_trace_diagnostics
+from .i18n import (AGENT_FINALIZING, AGENT_REASONING, AGENT_RETRY_WAIT, agent_step_label,
+                   get_language, localize_budget_reason, translate_control_title)
+from .platform_support import ui_font_stack
+from .telemetry import format_run_diagnostics_html, format_run_diagnostics_text, sanitize_trace_value, summarize_trace_diagnostics
 
 
 class QuestionInput(QPlainTextEdit):
@@ -47,7 +52,8 @@ class QuestionInput(QPlainTextEdit):
         self.setTabChangesFocus(True)
         self.setAccessibleName("Question for coach")
         self.textChanged.connect(self._trim)
-        self.blockCountChanged.connect(self._resize_lines)
+        # Wrapped lines in a pasted or suggested question count, too.
+        self.document().documentLayout().documentSizeChanged.connect(self._resize_lines)
         self._resize_lines()
 
     def text(self):
@@ -75,8 +81,10 @@ class QuestionInput(QPlainTextEdit):
         self._trimming = False
 
     def _resize_lines(self, *_):
-        lines = min(4, max(2, self.blockCount()))
-        self.setFixedHeight(self.fontMetrics().lineSpacing()*lines+18)
+        lines = min(4, max(2, self.document().lineCount()))
+        height = self.fontMetrics().lineSpacing() * lines + 24
+        if self.minimumHeight() != height:
+            self.setFixedHeight(height)
 
     def sizeHint(self):
         size = super().sizeHint()
@@ -208,8 +216,6 @@ def _display_mask_summary_segment(stripped: str, zh: bool) -> str | None:
 
 def _display_action_label(label: str, zh: bool = False) -> str:
     """Format one CoachAction label with human-readable parameter names while preserving targets."""
-    from .i18n import translate_control_title
-
     parts: list[str] = []
     for segment in str(label or "").split(" · "):
         stripped = segment.strip()
@@ -256,8 +262,6 @@ def _display_action_item_label(
     gradients=(),
 ) -> tuple[str, str]:
     """Return (compact_display_label, full_tooltip) for one CoachActionItem without raw keys."""
-    from .i18n import translate_control_title
-
     full_tip = _display_action_label(item.label, zh)
     if item.kind == "append_mask" and hasattr(item.target_value, "name"):
         mask = item.target_value
@@ -317,22 +321,6 @@ def _turn_number(name: str) -> str:
     return match.group(1) if match else ""
 
 
-def _friendly_tool_name(name: str, zh: bool) -> str:
-    labels = {
-        "inspect_region_100pct": ("100% crop", "100% 局部查验"),
-        "inspect_raw_headroom": ("RAW headroom", "RAW 高光余量"),
-        "analyze_color_zones": ("color zones", "色彩分区"),
-        "inspect_region_diagnostics": ("region diagnostics", "局部区域诊断"),
-        "detect_scene_lighting_anchors": ("lighting anchors", "光源锚点"),
-        "build_lighting_rig": ("3D lighting rig", "3D 布光配方"),
-        "search_editing_playbook": ("playbook search", "知识库检索"),
-        "inspect_presets_and_snapshots": ("presets & snapshots", "预设与快照目录"),
-        "propose_and_preview_trial": ("sandbox trial", "沙盒试调"),
-    }
-    pair = labels.get(name)
-    return (pair[1] if zh else pair[0]) if pair else str(name)
-
-
 _TRANSPORT_STAGE_LABELS = {
     "connecting": ("Connecting securely (DNS/TCP/TLS)", "正在建立加密连接（DNS/TCP/TLS）"),
     "sending": ("Uploading photo previews & context", "正在上传照片预览与上下文"),
@@ -359,17 +347,17 @@ def format_live_agent_step(
         step = "正在准备照片预览与上下文…" if zh else "Preparing photo previews & context…"
         return step, stage_text
     prefix = f"第 {turn}/{max_turns} 轮 · " if zh else f"Turn {turn}/{max_turns} · "
-    if step_label == "Reasoning and selecting tools":
-        return prefix + ("正在推理并选择工具…" if zh else "Reasoning and selecting tools…"), stage_text
-    if step_label == "Finalizing structured guidance":
-        return prefix + ("正在生成结构化修图建议…" if zh else "Finalizing structured guidance…"), stage_text
+    if step_label in (AGENT_REASONING, AGENT_FINALIZING, AGENT_RETRY_WAIT):
+        return prefix + agent_step_label(step_label, zh) + "…", "" if step_label == AGENT_RETRY_WAIT else stage_text
     if step_label in _TRANSPORT_STAGE_LABELS:
         return stage_text + "…", ""
     if step_label:
-        tool_label = _friendly_tool_name(step_label, zh)
+        tool_label = agent_step_label(step_label, zh)
         detail = active_detail
         if step_label == "propose_and_preview_trial" and active_detail:
             mapped = [CONTROL_NAMES.get(p.strip(), p.strip()) for p in active_detail.split(",") if p.strip()]
+            if zh:
+                mapped = [translate_control_title(name, "zh") for name in mapped]
             detail = ", ".join(mapped)
         if zh:
             msg = prefix + f"正在执行{tool_label}" + (f"（{detail}）" if detail else "") + "…"
@@ -379,6 +367,251 @@ def format_live_agent_step(
             hint = "Executing local diagnostic tool & checks…"
         return msg, hint
     return prefix + ("处理中…" if zh else "Working…"), stage_text
+
+
+_ABORT_CODE_LABELS = {
+    "budget_exhausted": ("session budget limit reached", "已达会话预算上限"),
+    "rate_limit": ("provider rate limit", "服务商触发限流"),
+    "timeout": ("request timed out", "请求超时"),
+    "unavailable": ("provider unavailable", "服务商暂不可用"),
+    "invalid_response": ("incomplete or invalid response", "返回结构不完整或无效"),
+    "output_limit": ("output-token limit reached", "达到输出 Token 上限"),
+    "http_error": ("provider HTTP error", "服务商返回 HTTP 错误"),
+    "authentication": ("authentication failed", "身份验证失败"),
+    "connection": ("connection failed", "连接失败"),
+    "local_connection": ("local Ollama unreachable", "无法连接本机 Ollama"),
+    "configuration": ("configuration error", "配置错误"),
+    "busy": ("previous connection still closing", "上一连接仍在关闭中"),
+}
+
+
+def _extract_abort_info(
+    feedback: CoachFeedback | None,
+    *,
+    forbidden_literals: tuple[str, ...] = (),
+) -> tuple[str, str] | None:
+    """Return (abort_span_name, sanitized_reason) for the latest abort span on feedback, if any."""
+    if feedback is None:
+        return None
+    for span in reversed(tuple(getattr(feedback, "agent_trace", ()) or ())):
+        if str(getattr(span, "node", "") or "") == "abort":
+            name = str(getattr(span, "name", "") or "abort")
+            detail = getattr(span, "detail", {}) or {}
+            raw_reason = str(detail.get("reason") or "") if isinstance(detail, dict) else ""
+            safe_reason = str(sanitize_trace_value(raw_reason, forbidden_literals=forbidden_literals)) if raw_reason else ""
+            return name, safe_reason.strip()
+    return None
+
+
+def _format_abort_span_label(name: str, zh: bool) -> str:
+    cleaned = str(name or "").strip()
+    if cleaned == "budget_exhausted":
+        return "已达会话预算上限" if zh else "session budget limit reached"
+    match_turn = re.match(r"^turn_(\d+)_([a-z_]+)$", cleaned)
+    if match_turn:
+        t_num, code = match_turn.group(1), match_turn.group(2)
+        pair = _ABORT_CODE_LABELS.get(code)
+        code_txt = (pair[1] if zh else pair[0]) if pair is not None else code.replace("_", " ")
+        return f"第 {t_num} 轮{code_txt}" if zh else f"Turn {t_num} {code_txt}"
+    pair = _ABORT_CODE_LABELS.get(cleaned)
+    if pair is not None:
+        return pair[1] if zh else pair[0]
+    return cleaned.replace("_", " ") or ("提前中止" if zh else "stopped early")
+
+
+def format_abort_reason_text(
+    abort_name: str,
+    raw_reason: str,
+    *,
+    zh: bool = False,
+    forbidden_literals: tuple[str, ...] = (),
+) -> str:
+    """Format a sanitized, bilingual explanation for an abort span."""
+    safe_reason = str(sanitize_trace_value(raw_reason, forbidden_literals=forbidden_literals)).strip() if raw_reason else ""
+    if abort_name == "budget_exhausted" and safe_reason:
+        return localize_budget_reason(safe_reason, zh=zh)
+    if zh and abort_name and abort_name != "budget_exhausted":
+        localized_code = _format_abort_span_label(abort_name, True)
+        if abort_name in _ABORT_CODE_LABELS or re.match(r"^turn_\d+_[a-z_]+$", abort_name):
+            return localized_code
+    if safe_reason:
+        return localize_budget_reason(safe_reason, zh=zh)
+    return _format_abort_span_label(abort_name, zh)
+
+
+def build_budget_shortfall_notice(
+    reason: str,
+    *,
+    cancelled: bool = False,
+    is_local: bool = False,
+    is_text_probe: bool = False,
+    show_diagnostics_link: bool = True,
+    forbidden_literals: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """Build a structured bilingual notice for pre-send session budget blocks or shortfall cancellations."""
+    safe_raw = str(sanitize_trace_value(str(reason or ""), forbidden_literals=forbidden_literals)).strip()
+    detail_en = localize_budget_reason(safe_raw, zh=False) or "Session budget limit reached."
+    detail_zh = localize_budget_reason(safe_raw, zh=True) or "已达当前会话预算上限。"
+    if cancelled:
+        title_en = "Request cancelled · Session budget insufficient"
+        title_zh = "已取消发送 · 会话预算不足"
+        summary_en = "Cancelled · Session budget insufficient"
+        summary_zh = "已取消 · 会话预算不足"
+        footer_en = "No API attempt was made. Editing remains available."
+        footer_zh = "未发起任何 API 请求，可继续编辑照片。"
+        kind = "cancelled"
+    else:
+        title_en = "Local request limit reached" if is_local else "Session budget limit reached"
+        title_zh = "已达本机请求次数上限" if is_local else "已达当前会话预算上限"
+        summary_en = "Local limit reached · Adjust settings" if is_local else "Session budget reached · Adjust budget"
+        summary_zh = "本机请求已达上限 · 请调整设置" if is_local else "会话预算已满 · 请调整预算"
+        footer_en = (
+            "No request was sent. Raise the limit in Local AI or continue editing."
+            if is_local
+            else "No request was sent. Raise your session budget or continue editing."
+        )
+        footer_zh = (
+            "未发送请求，可在本地模型设置中调整上限，或继续编辑照片。"
+            if is_local
+            else "未发送请求，可在连接设置中提高会话预算，或继续编辑照片。"
+        )
+        kind = "budget"
+    return {
+        "kind": kind,
+        "title_en": title_en,
+        "title_zh": title_zh,
+        "detail_en": detail_en,
+        "detail_zh": detail_zh,
+        "footer_en": footer_en,
+        "footer_zh": footer_zh,
+        "summary_en": summary_en,
+        "summary_zh": summary_zh,
+        "show_diagnostics_link": bool(show_diagnostics_link and not is_text_probe),
+        "show_budget_link": True,
+        "budget_action_kind": "local_ai" if is_local else "budget",
+    }
+
+
+def build_single_photo_error_notice(
+    error: BaseException | None,
+    *,
+    protocol: str = "",
+    is_text_probe: bool = False,
+    forbidden_literals: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """Build a sanitized, bilingual structured notice for single-photo Coach failures and budget aborts."""
+    from .coach_ui import format_ui_error
+
+    is_local = protocol == "ollama"
+    budget_exc: BudgetExceeded | None = None
+    if isinstance(error, BudgetExceeded):
+        budget_exc = error
+    elif isinstance(error, ApiError) and error.code == "rate_limit" and isinstance(error.__cause__, BudgetExceeded):
+        budget_exc = error.__cause__
+
+    show_diag = not is_text_probe
+    show_budget = False
+    budget_kind = "local_ai" if is_local else "budget"
+    kind = "error"
+
+    if budget_exc is not None:
+        safe_raw = str(sanitize_trace_value(str(budget_exc), forbidden_literals=forbidden_literals)).strip()
+        detail_en = localize_budget_reason(safe_raw, zh=False) or "Session budget limit reached."
+        detail_zh = localize_budget_reason(safe_raw, zh=True) or "已达当前会话预算上限。"
+        title_en = "Local request limit reached" if is_local else "Stopped early · Session budget reached"
+        title_zh = "已达本机请求上限" if is_local else "提前中止 · 会话预算已满"
+        summary_en = "Budget limit reached · See diagnostics"
+        summary_zh = "预算已满 · 可查看诊断"
+        kind = "budget"
+        show_budget = True
+    elif isinstance(error, ApiError):
+        detail_zh = str(sanitize_trace_value(format_ui_error(error, zh=True), forbidden_literals=forbidden_literals)).strip()
+        if is_local:
+            title_en = "Local analysis failed"
+            title_zh = "本地模型分析失败"
+            summary_en = "Local analysis failed · See diagnostics"
+            summary_zh = "本地分析失败 · 可查看诊断"
+            detail_en = "Local analysis failed. Open Local AI to check the engine, model verification and request limit. " + str(error)
+            detail_zh = "本地分析失败。请打开本地模型检查引擎、模型校验与请求上限。" + detail_zh
+            show_budget = True
+            budget_kind = "local_ai"
+        elif error.code == "authentication":
+            title_en = "Authentication failed"
+            title_zh = "身份验证失败"
+            summary_en = "Authentication failed · Check connection"
+            summary_zh = "身份验证失败 · 请检查连接"
+            detail_en = "Authentication failed. Check your API key and permissions in Connection settings."
+            show_budget = True
+            budget_kind = "connection"
+        elif error.code == "rate_limit":
+            title_en = "Provider rate limit reached"
+            title_zh = "服务商触发限流"
+            summary_en = "Rate limit reached · Try later"
+            summary_zh = "服务商限流 · 请稍后重试"
+            detail_en = "Rate limit reached. Please wait a moment before sending another request."
+        elif error.code == "timeout":
+            title_en = "Request timed out"
+            title_zh = "请求超时"
+            summary_en = "Request timed out · See diagnostics"
+            summary_zh = "请求超时 · 可查看诊断"
+            if error.transport_stage:
+                detail_en = str(error)
+            else:
+                limit = f" ({error.timeout_seconds:g}s)" if error.timeout_seconds is not None else ""
+                detail_en = f"Request timed out{limit}. Check your internet connection or increase timeout in Connection settings."
+            show_budget = True
+            budget_kind = "connection"
+        elif error.http_status == 503 or error.code == "unavailable":
+            status = f"HTTP {error.http_status}: " if error.http_status else ""
+            title_en = "Provider temporarily unavailable"
+            title_zh = "服务商暂不可用"
+            summary_en = "Provider unavailable · Try later"
+            summary_zh = "服务商暂不可用 · 请稍后重试"
+            detail_en = f"{status}Provider service is temporarily unavailable. Your connection settings are unchanged. Try again later."
+        elif error.code in ("output_limit", "invalid_response"):
+            kind = "aborted"
+            title_en = "Stopped early · Incomplete response"
+            title_zh = "提前中止 · 回复不完整"
+            summary_en = "Stopped early · Incomplete response"
+            summary_zh = "提前中止 · 回复不完整"
+            detail_en = str(error)
+        else:
+            title_en = "Analysis unavailable"
+            title_zh = "分析未完成"
+            summary_en = "Analysis unavailable · See diagnostics"
+            summary_zh = "分析未完成 · 可查看诊断"
+            detail_en = str(error)
+        detail_en = str(sanitize_trace_value(detail_en, forbidden_literals=forbidden_literals)).strip()
+    else:
+        # Never expose arbitrary provider/transport exception strings.
+        title_en = "Analysis failed"
+        title_zh = "分析失败"
+        summary_en = "Analysis unavailable · See diagnostics"
+        summary_zh = "分析未完成 · 可查看诊断"
+        detail_en = "Analysis failed or returned invalid feedback."
+        detail_zh = "分析失败或返回了无效反馈。"
+
+    footer_en = "Editing remains available."
+    footer_zh = "可继续编辑照片。"
+    if is_text_probe:
+        detail_en = "Text-only test failed. " + detail_en + " No photo or edit data was sent."
+        detail_zh = "纯文本测试失败。" + detail_zh + " 未发送照片或编辑数据。"
+        show_diag = False
+
+    return {
+        "kind": kind,
+        "title_en": title_en,
+        "title_zh": title_zh,
+        "detail_en": detail_en,
+        "detail_zh": detail_zh,
+        "footer_en": footer_en,
+        "footer_zh": footer_zh,
+        "summary_en": summary_en,
+        "summary_zh": summary_zh,
+        "show_diagnostics_link": show_diag,
+        "show_budget_link": show_budget,
+        "budget_action_kind": budget_kind,
+    }
 
 
 def format_agent_step_line(span, zh: bool = False, *, include_duration: bool = True) -> str:
@@ -411,7 +644,7 @@ def format_agent_step_line(span, zh: bool = False, *, include_duration: bool = T
         prefix = (f"第 {t_num} 轮 · " if t_num else "") if zh else (f"Turn {t_num} · " if t_num else "")
         calls = detail.get("calls")
         if isinstance(calls, (list, tuple)) and calls:
-            joined = ", ".join(_friendly_tool_name(str(c), zh) for c in calls)
+            joined = ", ".join(agent_step_label(str(c), zh) for c in calls)
             text = prefix + (f"规划调用工具：{joined}" if zh else f"Planned tools: {joined}")
         elif name.endswith("_final"):
             text = prefix + ("生成结构化修图建议" if zh else "Synthesized structured coaching guidance")
@@ -475,7 +708,9 @@ def format_agent_step_line(span, zh: bool = False, *, include_duration: bool = T
                 text = f"Rendered sandbox trial preview ({joined})" if joined else "Rendered sandbox trial preview"
         if status != "ok" and detail.get("error"):
             err = str(detail["error"])
-            if name == "propose_and_preview_trial" and err in ("invalid_arguments", "invalid_proposal"):
+            if name == "propose_and_preview_trial" and err == "action_conflict":
+                text = "试调渲染前拦截（参数冲突）" if zh else "Trial blocked before rendering (conflicting actions)"
+            elif name == "propose_and_preview_trial" and err in ("invalid_arguments", "invalid_proposal"):
                 text = "试调参数未通过校验" if zh else "Trial rejected before rendering"
             validation = " · ".join(str(detail[key]) for key in ("validation_field", "validation_reason") if detail.get(key))
             text += f" [{err} · {validation}]" if validation else f" [{err}]"
@@ -485,7 +720,11 @@ def format_agent_step_line(span, zh: bool = False, *, include_duration: bool = T
         if name == "backtrack_to_best":
             from_idx = detail.get("from_trial_index")
             to_idx = detail.get("to_trial_index")
-            if zh:
+            if detail.get("reason") == "final_steering_drift":
+                text = f"按微调要求回溯至第 {to_idx} 次试调" if zh else f"Restored Trial #{to_idx} to match your request"
+            elif detail.get("reason") == "final_trajectory_drift":
+                text = f"回溯至第 {to_idx} 次试调以避免过度调整或风格偏移" if zh else f"Restored Trial #{to_idx} to avoid edit or style drift"
+            elif zh:
                 text = (
                     f"自动从第 {from_idx} 次试调回溯至更稳健的第 {to_idx} 次试调"
                     if from_idx is not None and to_idx is not None
@@ -496,6 +735,20 @@ def format_agent_step_line(span, zh: bool = False, *, include_duration: bool = T
                     f"Auto-backtracked from Trial #{from_idx} to stronger Trial #{to_idx}"
                     if from_idx is not None and to_idx is not None
                     else f"Selected stronger Trial #{to_idx}"
+                )
+        elif name == "reedit_converged":
+            best_idx = detail.get("best_trial_index")
+            if zh:
+                text = (
+                    f"参数微调已收敛 · 输出最优第 {best_idx} 次试调"
+                    if best_idx is not None
+                    else "参数微调已收敛 · 输出最优试调"
+                )
+            else:
+                text = (
+                    f"Re-edit converged · Finalizing best verified Trial #{best_idx}"
+                    if best_idx is not None
+                    else "Re-edit converged · Finalizing best verified trial"
                 )
         elif name == "oscillation_detected":
             best_idx = detail.get("best_trial_index")
@@ -522,24 +775,32 @@ def format_agent_step_line(span, zh: bool = False, *, include_duration: bool = T
     elif node == "finalize":
         text = "完成建议核验并输出" if zh else "Finalized verified coaching advice"
     elif node == "abort":
-        text = f"提前结束当前轮次 ({name})" if zh else f"Stopped early ({name})"
+        reason_label = _format_abort_span_label(name, zh)
+        text = f"提前中止（{reason_label}）" if zh else f"Stopped early ({reason_label})"
 
     if include_duration and duration_ms > 0:
         return f"{text} · {_format_duration(duration_ms)}"
     return text
 
 
+_TRACE_DISCLOSURE_COLLAPSED = "►"
+_TRACE_DISCLOSURE_EXPANDED = "▼"
+_TRACE_ICON_OK = "●"
+_TRACE_ICON_BLOCKED = "◆"
+_TRACE_ICON_ERROR = "!"
+_TRACE_ICON_FONT = f"font-family:{ui_font_stack()};"
+
+
 def _span_icon_and_color(status: str) -> tuple[str, str]:
     if status == "ok":
-        return "✓", "#8fd19e"
+        return _TRACE_ICON_OK, "#8fd19e"
     if status == "blocked":
-        return "↻", "#f1c58c"
-    return "!", "#f08b8b"
+        return _TRACE_ICON_BLOCKED, "#f1c58c"
+    return _TRACE_ICON_ERROR, "#f08b8b"
 
 
 def _render_trace_tree_html(spans, zh: bool, *, active_step_line: str = "", stage_hint: str = "") -> str:
     rows: list[str] = []
-    icon_font = "font-family:'Segoe UI Symbol','Segoe UI','Microsoft YaHei';"
     for span in spans or ():
         icon, color = _span_icon_and_color(str(getattr(span, "status", "ok") or "ok"))
         body = format_agent_step_line(span, zh, include_duration=False)
@@ -547,15 +808,19 @@ def _render_trace_tree_html(spans, zh: bool, *, active_step_line: str = "", stag
         dur_html = f' <span style="color:#8a8a8a;">· {_text(_format_duration(duration_ms))}</span>' if duration_ms > 0 else ""
         node = str(getattr(span, "node", "") or "")
         indent = "14px" if node in ("tool_call", "trial_render", "reflect") else "0px"
+        if icon in (_TRACE_ICON_OK, _TRACE_ICON_BLOCKED):
+            icon_html = f'<span style="{_TRACE_ICON_FONT} color:{color}; font-size:10px;">{_text(icon)}</span> '
+        else:
+            icon_html = f'<span style="{_TRACE_ICON_FONT} color:{color}; font-size:11px; font-weight:bold;">{_text(icon)}&nbsp;</span> '
         rows.append(
             f'<p style="margin:1px 0 2px {indent}; color:#cccccc; font-size:12px;">'
-            f'<span style="{icon_font} color:{color}; font-weight:bold;">{_text(icon)}</span> '
+            f'{icon_html}'
             f'{_text(body)}{dur_html}</p>'
         )
     if active_step_line:
         rows.append(
             f'<p style="margin:2px 0 1px 0px; color:#9fc6ff; font-size:12px;">'
-            f'<span style="{icon_font} font-weight:bold;">▸</span> {_text(active_step_line)}</p>'
+            f'<span style="{_TRACE_ICON_FONT} font-size:11px;">{_TRACE_DISCLOSURE_COLLAPSED}</span> {_text(active_step_line)}</p>'
         )
     if stage_hint:
         rows.append(
@@ -587,7 +852,7 @@ def agent_trace_summary(trace, zh: bool = False) -> str:
     ]
     unique_tools: list[str] = []
     for name in raw_tools:
-        friendly = _friendly_tool_name(name, zh)
+        friendly = agent_step_label(name, zh)
         if friendly not in unique_tools:
             unique_tools.append(friendly)
     reflect_statuses = [
@@ -607,6 +872,17 @@ def agent_trace_summary(trace, zh: bool = False) -> str:
             reflect_label = "试调自检：通过" if zh else "Trial self-check: passed"
         else:
             reflect_label = "试调自检：需复核" if zh else "Trial self-check: needs review"
+    abort_names = [
+        str(getattr(s, "name", "") or "")
+        for s in spans
+        if getattr(s, "node", "") == "abort"
+    ]
+    abort_label = ""
+    if abort_names:
+        if abort_names[-1] == "budget_exhausted":
+            abort_label = "预算已满提前结束" if zh else "budget limit"
+        else:
+            abort_label = "提前中止" if zh else "stopped early"
     if zh:
         parts = ["智能体 v2"]
         if turns:
@@ -617,6 +893,8 @@ def agent_trace_summary(trace, zh: bool = False) -> str:
             parts.append("0 次工具")
         if reflect_label:
             parts.append(reflect_label)
+        if abort_label:
+            parts.append(abort_label)
         return " · ".join(parts)
     parts = ["Agent v2"]
     if turns:
@@ -628,6 +906,8 @@ def agent_trace_summary(trace, zh: bool = False) -> str:
         parts.append("0 tools")
     if reflect_label:
         parts.append(reflect_label)
+    if abort_label:
+        parts.append(abort_label)
     return " · ".join(parts)
 
 
@@ -862,8 +1142,9 @@ def related_control(next_step: str, gradients=()) -> str | None:
 
 class ElidedLabel(QLabel):
     """A one-line filename or coach summary with full text in its tooltip."""
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, mode=Qt.TextElideMode.ElideRight):
         super().__init__(parent)
+        self._elide_mode = mode
         self._full_text = ""
         self.setTextFormat(Qt.TextFormat.PlainText)
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
@@ -875,7 +1156,7 @@ class ElidedLabel(QLabel):
         self._fit()
 
     def _fit(self):
-        super().setText(self.fontMetrics().elidedText(self._full_text, Qt.TextElideMode.ElideRight, max(0, self.width())))
+        super().setText(self.fontMetrics().elidedText(self._full_text, self._elide_mode, max(0, self.width())))
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -931,15 +1212,20 @@ class _TrialDialog(QDialog):
 class CoachOutput(QTextBrowser):
     """Question-bound answers, practical steps and optional supporting observations."""
     feedbackAvailable = Signal(bool)
+    promptRequested = Signal(int)
     summaryChanged = Signal(str)
     locateRequested = Signal(str)
     applyRequested = Signal(int)
+    diagnosticsRequested = Signal()
+    budgetSettingsRequested = Signal()
     contentChanged = Signal()
 
     def __init__(self, parent=None, *, reading=False):
         super().__init__(parent)
         self._feedback = None
         self._notice_kind = "info"
+        self._diagnostic_notice: dict[str, Any] | None = None
+        self._budget_action_kind = "budget"
         self._question_draft = None
         self._superseded_question = False
         self._superseded_coach = False
@@ -958,16 +1244,18 @@ class CoachOutput(QTextBrowser):
         self.setOpenExternalLinks(False)
         self.anchorClicked.connect(self._follow_link)
         self.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
-        self.document().setDocumentMargin(18 if reading else 6)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.document().setDocumentMargin(18 if reading else 9)
         self.setMinimumHeight(110)
         self.setStyleSheet(
-            "QTextBrowser { background:#252525; color:#f2f2f2; border:1px solid #454545; border-radius:4px; }"
+            "QTextBrowser { background:#181c22; color:#edf1f6; border:1px solid #333e4c; border-radius:7px; }"
             "QTextBrowser:focus { border-color:#79afff; }"
         )
         self.setAccessibleName("Photo coach response")
 
-    def setPlainText(self, text, *, kind="info"):
+    def _reset_response(self, kind):
         self._notice_kind = kind
+        self._diagnostic_notice = None
         self._feedback = None
         self._actions = ()
         self._applied_subset_action = None
@@ -975,10 +1263,142 @@ class CoachOutput(QTextBrowser):
         self.reference_revision = None
         self.evidence_expanded = False
         self.trace_expanded = False
+
+    def setPlainText(self, text, *, kind="info"):
+        self._reset_response(kind)
         super().setPlainText(text)
         self.feedbackAvailable.emit(False)
         self.summaryChanged.emit(text.splitlines()[0] if text else "Coach ready")
         self.contentChanged.emit()
+
+    @property
+    def showing_prompts(self):
+        return self._notice_kind in ("photo_ready", "project_ready")
+
+    def show_ready(self, *, project=False):
+        """Static local prompts. Choosing a question only edits the draft."""
+        self._reset_response("project_ready" if project else "photo_ready")
+        self._render_ready()
+        self.feedbackAvailable.emit(False)
+
+    def _render_ready(self):
+        zh = self._lang == "zh"
+        title = "照片已就绪" if zh else "Photo ready"
+        if self._notice_kind == "project_ready":
+            title = "工程已恢复" if zh else "Project ready"
+        heading = "想先看看哪里？" if zh else "Where would you like to start?"
+        prompts = (
+            ("下一步调什么？", "What should I adjust next?"),
+            ("怎么用曲线改善明暗？", "How can I use the tone curve?"),
+            ("哪些地方适合局部补光？", "Where could I improve the light?"),
+        )
+        links = "".join(
+            f'<p style="margin:12px 0;"><a href="photocoach:prompt/{i}">'
+            f'{cn if zh else en}&nbsp; →</a></p>' for i, (cn, en) in enumerate(prompts)
+        )
+        hint = "点选问题可填入草稿，确认后再分析。" if zh else "Choose a question to fill in a draft. You can edit it before asking."
+        self.setHtml(
+            '<style>p {margin:0; color:#edf1f6;} a {color:#abd0ff; text-decoration:none;}</style>'
+            f'<p style="color:#b1bed0;">{title}</p>'
+            f'<p style="font-size:17px; margin:9px 0 17px;"><b>{heading}</b></p>'
+            f'{links}<p style="margin-top:18px; color:#afbccd;">{hint}</p>'
+        )
+        self.summaryChanged.emit(title)
+        self.contentChanged.emit()
+
+    def show_diagnostic_notice(
+        self,
+        *,
+        kind: str = "error",
+        title_en: str = "",
+        title_zh: str = "",
+        detail_en: str = "",
+        detail_zh: str = "",
+        footer_en: str = "",
+        footer_zh: str = "",
+        summary_en: str = "",
+        summary_zh: str = "",
+        show_diagnostics_link: bool = False,
+        show_budget_link: bool = False,
+        budget_action_kind: str = "budget",
+    ) -> None:
+        """Display a sanitized, darkroom-styled bilingual notice with optional inline diagnostic/budget links."""
+        self._notice_kind = str(kind or "error")
+        self._diagnostic_notice = {
+            "kind": self._notice_kind,
+            "title_en": str(title_en or ""),
+            "title_zh": str(title_zh or title_en or ""),
+            "detail_en": str(detail_en or ""),
+            "detail_zh": str(detail_zh or detail_en or ""),
+            "footer_en": str(footer_en or ""),
+            "footer_zh": str(footer_zh or footer_en or ""),
+            "summary_en": str(summary_en or title_en or "Analysis unavailable"),
+            "summary_zh": str(summary_zh or title_zh or summary_en or "分析未完成"),
+            "show_diagnostics_link": bool(show_diagnostics_link),
+            "show_budget_link": bool(show_budget_link),
+            "budget_action_kind": str(budget_action_kind or "budget"),
+        }
+        self._feedback = None
+        self._actions = ()
+        self._applied_subset_action = None
+        self._applied_subset_counts = None
+        self.reference_revision = None
+        self.evidence_expanded = False
+        self.trace_expanded = False
+        self._render_diagnostic_notice()
+        self.verticalScrollBar().setValue(0)
+        self.feedbackAvailable.emit(False)
+        zh = self._lang == "zh"
+        self.summaryChanged.emit(self._diagnostic_notice["summary_zh" if zh else "summary_en"])
+        self.contentChanged.emit()
+
+    def _render_diagnostic_notice(self) -> None:
+        notice = self._diagnostic_notice
+        if notice is None:
+            return
+        zh = self._lang == "zh"
+        kind = notice["kind"]
+        if kind in ("budget", "cancelled"):
+            accent = "#e0a64b"
+            title_color = "#ffdf9e"
+        elif kind in ("error", "aborted"):
+            accent = "#d46a6a"
+            title_color = "#f6b0ab"
+        else:
+            accent = "#79afff"
+            title_color = "#b8d8ff"
+        title = notice["title_zh" if zh else "title_en"]
+        detail = notice["detail_zh" if zh else "detail_en"]
+        footer = notice["footer_zh" if zh else "footer_en"]
+        rows: list[str] = []
+        if title:
+            rows.append(f'<p style="margin:2px 0 4px; color:{title_color}; font-size:13px;"><b>{_text(title)}</b></p>')
+        if detail:
+            rows.append(f'<p style="margin:2px 0 4px; color:#f2f2f2;">{_text(detail)}</p>')
+        links: list[str] = []
+        if notice.get("show_diagnostics_link"):
+            links.append(
+                f'<a href="photocoach:diagnostics">{"查看运行诊断…" if zh else "View run diagnostics…"}</a>'
+            )
+        if notice.get("show_budget_link"):
+            bkind = notice.get("budget_action_kind", "budget")
+            if bkind == "local_ai":
+                blabel = "打开本地模型设置…" if zh else "Open Local AI…"
+            elif bkind == "connection":
+                blabel = "打开连接设置…" if zh else "Open connection settings…"
+            else:
+                blabel = "调整会话预算…" if zh else "Adjust budget…"
+            links.append(f'<a href="photocoach:budget">{_text(blabel)}</a>')
+        if links:
+            rows.append(f'<p style="margin:4px 0 4px;">{" &nbsp;·&nbsp; ".join(links)}</p>')
+        if footer:
+            rows.append(f'<p style="margin:2px 0 2px; color:#b8bec6; font-size:12px;">{_text(footer)}</p>')
+        self.setHtml(
+            '<style>body, p { color:#f2f2f2; margin:2px 0 4px; } a { color:#a8d1ff; text-decoration:none; }</style>'
+            '<table border="0" cellspacing="0" cellpadding="0" style="margin:2px 0 4px 2px;">'
+            f'<tr><td width="3" bgcolor="{accent}"></td>'
+            f'<td style="padding-left:9px;">{"".join(rows)}</td></tr></table>'
+        )
 
     def show_live_progress(
         self,
@@ -992,6 +1412,7 @@ class CoachOutput(QTextBrowser):
     ) -> None:
         """Render the live step-by-step Coach execution tree while running."""
         self._notice_kind = "info"
+        self._diagnostic_notice = None
         self._feedback = None
         self._actions = ()
         self._applied_subset_action = None
@@ -1020,6 +1441,7 @@ class CoachOutput(QTextBrowser):
 
     def show_feedback(self, feedback: CoachFeedback):
         self._notice_kind = "info"
+        self._diagnostic_notice = None
         self._feedback = feedback
         self._superseded_question = False
         self._superseded_coach = False
@@ -1077,7 +1499,24 @@ class CoachOutput(QTextBrowser):
 
     def set_language(self, lang: str) -> None:
         self._lang = lang
-        if self._feedback is not None:
+        if self.showing_prompts:
+            self._render_ready()
+        elif self._feedback is not None:
+            position = self.verticalScrollBar().value()
+            self._render_feedback()
+            self.verticalScrollBar().setValue(position)
+        elif self._diagnostic_notice is not None:
+            position = self.verticalScrollBar().value()
+            self._render_diagnostic_notice()
+            self.verticalScrollBar().setValue(position)
+            self.contentChanged.emit()
+
+    def set_budget_action_kind(self, kind: str) -> None:
+        new_kind = str(kind or "budget")
+        if new_kind == self._budget_action_kind:
+            return
+        self._budget_action_kind = new_kind
+        if self._feedback is not None and _extract_abort_info(self._feedback) is not None:
             position = self.verticalScrollBar().value()
             self._render_feedback()
             self.verticalScrollBar().setValue(position)
@@ -1116,7 +1555,13 @@ class CoachOutput(QTextBrowser):
     def _follow_link(self, link):
         # Provider text is escaped. Only our disclosure and navigation links work.
         target = link.toString()
-        if target == "photocoach:evidence" and self._feedback is not None:
+        if self.showing_prompts and target in ("photocoach:prompt/0", "photocoach:prompt/1", "photocoach:prompt/2"):
+            self.promptRequested.emit(int(target[-1]))
+        elif target == "photocoach:diagnostics":
+            self.diagnosticsRequested.emit()
+        elif target == "photocoach:budget":
+            self.budgetSettingsRequested.emit()
+        elif target == "photocoach:evidence" and self._feedback is not None:
             position = self.verticalScrollBar().value()
             self.evidence_expanded = not self.evidence_expanded
             self._render_feedback()
@@ -1150,14 +1595,22 @@ class CoachOutput(QTextBrowser):
         if prior_line:
             lines.append(prior_line)
         lines.extend([f"Question sent: {feedback.question}" if feedback.question else "Current edit review · No question was sent."])
-        for heading, value in (("ANSWER", feedback.answer), ("NEXT STEP", feedback.next_step_or_stop),
+        if feedback.action_notice:
+            lines.append(feedback.action_notice)
+        step_heading = "ORIGINAL SUGGESTION (REFERENCE ONLY)" if feedback.action_notice else "NEXT STEP"
+        for heading, value in (("ANSWER", feedback.answer), (step_heading, feedback.next_step_or_stop),
                                ("WATCH / STOP", feedback.observe_and_stop_when),
                                ("WHY THIS HELPS", feedback.reason), ("WHAT CHANGED", feedback.main_change)):
             if value:
                 lines.extend(["", heading, _display_text(value)])
         lines.extend(_display_action_label(action.label, self._lang == "zh") for action in self._actions)
-        if feedback.action_notice:
-            lines.append(feedback.action_notice)
+        abort_info = _extract_abort_info(feedback)
+        if abort_info is not None:
+            abort_name, abort_reason = abort_info
+            zh = self._lang == "zh"
+            reason_txt = format_abort_reason_text(abort_name, abort_reason, zh=zh)
+            prefix = "提前中止：" if zh else "Stopped early: "
+            lines.append(f"{prefix}{reason_txt}")
         lines.extend(["", *(_display_text(item) for item in feedback.evidence)])
         if feedback.agent_plan:
             plan = feedback.agent_plan
@@ -1197,22 +1650,54 @@ class CoachOutput(QTextBrowser):
             warning = label("Edit or question changed. Analyze again before applying suggestions.",
                             "编辑或提问已变化，请重新分析后再应用建议。")
         notice = f'<p style="color:#f1c58c;">{warning}</p>' if warning else ""
+        step_heading = label("Suggestion", "调整建议")
+        if feedback.action_notice:
+            notice += f'<p style="color:#f1c58c;">{_text(feedback.action_notice)}</p>'
+            step_heading = label("Original suggestion · reference only", "原建议 · 仅供参考")
+        abort_banner = ""
+        abort_info = _extract_abort_info(feedback)
+        if abort_info is not None:
+            abort_name, abort_reason = abort_info
+            abort_txt = format_abort_reason_text(abort_name, abort_reason, zh=zh)
+            abort_title = (
+                label("Stopped early · Session budget reached", "提前中止 · 会话预算已满")
+                if abort_name == "budget_exhausted"
+                else label("Stopped early · Partial verified run", "提前中止 · 已保留可核验结果")
+            )
+            abort_links = [
+                f'<a href="photocoach:diagnostics">{label("View run diagnostics…", "查看运行诊断…")}</a>'
+            ]
+            if abort_name == "budget_exhausted":
+                if self._budget_action_kind == "local_ai":
+                    blabel = label("Open Local AI…", "打开本地模型设置…")
+                else:
+                    blabel = label("Adjust budget…", "调整会话预算…")
+                abort_links.append(f'<a href="photocoach:budget">{_text(blabel)}</a>')
+            abort_banner = (
+                '<table border="0" cellspacing="0" cellpadding="0" style="margin:3px 0 6px 2px;">'
+                '<tr><td width="3" bgcolor="#e0a64b"></td>'
+                '<td style="padding-left:9px;">'
+                f'<p style="margin:1px 0 2px; color:#ffdf9e; font-size:12px;"><b>{_text(abort_title)}</b></p>'
+                f'<p style="margin:1px 0 2px; color:#f2f2f2; font-size:12px;">{_text(abort_txt)}</p>'
+                f'<p style="margin:2px 0 1px; font-size:12px;">{" &nbsp;·&nbsp; ".join(abort_links)}</p>'
+                '</td></tr></table>'
+            )
         follow_up_banner, prior_line = _format_follow_up_banner(getattr(feedback, "follow_up_context", None), zh)
         follow_up_html = (
             f'<p style="color:#9fc6ff; font-size:12px;"><b>{_text(follow_up_banner)}</b></p>'
             if follow_up_banner else ""
         )
-        question = (f'<p style="color:#cfd4da;">{_text(feedback.question)}</p>'
+        question = (f'<p style="margin-bottom:3px; color:#a9bad0; font-size:12px;"><b>{label("You", "你的问题")}</b></p>'
+                    f'<p style="color:#d5deea; margin-bottom:12px;">{_text(feedback.question)}</p>'
                     if feedback.question and (self._reading or not feedback.agent_plan) else "")
-        answer = (f'<a name="answer"></a><p style="font-size:14px;">{_body(feedback.answer)}</p>'
+        answer = (f'<a name="answer"></a><p style="color:#b6d6ff; margin-bottom:3px;"><b>{label("Coach", "教练回复")}</b></p>'
+                  f'<p style="font-size:14px;">{_body(feedback.answer)}</p>'
                   if feedback.answer else "")
         targets = ""
         if self._actions:
             targets = '<a name="targets"></a><ul>' + "".join(
                 f'<li>{_text(_display_action_label(action.label, zh))}</li>' for action in self._actions
             ) + '</ul>'
-        if feedback.action_notice:
-            targets += f'<p style="color:#f1c58c;">{_text(feedback.action_notice)}</p>'
         workflow = ""
         if feedback.agent_plan and (self._reading or self.evidence_expanded):
             plan = feedback.agent_plan
@@ -1227,9 +1712,7 @@ class CoachOutput(QTextBrowser):
                 workflow += f'<p>{label("Trial checks pending. Apply is unavailable.", "等待试调检查，暂不能应用。")}</p>'
         control = related_control(feedback.next_step_or_stop, self._gradients)
         navigation = ""
-        if control:
-            from .i18n import translate_control_title
-
+        if control and not feedback.action_notice:
             mask_title = next((g.name for g in self._gradients if control == f"local_gradients.{g.id}"), None)
             if mask_title is not None:
                 title = mask_title
@@ -1282,28 +1765,41 @@ class CoachOutput(QTextBrowser):
         if agent_summary:
             total_ms = sum(float(getattr(s, "duration_ms", 0.0) or 0.0) for s in trace)
             worked = (f"耗时 {_format_duration(total_ms)}" if zh else f"Worked for {_format_duration(total_ms)}") if total_ms > 0 else ""
-            arrow = "▾" if self.trace_expanded else "▸"
+            arrow = _TRACE_DISCLOSURE_EXPANDED if self.trace_expanded else _TRACE_DISCLOSURE_COLLAPSED
+            arrow_size = "10px" if self.trace_expanded else "11px"
             text_part = f"{agent_summary}" + (f" · {worked}" if worked else "")
             agent_badge = (
                 '<p style="margin:3px 0 5px;">'
-                f'<a href="photocoach:trace"><span style="font-family:\'Segoe UI Symbol\',\'Segoe UI\',\'Microsoft YaHei\';">{arrow}</span> '
+                f'<a href="photocoach:trace"><span style="{_TRACE_ICON_FONT} font-size:{arrow_size};">{arrow}</span> '
                 f'<b>{_text(text_part)}</b></a></p>'
             )
             if self.trace_expanded:
                 agent_badge += _render_trace_tree_html(trace, zh)
         toggle = label("Hide evidence and reasoning", "收起依据与推断") if self.evidence_expanded else label("Evidence and reasoning", "依据与推断")
-        p_margin = "3px 0 6px" if self._reading else "2px 0 3px"
+        p_margin = "5px 0 9px" if self._reading else "3px 0 6px"
         self.setHtml(f"""
             <style>body, p {{ color:#f2f2f2; margin:{p_margin}; }} a {{ color:#a8d1ff; text-decoration:none; }}
             ul {{ margin-top:2px; margin-bottom:4px; }}</style>
-            {notice}{question}{agent_badge}{follow_up_html}{answer}{workflow}
-            <a name="steps"></a><p style="color:#9fc6ff;"><b>{label("Suggestion", "调整建议")}</b></p>
+            {notice}{abort_banner}{question}{agent_badge}{follow_up_html}{answer}{workflow}
+            <a name="steps"></a><p style="margin-top:13px; color:#b6d6ff;"><b>{step_heading}</b></p>
             <p>{_body(feedback.next_step_or_stop)}</p>{targets}{navigation}
-            <a name="stop"></a><p style="color:#9fc6ff;"><b>{label("Check after editing", "调整后检查")}</b></p>
+            <a name="stop"></a><p style="margin-top:13px; color:#b6d6ff;"><b>{label("Check after editing", "调整后检查")}</b></p>
             <p>{_body(feedback.observe_and_stop_when)}</p>
             <p><a href="photocoach:evidence">{toggle}</a></p>{details}
         """)
         self.contentChanged.emit()
+
+
+def _trial_rgb_copy(pixels):
+    """Own a contiguous, immutable RGB888 snapshot for both comparison caches."""
+    import numpy as np
+
+    if (not isinstance(pixels, np.ndarray) or pixels.ndim != 3 or pixels.shape[2] != 3
+            or min(pixels.shape[:2]) < 1 or pixels.dtype != np.uint8):
+        return None
+    result = pixels.copy(order="C")
+    result.setflags(write=False)
+    return result
 
 
 def _rgb_qimage(pixels) -> QImage:
@@ -1644,8 +2140,10 @@ class CoachResponsePanel(QWidget):
     trialSubsetPreviewRequested = Signal(tuple)
     trialSubsetPreviewCancelled = Signal()
     trialBeforeSourceRequested = Signal(str)
+    trialBeforeSourceCancelled = Signal()
     refineRequested = Signal(str, object)
     refineDriftEvaluated = Signal(str)
+    budgetSettingsRequested = Signal()
 
     _SUBSET_PREVIEW_CACHE_MAX = 16
 
@@ -1661,11 +2159,13 @@ class CoachResponsePanel(QWidget):
         self._trial_candidate_buttons: dict[int, QPushButton] = {}
         self._action_items: tuple[CoachActionItem, ...] = ()
         self._selected_item_ids: set[str] = set()
+        self._selection_epoch: int = 0
         self._panel_checkboxes: dict[str, _ElidedCheckBox] = {}
         self._trial_checkboxes: dict[str, _ElidedCheckBox] = {}
-        self._subset_preview_cache: dict[tuple[Any, ...], object] = {}
+        self._subset_preview_cache: dict[tuple[Any, ...], AgentReport] = {}
         self._subset_preview_pending_ids: tuple[str, ...] | None = None
         self._subset_preview_error: str = ""
+        self._trial_previews_paused = False
         self._trial_before_source_id: str = "current"
         self._trial_before_ref_cache: dict[str, tuple[Any, dict[str, Any]]] = {}
         self._trial_before_ref_pending: str | None = None
@@ -1680,23 +2180,38 @@ class CoachResponsePanel(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(4)
+        # Keep the full action and selection counts readable in the narrow dock.
+        primary_actions = QHBoxLayout()
+        layout.addLayout(primary_actions)
         actions = QHBoxLayout()
         self._lang = "en"
         self.apply_button = QPushButton("Apply suggestion")
         self.apply_button.setProperty("compact", True)
         self.apply_button.setToolTip("Apply the coach's recommended adjustment or local lighting mask in one undoable step.")
         self.apply_button.clicked.connect(lambda: self._emit_apply(0))
-        actions.addWidget(self.apply_button)
+        primary_actions.addWidget(self.apply_button)
         self.trial_button = QPushButton("Preview trial")
         self.trial_button.setProperty("compact", True)
         self.trial_button.clicked.connect(self.open_trial)
-        actions.addWidget(self.trial_button)
+        primary_actions.addWidget(self.trial_button)
         self.select_actions_button = QPushButton("Select (0/0)")
         self.select_actions_button.setProperty("compact", True)
         self.select_actions_button.setCheckable(True)
         self.select_actions_button.toggled.connect(self._toggle_action_selector)
         self.select_actions_button.hide()
         actions.addWidget(self.select_actions_button)
+        self.diagnostics_button = QPushButton("Run diagnostics…")
+        self.diagnostics_button.setObjectName("coachDiagnosticsButton")
+        self.diagnostics_button.setProperty("compact", True)
+        self.diagnostics_button.clicked.connect(self.open_diagnostics)
+        self.diagnostics_button.hide()
+        actions.addWidget(self.diagnostics_button)
+        self.budget_settings_button = QPushButton("Adjust budget…")
+        self.budget_settings_button.setObjectName("coachBudgetButton")
+        self.budget_settings_button.setProperty("compact", True)
+        self.budget_settings_button.clicked.connect(self.budgetSettingsRequested.emit)
+        self.budget_settings_button.hide()
+        actions.addWidget(self.budget_settings_button)
         self._actions_filler = QWidget()
         self._actions_filler.setFixedHeight(1)
         actions.addWidget(self._actions_filler, 1)
@@ -1721,9 +2236,6 @@ class CoachResponsePanel(QWidget):
         self.action_selector_panel = QFrame()
         self.action_selector_panel.setObjectName("coachActionSelectorPanel")
         self.action_selector_panel.setMaximumHeight(116)
-        self.action_selector_panel.setStyleSheet(
-            "QFrame#coachActionSelectorPanel { background:#232323; border:1px solid #383838; border-radius:4px; }"
-        )
         panel_sel_layout = QVBoxLayout(self.action_selector_panel)
         panel_sel_layout.setContentsMargins(6, 4, 6, 4)
         panel_sel_layout.setSpacing(3)
@@ -1753,6 +2265,7 @@ class CoachResponsePanel(QWidget):
         self.panel_actions_layout.setContentsMargins(2, 0, 2, 2)
         self.panel_actions_layout.setSpacing(2)
         self.panel_actions_scroll.setWidget(self.panel_actions_container)
+        self.panel_actions_container.setAutoFillBackground(False)
         panel_sel_layout.addWidget(self.panel_actions_scroll, 1)
         self.action_selector_panel.hide()
         layout.addWidget(self.action_selector_panel)
@@ -1760,6 +2273,8 @@ class CoachResponsePanel(QWidget):
         self.output = CoachOutput()
         self.output.locateRequested.connect(self.locateRequested)
         self.output.applyRequested.connect(self._emit_apply)
+        self.output.diagnosticsRequested.connect(self.open_diagnostics)
+        self.output.budgetSettingsRequested.connect(self.budgetSettingsRequested)
         layout.addWidget(self.output, 1)
 
         # Modeless and window-local: updates never move the splitter or steal
@@ -1800,6 +2315,8 @@ class CoachResponsePanel(QWidget):
         self.reader_output.setAccessibleName("Full photo coach response")
         self.reader_output.locateRequested.connect(self._locate_from_reader)
         self.reader_output.applyRequested.connect(self._apply_from_reader)
+        self.reader_output.diagnosticsRequested.connect(self.open_diagnostics)
+        self.reader_output.budgetSettingsRequested.connect(self._budget_from_reader)
         reader_layout.addWidget(self.reader_output, 1)
 
         self.reader_diagnostics_panel = QWidget()
@@ -1831,10 +2348,6 @@ class CoachResponsePanel(QWidget):
         self.reader_diagnostics_view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.reader_diagnostics_view.document().setDocumentMargin(14)
         self.reader_diagnostics_view.setMinimumHeight(110)
-        self.reader_diagnostics_view.setStyleSheet(
-            "QTextBrowser { background:#252525; color:#e4e4e4; border:1px solid #3d3d3d; border-radius:4px; }"
-            "QTextBrowser:focus { border-color:#79afff; }"
-        )
         diag_layout.addWidget(self.reader_diagnostics_view, 1)
         self.reader_diagnostics_panel.hide()
         reader_layout.addWidget(self.reader_diagnostics_panel, 1)
@@ -1865,7 +2378,7 @@ class CoachResponsePanel(QWidget):
         self._trial_feedback = None
         self._trial_sized_once = False
         self.trial = _TrialDialog(self)
-        self.trial.hidden.connect(self.trialSubsetPreviewCancelled.emit)
+        self.trial.hidden.connect(self._cancel_trial_requests)
         self.trial.setObjectName("trialDialog")
         self.trial.setWindowFlags(
             Qt.WindowType.Dialog
@@ -1910,8 +2423,8 @@ class CoachResponsePanel(QWidget):
         self.trial_before_source.setMaximumWidth(210)
         self.trial_before_source.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.trial_before_source.addItem("Current edit", "current")
-        self.trial_before_source.addItem("Camera as-shot (embedded JPEG)", "camera_as_shot")
-        self.trial_before_source.addItem("RAW initial development", "raw_baseline")
+        self.trial_before_source.addItem("Camera as-shot", "camera_as_shot")
+        self.trial_before_source.addItem("RAW baseline", "raw_baseline")
         self.trial_before_source.currentIndexChanged.connect(self._on_trial_before_source_changed)
         top_bar.addWidget(self.trial_before_source, 1)
 
@@ -1968,9 +2481,6 @@ class CoachResponsePanel(QWidget):
         self.trial_actions_panel.setObjectName("trialActionsPanel")
         self.trial_actions_panel.setMinimumSize(160, 96)
         self.trial_actions_panel.setMaximumWidth(360)
-        self.trial_actions_panel.setStyleSheet(
-            "QFrame#trialActionsPanel { background:#242424; border:1px solid #383838; border-radius:4px; }"
-        )
         trial_actions_box = QVBoxLayout(self.trial_actions_panel)
         trial_actions_box.setContentsMargins(8, 6, 8, 6)
         trial_actions_box.setSpacing(4)
@@ -2006,6 +2516,7 @@ class CoachResponsePanel(QWidget):
         self.trial_actions_layout.setContentsMargins(2, 0, 2, 2)
         self.trial_actions_layout.setSpacing(2)
         self.trial_actions_scroll.setWidget(self.trial_actions_container)
+        self.trial_actions_container.setAutoFillBackground(False)
         trial_actions_box.addWidget(self.trial_actions_scroll, 1)
         self.trial_actions_panel.hide()
         self.trial_splitter.addWidget(self.trial_actions_panel)
@@ -2095,7 +2606,7 @@ class CoachResponsePanel(QWidget):
         valid = [c for c in self._trial_candidates if getattr(c, "can_apply", False)]
         if not valid:
             return None
-        return max(valid, key=lambda c: (float(c.score.total), int(c.trial_index)))
+        return max(valid, key=candidate_rank_key)
 
     def select_trial_candidate(self, trial_index: int) -> None:
         if not any(c.trial_index == trial_index for c in self._trial_candidates):
@@ -2110,6 +2621,7 @@ class CoachResponsePanel(QWidget):
         if self._active_trial_index is not None:
             self._selected_ids_by_trial[self._active_trial_index] = set(self._selected_item_ids)
         self._active_trial_index = int(trial_index)
+        self._selection_epoch += 1
         cand = self.active_trial_candidate()
         if cand is not None and len(cand.actions) == 1:
             self._action_items = extract_action_items(cand.actions[0], self.output._values)
@@ -2133,8 +2645,7 @@ class CoachResponsePanel(QWidget):
         if self.trial.isVisible():
             self.trial_actions_panel.setVisible(bool(self._action_items) and not self._is_policy_blocked())
         self._sync_reader()
-        if self.trial.isVisible():
-            self._refresh_trial_preview_for_selection()
+        self._refresh_trial_preview_for_selection()
 
     def _update_trial_candidate_meta(self) -> None:
         cand = self.active_trial_candidate()
@@ -2152,6 +2663,11 @@ class CoachResponsePanel(QWidget):
             elif best is not None:
                 gap = float(best.score.total) - score_val
                 note += f" · 较试调 {best.trial_index} 低 {gap:.1f} 分" if gap > 0.05 else f" · 最佳为试调 {best.trial_index}"
+            if cand.can_apply and best is not None and best.trial_index != cand.trial_index:
+                higher = [c for c in self._trial_candidates if getattr(c, "can_apply", False) and candidate_rank_key(c) > candidate_rank_key(cand)]
+                near_dup, _ = find_near_duplicate(cand, higher)
+                if near_dup is not None:
+                    note += f" · 与试调 {near_dup} 相近"
         else:
             status_str = "valid" if cand.can_apply else "held"
             note = f"Trial {cand.trial_index}: {score_val:.1f}/100 ({status_str})"
@@ -2160,6 +2676,11 @@ class CoachResponsePanel(QWidget):
             elif best is not None:
                 gap = float(best.score.total) - score_val
                 note += f" · -{gap:.1f} vs Trial {best.trial_index}" if gap > 0.05 else f" · Best: Trial {best.trial_index}"
+            if cand.can_apply and best is not None and best.trial_index != cand.trial_index:
+                higher = [c for c in self._trial_candidates if getattr(c, "can_apply", False) and candidate_rank_key(c) > candidate_rank_key(cand)]
+                near_dup, _ = find_near_duplicate(cand, higher)
+                if near_dup is not None:
+                    note += f" · similar to Trial {near_dup}"
         self.trial_candidate_meta.setText(note)
 
     def _rebuild_trial_candidate_bar(self) -> None:
@@ -2214,7 +2735,8 @@ class CoachResponsePanel(QWidget):
 
     def _update_trial_report_text(self) -> None:
         feedback = self.output._feedback
-        active_action, report, _ = self.selected_trial_action()
+        active_action, _, _ = self.selected_trial_action()
+        report = self.selection_report()
         if feedback is None or report is None:
             self.trial_report.setPlainText("")
             return
@@ -2292,14 +2814,15 @@ class CoachResponsePanel(QWidget):
             self._selected_item_ids.add(item_id)
         else:
             self._selected_item_ids.discard(item_id)
+        self._selection_epoch += 1
         self._sync_checkbox_widgets()
         self._after_selection_changed()
 
     def _after_selection_changed(self) -> None:
+        self._subset_preview_error = ""
         self._update_action_selector_texts()
         self._sync_reader()
-        if self.trial.isVisible():
-            self._refresh_trial_preview_for_selection()
+        self._refresh_trial_preview_for_selection()
 
     @staticmethod
     def _clear_layout(box: QVBoxLayout) -> None:
@@ -2369,7 +2892,7 @@ class CoachResponsePanel(QWidget):
             ):
                 header = QLabel(group_title)
                 header.setProperty("secondary", True)
-                header.setStyleSheet("color:#9fc6ff; font-weight:600; font-size:11px; margin-top:3px;")
+                header.setStyleSheet("color:#b6d6ff; font-weight:600; font-size:12px; margin-top:4px;")
                 header.setFocusPolicy(Qt.FocusPolicy.NoFocus)
                 target_layout.addWidget(header)
                 for item in group_items:
@@ -2456,6 +2979,8 @@ class CoachResponsePanel(QWidget):
             msg = f"正在离线渲染 {selected_count}/{total_count} 项预览…" if zh else f"Rendering {selected_count}/{total_count} subset preview…"
         elif state == "cached":
             msg = f"子集预览就绪 · {selected_count}/{total_count} 项" if zh else f"Subset preview ready · {selected_count}/{total_count}"
+        elif state == "held":
+            msg = f"所选 {selected_count}/{total_count} 项未通过检查" if zh else f"Selected edits held · {selected_count}/{total_count}"
         elif state == "error":
             msg = f"子集预览失败：{detail}" if zh else f"Subset preview failed: {detail}"
         else:
@@ -2480,10 +3005,32 @@ class CoachResponsePanel(QWidget):
             return composed is not None, is_partial
         return True, is_partial
 
+    def selection_report(self) -> AgentReport | None:
+        """Only the report for the exact checked items may authorize a partial edit."""
+        _, full, idx = self.selected_trial_action()
+        selected = self.selected_action_item_ids()
+        if len(selected) == len(self._action_items):
+            return full
+        key = self._subset_cache_key(self.output._feedback, idx, selected)
+        return self._subset_preview_cache.get(key)
+
+    def can_apply_selection(self, selected: tuple[str, ...] | None) -> bool:
+        """Match the requested items to the live candidate and its exact preview."""
+        if self._trial_previews_paused:
+            return False
+        current = self.selected_action_item_ids()
+        if selected is None:
+            return len(current) == len(self._action_items)
+        if not selected or current != tuple(selected):
+            return False
+        if len(current) == len(self._action_items):
+            return True
+        return not self._subset_preview_error and self.selection_report() is not None
+
     def _emit_apply(self, index: int = 0, *, override: bool = False) -> None:
         if index == 0 and self._action_items:
             selected = self.selected_action_item_ids()
-            if not selected:
+            if not self.can_apply_selection(selected):
                 return
             if len(selected) < len(self._action_items):
                 self.applySubsetRequested.emit(0, selected, bool(override))
@@ -2515,6 +3062,7 @@ class CoachResponsePanel(QWidget):
         self._trial_splitter_sized_for = None
         self._selected_ids_by_trial.clear()
         self.trialSubsetPreviewCancelled.emit()
+        self.trialBeforeSourceCancelled.emit()
         raw_cands = getattr(feedback, "trial_candidates", ()) or () if feedback is not None else ()
         valid_cands = tuple(
             c for c in raw_cands
@@ -2525,7 +3073,10 @@ class CoachResponsePanel(QWidget):
         active_idx: int | None = None
         if len(valid_cands) >= 2:
             if actions:
-                matched = next((c for c in valid_cands if getattr(c, "actions", ()) == actions), None)
+                same_edits = [c for c in valid_cands if getattr(c, "actions", ()) == actions]
+                matched = next((c for c in same_edits if c.report is feedback.agent_report), None)
+                if matched is None and same_edits:
+                    matched = same_edits[0]
                 if matched is not None:
                     active_idx = matched.trial_index
             if active_idx is None:
@@ -2534,6 +3085,7 @@ class CoachResponsePanel(QWidget):
         elif len(valid_cands) == 1:
             active_idx = valid_cands[0].trial_index
         self._active_trial_index = active_idx
+        self._selection_epoch += 1
 
         active_cand = self.active_trial_candidate()
         source_actions = active_cand.actions if active_cand is not None else actions
@@ -2561,12 +3113,41 @@ class CoachResponsePanel(QWidget):
         action_texts = [_display_action_label(action.label, zh) for action in actions]
         self.changes_label.setText(" · ".join(action_texts))
         self.changes_label.setVisible(bool(actions))
-        self._actions_filler.setVisible(available)
+        diag_notice = output._diagnostic_notice if not available else None
+        show_diag_btn = bool(diag_notice and diag_notice.get("show_diagnostics_link"))
+        show_budget_btn = bool(diag_notice and diag_notice.get("show_budget_link"))
+        self.diagnostics_button.setVisible(show_diag_btn)
+        self.diagnostics_button.setEnabled(show_diag_btn)
+        self.diagnostics_button.setText("运行诊断…" if zh else "Run diagnostics…")
+        self.diagnostics_button.setAccessibleName("打开运行诊断视图" if zh else "Open run diagnostics view")
+        self.diagnostics_button.setToolTip(
+            "查看脱敏后的最近运行诊断与中止原因。" if zh else "Inspect sanitized recent run diagnostics and abort reason."
+        )
+        bkind = str(diag_notice.get("budget_action_kind") or "budget") if diag_notice else "budget"
+        if bkind == "local_ai":
+            btext = "本地模型…" if zh else "Local AI…"
+            bacc = "打开本地模型设置" if zh else "Open Local AI settings"
+            btip = "检查本地引擎、模型校验与请求上限。" if zh else "Check the local engine, model verification, and request limit."
+        elif bkind == "connection":
+            btext = "连接设置…" if zh else "Connection…"
+            bacc = "打开连接设置" if zh else "Open connection settings"
+            btip = "检查 API 密钥、地址与超时设置。" if zh else "Check API key, endpoint, and timeout settings."
+        else:
+            btext = "调整预算…" if zh else "Adjust budget…"
+            bacc = "打开预算与连接设置" if zh else "Open budget and connection settings"
+            btip = "调整当前会话的请求次数或金额预算上限。" if zh else "Adjust session request or dollar allocation limits."
+        self.budget_settings_button.setVisible(show_budget_btn)
+        self.budget_settings_button.setEnabled(show_budget_btn)
+        self.budget_settings_button.setText(btext)
+        self.budget_settings_button.setAccessibleName(bacc)
+        self.budget_settings_button.setToolTip(btip)
+        self._actions_filler.setVisible(available or show_diag_btn or show_budget_btn)
         self.more_button.setVisible(available)
         self.changes_action.setEnabled(bool(actions))
         applied = output.is_suggestion_applied()
         report = active_report if active_report is not None else (output._feedback.agent_report if available else None)
-        checked = not (available and output._feedback.agent_plan) or bool(report and report.can_apply)
+        selected_report = self.selection_report()
+        checked = not (available and output._feedback.agent_plan) or bool(selected_report and selected_report.can_apply)
         stale = (
             output.reference_revision is not None
             or output._superseded_question
@@ -2578,6 +3159,7 @@ class CoachResponsePanel(QWidget):
         selected_ids = self.selected_action_item_ids()
         selected_count = len(selected_ids)
         has_effective, is_partial = self._selection_evaluation()
+        ready = self.can_apply_selection(selected_ids if is_partial else None)
         show_select_btn = (
             available
             and not applied
@@ -2596,6 +3178,7 @@ class CoachResponsePanel(QWidget):
             and checked
             and not stale
             and has_effective
+            and ready
         )
         trial_available = bool(report and report.trial_preview is not None)
         self.trial_button.setVisible(trial_available)
@@ -2604,11 +3187,7 @@ class CoachResponsePanel(QWidget):
             self.trial.hide()
 
         if available and applied:
-            counts = output._applied_subset_counts
-            if counts is not None and counts[0] < counts[1]:
-                btn_text = f"已应用 ({counts[0]}/{counts[1]}) ✓" if zh else f"Applied ({counts[0]}/{counts[1]}) ✓"
-            else:
-                btn_text = "已应用 ✓" if zh else "Applied ✓"
+            btn_text = self._applied_label()
         elif total_items > 0 and is_partial:
             btn_text = (
                 f"应用已选 ({selected_count}/{total_items})"
@@ -2630,6 +3209,11 @@ class CoachResponsePanel(QWidget):
                 if zh
                 else "Selected items produce no net parameter change against the current state."
             )
+        elif is_partial and not ready:
+            btn_tip = ("等待所选调整的预览。若预览失败，请重新打开试调窗口。" if zh else
+                       "Wait for the selected preview. Reopen Preview trial to retry if it fails.")
+        elif is_partial and not checked:
+            btn_tip = "所选调整未通过检查，请打开试调查看原因。" if zh else "Open Preview trial to review the failed checks."
         elif action_texts:
             btn_tip = f"单步可撤销应用：{action_texts[0]}" if zh else f"Apply in one undoable step: {action_texts[0]}"
         else:
@@ -2658,7 +3242,14 @@ class CoachResponsePanel(QWidget):
         same_reply = output._feedback is reader._feedback
         scroll = reader.verticalScrollBar().value() if same_reply else 0
         if output._feedback is None:
-            reader.setPlainText(output.toPlainText())
+            if output._diagnostic_notice is not None:
+                reader._diagnostic_notice = dict(output._diagnostic_notice)
+                reader._notice_kind = output._notice_kind
+                reader._feedback = None
+                reader._actions = ()
+                reader._render_diagnostic_notice()
+            else:
+                reader.setPlainText(output.toPlainText())
         else:
             reader._feedback = output._feedback
             reader._question_draft = output._question_draft
@@ -2668,6 +3259,7 @@ class CoachResponsePanel(QWidget):
             reader._gradients = output._gradients
             reader._values = output._values
             reader._preview_pixels = output._preview_pixels
+            reader._budget_action_kind = output._budget_action_kind
             reader._actions = output._actions
             reader._applied_subset_action = output._applied_subset_action
             reader._applied_subset_counts = output._applied_subset_counts
@@ -2772,13 +3364,17 @@ class CoachResponsePanel(QWidget):
             self.trial_before_source.setAccessibleName("试调对比基准参考源" if zh else "Trial comparison before reference")
             before_labels = {
                 "current": ("当前编辑" if zh else "Current edit"),
-                "camera_as_shot": ("拍照原片（机内直出）" if zh else "Camera as-shot (embedded JPEG)"),
-                "raw_baseline": ("RAW 初始显影" if zh else "RAW initial development"),
+                "camera_as_shot": ("机内直出" if zh else "Camera as-shot"),
+                "raw_baseline": ("RAW 初始显影" if zh else "RAW baseline"),
             }
             for i in range(self.trial_before_source.count()):
                 key = str(self.trial_before_source.itemData(i) or "")
                 if key in before_labels:
                     self.trial_before_source.setItemText(i, before_labels[key])
+            self.trial_before_source.setToolTip(
+                "可对比当前编辑、机内嵌入的 JPEG 或 RAW 初始显影。" if zh else
+                "Compare with the current edit, the camera's embedded JPEG or the initial RAW development."
+            )
         self.trial_compare.setAccessibleName(
             "试调对比画布（左右键微调分屏，加减号或滚轮缩放，0 键复位）"
             if zh
@@ -2800,6 +3396,11 @@ class CoachResponsePanel(QWidget):
         )
         for steer_id, act in self.trial_refine_actions.items():
             act.setText(CANDIDATE_STEER_LABELS[steer_id][1 if zh else 0])
+
+    def _applied_label(self) -> str:
+        text = "已应用" if self._lang == "zh" else "Applied"
+        counts = self.output._applied_subset_counts
+        return f"{text} ({counts[0]}/{counts[1]})" if counts and counts[0] < counts[1] else text
 
     def _sync_trial_apply_button(self) -> None:
         try:
@@ -2863,20 +3464,16 @@ class CoachResponsePanel(QWidget):
         if applied:
             self.trial_apply.setEnabled(False)
             self.trial_apply.setStyleSheet("")
-            counts = output._applied_subset_counts
-            if counts is not None and counts[0] < counts[1]:
-                self.trial_apply.setText(
-                    f"已应用 ({counts[0]}/{counts[1]}) ✓" if zh else f"Applied ({counts[0]}/{counts[1]}) ✓"
-                )
-            else:
-                self.trial_apply.setText("已应用 ✓" if zh else "Applied ✓")
+            self.trial_apply.setText(self._applied_label())
             self.trial_apply.setAccessibleName(self.trial_apply.text())
             return
         has_effective, is_partial = self._selection_evaluation()
         total_items = len(self._action_items)
         selected_count = len(self.selected_action_item_ids())
-        self.trial_apply.setEnabled(not stale and has_effective)
-        if report.can_apply:
+        ready = self.can_apply_selection(self.selected_action_item_ids() if is_partial else None)
+        self.trial_apply.setEnabled(not stale and has_effective and ready)
+        selection = self.selection_report()
+        if selection is None or selection.can_apply:
             self.trial_apply.setStyleSheet(
                 "QPushButton { background:#3566a5; border:1px solid #5787c6; color:#ffffff; padding:4px 12px; font-weight:600; }"
                 "QPushButton:hover { background:#4076b9; }"
@@ -2912,9 +3509,10 @@ class CoachResponsePanel(QWidget):
         feedback = self.output._feedback
         if feedback is None or not self.trial_apply.isEnabled():
             return
-        _, active_report, _ = self.selected_trial_action()
-        report = active_report if active_report is not None else feedback.agent_report
-        self.trial.hide()
+        report = self.selection_report()
+        has_fg_conflict = bool(report is not None and not report.can_apply and report.foreground_conflict is not None)
+        if not has_fg_conflict:
+            self.trial.hide()
         self._emit_apply(0, override=bool(report is not None and not report.can_apply))
 
     def _refine_target_labels(self, action, zh: bool, items: tuple[CoachActionItem, ...] | None = None) -> list[str]:
@@ -3072,49 +3670,53 @@ class CoachResponsePanel(QWidget):
         self.trial_before_note.setText(text)
         self.trial_before_note.setVisible(bool(text))
 
+    def _cancel_trial_requests(self) -> None:
+        self._subset_preview_pending_ids = None
+        self._trial_before_ref_pending = None
+        self.trialSubsetPreviewCancelled.emit()
+        self.trialBeforeSourceCancelled.emit()
+
+    def set_trial_previews_paused(self, paused: bool) -> None:
+        if self._trial_previews_paused == paused:
+            return
+        self._trial_previews_paused = paused
+        if paused:
+            self._cancel_trial_requests()
+        self._sync_reader()
+        if not paused and self.trial_button.isEnabled():
+            self._refresh_trial_preview_for_selection()
+
     def _on_trial_before_source_changed(self, index: int) -> None:
         source_id = str(self.trial_before_source.itemData(index) or "current")
         if source_id not in ("current", "camera_as_shot", "raw_baseline"):
             source_id = "current"
+        if self._trial_before_ref_pending is not None:
+            self.trialBeforeSourceCancelled.emit()
+            self._trial_before_ref_pending = None
         self._trial_before_source_id = source_id
         self._trial_before_ref_error = ""
-        if source_id == "current":
-            self._trial_before_ref_pending = None
-            self._set_trial_before_note("")
-            self._refresh_trial_preview_for_selection()
-            return
-        if source_id in self._trial_before_ref_cache:
-            self._trial_before_ref_pending = None
-            self._refresh_trial_preview_for_selection()
-            return
-        self._trial_before_ref_pending = source_id
-        zh = self._lang == "zh"
-        self._set_trial_before_note("正在加载对比基准…" if zh else "Loading reference…")
-        self.trialBeforeSourceRequested.emit(source_id)
+        self._refresh_trial_preview_for_selection()
 
     def set_trial_before_reference(self, feedback, source_id: str, pixels, info: dict[str, Any] | None = None) -> None:
-        if feedback is not self.output._feedback:
+        if feedback is not self.output._feedback or source_id != self._trial_before_source_id:
             return
-        if pixels is None:
+        arr = _trial_rgb_copy(pixels)
+        if arr is None or (info is not None and not isinstance(info, dict)):
+            self.set_trial_before_reference_error(feedback, source_id, "Invalid preview")
             return
-        self._trial_before_ref_cache[str(source_id)] = (pixels, dict(info or {}))
+        self._trial_before_ref_cache[source_id] = (arr, dict(info or {}))
         if self._trial_before_ref_pending == source_id:
             self._trial_before_ref_pending = None
         self._trial_before_ref_error = ""
-        if self._trial_before_source_id == source_id:
-            self._refresh_trial_preview_for_selection()
+        self._refresh_trial_preview_for_selection()
 
     def set_trial_before_reference_error(self, feedback, source_id: str, message: str) -> None:
-        if feedback is not self.output._feedback:
+        if feedback is not self.output._feedback or source_id != self._trial_before_source_id:
             return
         if self._trial_before_ref_pending == source_id:
             self._trial_before_ref_pending = None
-        self._trial_before_ref_error = str(message or "")
-        if self._trial_before_source_id == source_id:
-            zh = self._lang == "zh"
-            self._set_trial_before_note(
-                f"无法加载参考源：{self._trial_before_ref_error}" if zh else f"Reference unavailable: {self._trial_before_ref_error}"
-            )
+        self._trial_before_ref_error = str(message or "Unavailable")
+        self._refresh_trial_preview_for_selection()
 
     def _resolve_trial_before_image(self, feedback, report) -> tuple[Any, str]:
         zh = self._lang == "zh"
@@ -3128,10 +3730,14 @@ class CoachResponsePanel(QWidget):
         if cached is None:
             if self._trial_before_ref_error:
                 self._set_trial_before_note(
-                    "参考源加载失败，暂显示当前编辑" if zh else "Reference failed; showing current edit"
+                    f"暂显示当前编辑。参考源加载失败，{self._trial_before_ref_error}" if zh else
+                    f"Showing current edit. Reference unavailable: {self._trial_before_ref_error}"
                 )
-            elif self._trial_before_ref_pending == source_id:
+            elif self.trial.isVisible() and not self._trial_previews_paused:
                 self._set_trial_before_note("正在加载对比基准…" if zh else "Loading reference…")
+                if self._trial_before_ref_pending != source_id:
+                    self._trial_before_ref_pending = source_id
+                    self.trialBeforeSourceRequested.emit(source_id)
             return default_px, default_title
         ref_px, info = cached
         resolved = str(info.get("compare_source") or "")
@@ -3148,16 +3754,18 @@ class CoachResponsePanel(QWidget):
 
     def _refresh_trial_preview_for_selection(self) -> None:
         feedback = self.output._feedback
-        if feedback is None:
+        if feedback is None or self._trial_previews_paused or not self.trial_button.isEnabled():
             return
         _, active_report, active_idx = self.selected_trial_action()
         report = active_report if active_report is not None else feedback.agent_report
         if report is None or report.trial_preview is None:
             return
+        self._update_trial_report_text()
         zh = self._lang == "zh"
         before_px, before_title = self._resolve_trial_before_image(feedback, report)
         selected = self.selected_action_item_ids()
         total = len(self._action_items)
+        current_px = report.current_preview if report.current_preview is not None else before_px
         trial_prefix = (f"试调 {active_idx}" if zh else f"Trial {active_idx}") if active_idx is not None else ("试调" if zh else "Trial")
 
         if not self._action_items or len(selected) == total or self._is_policy_blocked():
@@ -3182,14 +3790,16 @@ class CoachResponsePanel(QWidget):
             trial_title = "无调整 · 0 项已选" if zh else "No edits · 0 selected"
             self.trial_titles[0].setText(before_title)
             self.trial_titles[1].setText(trial_title)
-            self.trial_compare.set_images(before_px, before_px, before_title, trial_title)
-            self._update_trial_compat_pixmaps(before_px, before_px)
+            self.trial_compare.set_images(before_px, current_px, before_title, trial_title)
+            self._update_trial_compat_pixmaps(before_px, current_px)
             self._set_trial_subset_status("empty", 0, total)
             return
 
         cache_key = self._subset_cache_key(feedback, active_idx, selected)
         cached = self._subset_preview_cache.get(cache_key)
         if cached is not None:
+            if self._subset_preview_pending_ids is not None:
+                self.trialSubsetPreviewCancelled.emit()
             self._subset_preview_pending_ids = None
             self._subset_preview_error = ""
             trial_title = (
@@ -3199,9 +3809,9 @@ class CoachResponsePanel(QWidget):
             )
             self.trial_titles[0].setText(before_title)
             self.trial_titles[1].setText(trial_title)
-            self.trial_compare.set_images(before_px, cached, before_title, trial_title)
-            self._update_trial_compat_pixmaps(before_px, cached)
-            self._set_trial_subset_status("cached", len(selected), total)
+            self.trial_compare.set_images(before_px, cached.trial_preview, before_title, trial_title)
+            self._update_trial_compat_pixmaps(before_px, cached.trial_preview)
+            self._set_trial_subset_status("cached" if cached.can_apply else "held", len(selected), total)
             return
 
         trial_title = (
@@ -3209,14 +3819,19 @@ class CoachResponsePanel(QWidget):
             if zh
             else f"Rendering subset · {len(selected)}/{total}…"
         )
+        if self._subset_preview_error:
+            trial_title = "预览失败 · 当前编辑" if zh else "Preview failed · current edit"
         self.trial_titles[0].setText(before_title)
         self.trial_titles[1].setText(trial_title)
-        self.trial_compare.set_images(before_px, before_px, before_title, trial_title)
-        self._update_trial_compat_pixmaps(before_px, before_px)
-        self._subset_preview_pending_ids = selected
-        self._subset_preview_error = ""
+        self.trial_compare.set_images(before_px, current_px, before_title, trial_title)
+        self._update_trial_compat_pixmaps(before_px, current_px)
+        if self._subset_preview_error:
+            self._set_trial_subset_status("error", detail=self._subset_preview_error)
+            return
         self._set_trial_subset_status("rendering", len(selected), total)
-        self.trialSubsetPreviewRequested.emit(selected)
+        if self._subset_preview_pending_ids != selected:
+            self._subset_preview_pending_ids = selected
+            self.trialSubsetPreviewRequested.emit(selected)
 
     @staticmethod
     def _subset_cache_key(feedback, active_idx: int | None, selected_ids: tuple[str, ...]) -> tuple[Any, ...]:
@@ -3229,30 +3844,34 @@ class CoachResponsePanel(QWidget):
         self,
         feedback,
         selected_ids: tuple[str, ...],
-        pixels,
+        report: AgentReport,
         *,
         trial_index: int | None = None,
     ) -> None:
         if feedback is not self.output._feedback or feedback is None or feedback.agent_report is None:
             return
-        import numpy as np
-
         eff_idx = self._active_trial_index if trial_index is None else trial_index
         key = self._subset_cache_key(feedback, eff_idx, tuple(selected_ids))
-        arr = np.array(pixels, copy=True)
-        arr.setflags(write=False)
+        arr = _trial_rgb_copy(report.trial_preview) if isinstance(report, AgentReport) else None
+        if arr is None:
+            detail = (report.notices[0][self._lang == "zh"] if isinstance(report, AgentReport) and report.notices
+                      else "Invalid preview")
+            self.set_trial_subset_preview_error(selected_ids, detail, trial_index=eff_idx)
+            return
         if key not in self._subset_preview_cache and len(self._subset_preview_cache) >= self._SUBSET_PREVIEW_CACHE_MAX:
             oldest = next(iter(self._subset_preview_cache))
             del self._subset_preview_cache[oldest]
-        self._subset_preview_cache[key] = arr
+        # Cache the verdict and its pixels together. The full report owns the shared baseline.
+        self._subset_preview_cache[key] = replace(report, current_preview=None, trial_preview=arr)
         if (
             eff_idx == self._active_trial_index
             and tuple(selected_ids) == self.selected_action_item_ids()
-            and self.trial.isVisible()
         ):
             self._subset_preview_pending_ids = None
             self._subset_preview_error = ""
-            self._refresh_trial_preview_for_selection()
+            if self.trial.isVisible():
+                self._refresh_trial_preview_for_selection()
+            self._sync_reader()
 
     def set_trial_subset_preview_error(
         self,
@@ -3265,11 +3884,17 @@ class CoachResponsePanel(QWidget):
         if (
             eff_idx == self._active_trial_index
             and tuple(selected_ids) == self.selected_action_item_ids()
-            and self.trial.isVisible()
         ):
             self._subset_preview_pending_ids = None
-            self._subset_preview_error = str(message or "")
-            self._set_trial_subset_status("error", detail=self._subset_preview_error)
+            detail = str(message or "Unavailable")
+            # A failed refresh must not discard a verified image for these exact items.
+            key = self._subset_cache_key(self.output._feedback, eff_idx, tuple(selected_ids))
+            if key not in self._subset_preview_cache:
+                self._subset_preview_error = detail
+                if self.trial.isVisible():
+                    self._refresh_trial_preview_for_selection()
+            self._set_trial_subset_status("error", detail=detail)
+            self._sync_reader()
 
     def open_trial(self):
         if not self.trial_button.isEnabled():
@@ -3279,6 +3904,9 @@ class CoachResponsePanel(QWidget):
             return
         self._trial_feedback = feedback
         self._sync_action_state()
+        if not self.trial.isVisible():
+            self._trial_before_ref_error = ""
+            self._subset_preview_error = ""
         _, active_report, _ = self.selected_trial_action()
         report = active_report if active_report is not None else feedback.agent_report
         if report is None or report.trial_preview is None:
@@ -3472,6 +4100,10 @@ class CoachResponsePanel(QWidget):
     def _apply_from_reader(self, index: int = 0):
         self.reader.hide()
         self._emit_apply(index)
+
+    def _budget_from_reader(self):
+        self.reader.hide()
+        self.budgetSettingsRequested.emit()
 
 
 def usage_summary(budget: SessionBudget, mock_calls: int, cloud: bool, *, zh: bool | None = None) -> str:

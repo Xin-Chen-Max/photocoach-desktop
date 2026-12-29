@@ -38,6 +38,12 @@ MASK_STACK_ISSUE_KINDS = (
     "isolation_guard_dropped",
     "feather_too_hard",
 )
+BACKDROP_BLEED_KINDS = (
+    "none",
+    "bright_backdrop",
+    "low_luma_backdrop",
+    "both",
+)
 MASK_STACK_OVERLAP_FRACTION_MIN = 0.015
 MASK_STACK_OVERFILL_EV_WARN = 1.35
 MASK_STACK_OVERFILL_EFF_EV_WARN = 1.55

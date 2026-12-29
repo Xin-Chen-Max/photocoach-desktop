@@ -541,7 +541,10 @@ def test_parse_tool_turn_response_empty_and_malformed_tool_arguments_fuzz(coach_
         parsed = api.parse_tool_turn_response(cfg, coach_request, _tool_body(empty_arg), allow_tools=True)
         assert len(parsed.tool_calls) == 1 and parsed.tool_calls[0].arguments == {}
 
-    for bad_arg in (None, "{broken", "[1,2]", "123", '"str"', "null", '{"x":1,"x":2}', '{"x":NaN}'):
+    # Syntax errors can be returned to the model as a failed call. Ambiguous
+    # objects, non-objects and non-finite values still fail closed.
+    for bad_arg in (None, "[1,2]", "123", '"str"', "null", '{"x":1,"x":2}', '{"x":NaN}',
+                    '{"x":1e999}', '{"x":-1e999}', '{"x":' + '[' * 2000 + '0' + ']' * 2000 + '}'):
         with pytest.raises(api.ApiError) as err:
             api.parse_tool_turn_response(cfg, coach_request, _tool_body(bad_arg), allow_tools=True)
         assert err.value.code == "invalid_response"
@@ -549,6 +552,135 @@ def test_parse_tool_turn_response_empty_and_malformed_tool_arguments_fuzz(coach_
     with pytest.raises(api.ApiError) as disallowed:
         api.parse_tool_turn_response(cfg, coach_request, _tool_body("{}"), allow_tools=False)
     assert disallowed.value.code == "invalid_response"
+
+
+@pytest.mark.parametrize("protocol", ["ollama", "gemini", "responses", "chat_completions", "legacy"])
+def test_malformed_tool_json_blocks_only_that_call_and_allows_empty_retry(coach_request, protocol):
+    from photocoach.agent_runtime import AgentRuntime, RunBudget, replay_run_record
+
+    cfg = _proto_config("chat_completions" if protocol == "legacy" else protocol)
+    name = "analyze_color_zones"  # {} is valid and must never be executed as a substitute.
+
+    def body(raw):
+        call = {"name": name, "arguments": raw}
+        if protocol == "gemini":
+            doc = {"candidates": [{"finishReason": "STOP", "content": {"parts": [
+                {"functionCall": {"id": "c1", "name": name, "args": raw}, "thoughtSignature": "sig-a"}
+            ]}}]}
+        elif protocol == "responses":
+            doc = {"status": "completed", "output": [dict(call, type="function_call", call_id="c1")]}
+        elif protocol == "legacy":
+            doc = {"choices": [{"finish_reason": "function_call", "message": {
+                "role": "assistant", "content": None, "function_call": call,
+            }}]}
+        else:
+            msg = {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "c1", "type": "function", "function": call},
+            ]}
+            if protocol == "ollama":
+                doc = {"done": True, "done_reason": "tool_calls", "message": msg}
+            else:
+                doc = {"choices": [{"finish_reason": "tool_calls", "message": msg}]}
+        return json.dumps(doc).encode()
+
+    broken = body('{"region":malformed-private-text')
+    with pytest.raises(api.ApiError, match="invalid structured feedback"):
+        api.parse_tool_turn_response(cfg, coach_request, broken, require_schema=True)
+    sent = []
+    answer = {key: "Stop here." for key in api.FEEDBACK_FIELDS}
+    replies = iter([broken, body("{}"), _wrap_text_body(cfg.protocol, json.dumps(answer))])
+
+    def transport(config, key, payload, cancel):
+        sent.append(payload.decode())
+        return 200, next(replies)
+
+    adapter = api.ApiCoach(cfg, "" if protocol == "ollama" else "k", transport)
+    result = AgentRuntime(adapter, run_budget=RunBudget(max_llm_turns=3)).run(coach_request)
+    first, retry, _ = result.turn_diagnostics
+    assert first["tool_calls"][0]["error"] == "invalid_arguments"
+    assert first["tool_calls"][0]["validation_reason"] == "malformed_json"
+    assert retry["tool_calls"][0]["ok"]
+    assert result.tool_calls_used == 2 and result.trial_renders_used == 0
+    assert "malformed_json" in sent[1] and "malformed-private-text" not in "".join(sent)
+    if protocol == "gemini":
+        assert "sig-a" in sent[1]
+    record = result.to_record(coach_request)
+    assert "malformed-private-text" not in json.dumps(record)
+    replay_run_record(record)
+
+
+@pytest.mark.parametrize("protocol", ["gemini", "responses", "chat_completions", "ollama"])
+def test_malformed_argument_does_not_suppress_valid_sibling(coach_request, protocol):
+    from photocoach.agent_runtime import AgentRuntime, RunBudget
+
+    cfg = _proto_config(protocol)
+    calls = [("bad-1", '{"private-text":'), ("good-2", "{}")]
+    name = "analyze_color_zones"
+    if protocol == "gemini":
+        body = {"candidates": [{"finishReason": "STOP", "content": {"parts": [
+            {"functionCall": {"id": cid, "name": name, "args": raw}, "thoughtSignature": f"sig-{cid}"}
+            for cid, raw in calls
+        ]}}]}
+    elif protocol == "responses":
+        body = {"status": "completed", "output": [
+            {"type": "function_call", "call_id": cid, "name": name, "arguments": raw} for cid, raw in calls
+        ]}
+    else:
+        message = {"role": "assistant", "content": "", "tool_calls": [
+            {"id": cid, "type": "function", "function": {"name": name, "arguments": raw}} for cid, raw in calls
+        ]}
+        body = ({"done": True, "done_reason": "tool_calls", "message": message} if protocol == "ollama"
+                else {"choices": [{"finish_reason": "tool_calls", "message": message}]})
+    sent = []
+    answer = {key: "Stop here." for key in api.FEEDBACK_FIELDS}
+    replies = iter([json.dumps(body).encode(), _wrap_text_body(protocol, json.dumps(answer))])
+
+    def transport(config, key, payload, cancel):
+        sent.append(payload.decode())
+        return 200, next(replies)
+
+    adapter = api.ApiCoach(cfg, "" if protocol == "ollama" else "k", transport)
+    result = AgentRuntime(adapter, run_budget=RunBudget(max_llm_turns=2)).run(coach_request)
+    bad, good = result.turn_diagnostics[0]["tool_calls"]
+    assert not bad["ok"] and bad["validation_reason"] == "malformed_json" and good["ok"]
+    assert result.tool_calls_used == 2 and not result.fault_recovery["repeated_tool_calls_blocked"]
+    assert "private-text" not in sent[1] and "malformed_json" in sent[1]
+    assert all(cid in sent[1] for cid, _ in calls)
+    if protocol == "gemini":
+        assert all(f"sig-{cid}" in sent[1] for cid, _ in calls)
+
+
+@pytest.mark.parametrize("turns", [2, 5])
+@pytest.mark.parametrize("mistake,hint", [
+    ({"preference": ""}, "empty feedback field 'preference'"),
+    ({"workflow": {}, "actions": []}, "Incomplete coaching workflow"),
+    ({"actions": [{"operation": "set", "parameter": "contrast", "value": "bad"}]}, "Invalid numeric adjustment"),
+    ({"unexpected-private-field": 1}, "invalid feedback keys"),
+])
+def test_invalid_intermediate_feedback_passes_bounded_correction_to_next_turn(coach_request, mistake, hint, turns):
+    from photocoach.agent_runtime import AgentRuntime, RunBudget
+    from photocoach.budget import SessionBudget
+
+    cfg = _proto_config("gemini")
+    answer = {key: "Stop here." for key in api.FEEDBACK_FIELDS}
+    bad = response_body("gemini", feedback={**answer, **mistake})
+    sent = []
+
+    def transport(config, key, payload, cancel):
+        sent.append(json.loads(payload))
+        return 200, bad if len(sent) == 1 else response_body("gemini", feedback=answer)
+
+    result = AgentRuntime(api.ApiCoach(cfg, "k", transport), run_budget=RunBudget(max_llm_turns=turns),
+                          session_budget=SessionBudget(call_limit=2)).run(coach_request)
+    correction = sent[1]["contents"][-1]["parts"][0]["text"]
+    assert hint in correction and "unexpected-private-field" not in correction
+    assert "invoke" not in correction.lower()
+    assert "tools" not in sent[1]
+    assert result.turns_used == 2
+    assert "unexpected-private-field" not in json.dumps(result.to_record(coach_request))
+    with pytest.raises(api.ApiError) as err:
+        api.parse_tool_turn_response(cfg, coach_request, bad, require_schema=True)
+    assert err.value.code == "invalid_response" and not err.value.local_detail
 
 
 def test_gemini_tool_calls_rejected_when_allow_tools_false_or_non_dict_args(coach_request):
@@ -1079,6 +1211,110 @@ def test_api_coach_and_mock_surface_mask_stack_grounding():
     assert any("floor 0.0%, halo risk" in line and "local masks" not in line for line in ev_nomask)
 
 
+def test_api_coach_step_omits_tools_and_enforces_schema_when_tools_unsupported():
+    from photocoach.agent_tools import build_default_tool_registry
+
+    store = StateStore()
+    state = store.activate(Path("no-tools-step.ARW"), "t" * 64, base_rendering="natural_v1")
+    px = np.full((64, 96, 3), 100, dtype=np.uint8)
+    req = build_request(state, state, [], px, px, question="Balance this photo.", source_size=(96, 64))
+    tools = build_default_tool_registry().specs()
+    seen_payloads: list[dict] = []
+
+    answer = {
+        **{f: "Balanced natural tone." for f in api.FEEDBACK_FIELDS},
+        "actions": [],
+        "workflow": {
+            "version": 1,
+            "decision": "stop",
+            "objective": "Verify no-tool single-turn enforcement.",
+            "findings": [{
+                "region": "whole",
+                "observation": "Even neutral gray test patch.",
+                "interpretation": "No exposure adjustment needed.",
+                "category": "technical",
+                "confidence": "high",
+            }],
+            "checks": [{
+                "region": "whole",
+                "metric": "visual",
+                "direction": "visual",
+                "expectation": "Confirm balanced neutral frame.",
+            }],
+            "uncertainty": "Synthetic uniform preview.",
+        },
+    }
+
+    def _ok_transport(cfg, key, payload_bytes, cancel):
+        doc = json.loads(payload_bytes.decode("utf-8"))
+        seen_payloads.append(doc)
+        return 200, json.dumps({
+            "message": {"role": "assistant", "content": json.dumps(answer)},
+            "done": True,
+            "done_reason": "stop",
+            "prompt_eval_count": 40,
+            "eval_count": 30,
+        }).encode("utf-8")
+
+    # 1. Curated non-tool local model (qwen3-vl:8b) automatically sets supports_tools=False.
+    adapter_vl = api.ApiCoach(
+        api.ApiConfig("http://127.0.0.1:11435/api/chat", "qwen3-vl:8b", "ollama"),
+        "",
+        transport=_ok_transport,
+    )
+    assert adapter_vl.supports_tools is False
+    resp = adapter_vl.step(req, api.AGENT_INSTRUCTIONS, [{"role": "user", "text": "check", "images": [("Current", px)]}], tools)
+    assert len(seen_payloads) == 1
+    assert "tools" not in seen_payloads[0]
+    assert isinstance(seen_payloads[0].get("format"), dict)
+    assert resp.diagnostics["tools_offered"] is False
+    assert resp.diagnostics["schema_enforced"] is True
+    assert resp.final_feedback is not None and resp.final_feedback.agent_plan is not None
+    assert resp.final_feedback.agent_plan.decision == "stop"
+
+    # 2. Explicit supports_tools=False also suppresses tools and rejects unexpected tool_calls in response.
+    def _bad_tool_transport(cfg, key, payload_bytes, cancel):
+        seen_payloads.append(json.loads(payload_bytes.decode("utf-8")))
+        return 200, json.dumps({
+            "message": {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"function": {"name": "analyze_color_zones", "arguments": {"region": "whole"}}}],
+            },
+            "done": True,
+            "done_reason": "tool_calls",
+        }).encode("utf-8")
+
+    adapter_custom = api.ApiCoach(
+        api.ApiConfig("http://127.0.0.1:11435/api/chat", "qwen3.6:27b", "ollama"),
+        "",
+        transport=_bad_tool_transport,
+        supports_tools=False,
+    )
+    with pytest.raises(api.ApiError) as exc_info:
+        adapter_custom.step(req, api.AGENT_INSTRUCTIONS, [{"role": "user", "text": "check", "images": [("Current", px)]}], tools)
+    assert exc_info.value.code == "invalid_response"
+    assert "tools" not in seen_payloads[-1]
+    assert isinstance(seen_payloads[-1].get("format"), dict)
+
+    # 3. Cloud protocol (Gemini) with supports_tools=False also omits tools and enforces schema.
+    def _gemini_ok(cfg, key, payload_bytes, cancel):
+        seen_payloads.append(json.loads(payload_bytes.decode("utf-8")))
+        return 200, json.dumps({
+            "candidates": [{"finishReason": "STOP", "content": {"role": "model", "parts": [{"text": json.dumps(answer)}]}}],
+            "usageMetadata": {"promptTokenCount": 30, "candidatesTokenCount": 20},
+        }).encode("utf-8")
+
+    adapter_cloud = api.ApiCoach(
+        api.ApiConfig(api.GEMINI_ENDPOINT, "gemini-2.5-flash", "gemini"),
+        "sk-test-dummy-key",
+        transport=_gemini_ok,
+        supports_tools=False,
+    )
+    resp_cloud = adapter_cloud.step(req, api.AGENT_INSTRUCTIONS, [{"role": "user", "text": "check", "images": [("Current", px)]}], tools)
+    assert "tools" not in seen_payloads[-1]
+    assert resp_cloud.diagnostics["tools_offered"] is False
+    assert resp_cloud.diagnostics["schema_enforced"] is True
 
 
 

@@ -26,9 +26,10 @@ PUBLIC_ASSETS = (
     "chevron-down.svg",
     "chevron-up.svg",
     "check.svg",
+    "denali.jpg",
 )
 BLOCKED_SUFFIXES = {".arw", ".nef", ".photocoach", ".key", ".pem"}
-BLOCKED_NAMES = {"settings.json", ".env", "PROJECT_AUDIT_REPORT.md", "PhotoCoach-source.png"}
+BLOCKED_NAMES = {"settings.json", "recent_projects.json", ".env", "PROJECT_AUDIT_REPORT.md", "PhotoCoach-source.png"}
 
 
 def _build_icns(png_path: Path, icns_path: Path, work_dir: Path) -> None:
@@ -142,6 +143,7 @@ def main() -> None:
         python=platform.python_version(),
         builder=importlib.metadata.version("pyinstaller"),
         dependencies={p: importlib.metadata.version(p) for p in packages},
+        asset_sha256={p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(assets.iterdir())},
         source_hash_format="sha256-lf",
         source_sha256={
             p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes().replace(b"\r\n", b"\n")).hexdigest()

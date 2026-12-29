@@ -4,16 +4,13 @@ A non-destructive RAW photo editor and bounded multimodal AI coaching agent (`ob
 
 Original `.ARW` and `.NEF` files stay strictly read-only. Editing, project recovery, and export run locally. Multimodal coaching starts only when you ask for it, and suggested edits apply only on explicit confirmation.
 
-![PhotoCoach editor workspace](docs/images/editor.png)
+![PhotoCoach gallery Home in English showing Morning Alpenglow and primary actions](docs/images/showcase/home-gallery-en.jpg)
 
-*Live PhotoCoach Qt interface with high-contrast Graphite darkroom controls, bordered **Compare** group, **Save project** / **Export image** clarity, amber **`● Unsaved`** badge, and collapsible right-side **Coach** dock (captured offscreen with a processed showcase fixture and offline Coach text).*
+![PhotoCoach gallery Home in Chinese with interactive Compare sample split view](docs/images/showcase/home-compare-zh.jpg)
 
-<details>
-<summary><b>Empty-state Open / drag-and-drop workspace</b></summary>
+![PhotoCoach refreshed Graphite darkroom editor with live histogram and AI Coach dock](docs/images/showcase/editor-workspace-en.jpg)
 
-![PhotoCoach empty-state drag-and-drop hero](docs/images/editor-empty.png)
-
-</details>
+*Gallery sample: [Morning Alpenglow](https://npgallery.nps.gov/AssetDetail/e885fa3a-6679-4523-858e-9af1ae55d4b5) (public domain, NPS Photo / Mary Lewandowski), bundled locally in `src/photocoach/assets/denali.jpg`.*
 
 ## Before & After Showcase
 
@@ -37,12 +34,13 @@ All edits below run through PhotoCoach's non-destructive linear/sRGB RAW pipelin
 
 ## Download (Windows & macOS)
 
-- **Windows 64-bit (Latest Published Release)**: [PhotoCoach 0.12.0 portable ZIP](https://github.com/Xin-Chen-Max/photocoach-desktop/releases/tag/v0.12.0) — extract the entire ZIP and run **PhotoCoach/PhotoCoach.exe** (keep `_internal` beside it).
-- **Windows x64 & macOS Apple Silicon (Automated Release Pipeline)**: [`.github/workflows/release-desktop.yml`](.github/workflows/release-desktop.yml) builds and verifies both **`PhotoCoach-<version>-win64.zip`** (Windows AMD64) and **`PhotoCoach-<version>-macos-arm64.dmg`** (macOS Apple Silicon `arm64`, ad-hoc signed) whenever a `v*` tag is pushed or triggered via **Actions → Run workflow**.
-  - *macOS first launch (unsigned)*: right-click `PhotoCoach.app` → Open, or run `xattr -cr /Applications/PhotoCoach.app`. On macOS, API keys remain session-only in memory.
+- **Windows 64-bit (`v0.12.2`)**: Download **`PhotoCoach-0.12.2-win64.zip`** and `SHA256SUMS.txt` from the [v0.12.2 release](https://github.com/Xin-Chen-Max/photocoach-desktop/releases/tag/v0.12.2) — extract the entire ZIP and run **PhotoCoach/PhotoCoach.exe** (keep `_internal` beside it).
+- **macOS Apple Silicon (`arm64`, `v0.12.2`)**: Download **`PhotoCoach-0.12.2-macos-arm64.dmg`** and `SHA256SUMS.txt` from the [v0.12.2 release](https://github.com/Xin-Chen-Max/photocoach-desktop/releases/tag/v0.12.2) — open the DMG and drag `PhotoCoach.app` into `Applications`.
+  - *macOS first launch (ad-hoc signed)*: open **System Settings → Privacy & Security → Open Anyway**, or run `xattr -dr com.apple.quarantine /Applications/PhotoCoach.app`.
+  - App data lives in `%LOCALAPPDATA%\PhotoCoach\` (Windows), `~/Library/Application Support/PhotoCoach/` (macOS), or `$XDG_DATA_HOME/PhotoCoach` (Linux). Saved cloud API keys use Windows Credential Manager on Windows and **macOS Keychain** on macOS (or remain session-only in memory).
 - Python and required image/UI libraries are bundled; Ollama and AI model weights are separate. Verify downloads against `SHA256SUMS.txt`.
 
-> **Note**: Current source is at **0.12.1** plus post-0.12.1 darkroom UI ergonomics, modular Agent grounding, and batch retouch updates. Publish a new `v*` tag (or run the Release workflow manually) to generate updated Windows + macOS downloads.
+> Current release: **0.12.2** · Project schema **15** / pipeline **`phase1-sdr-srgb-v15`** · Offline tests: **2,281 passed, 4 skipped** · Eval benchmark: **101 scenarios / 30 categories** (`v1 26.7% -> v2 100.0%`). Built automatically by [`.github/workflows/release-desktop.yml`](.github/workflows/release-desktop.yml) on `windows-latest` + `macos-15`.
 
 ## Key Features
 
@@ -50,8 +48,9 @@ All edits below run through PhotoCoach's non-destructive linear/sRGB RAW pipelin
 - **Full non-destructive RAW pipeline**: Sony `.ARW` and Nikon `.NEF` decoded read-only via LibRaw in linear float32 light (**Schema 15 / `phase1-sdr-srgb-v15`**).
 - **Color, Tone & Detail**: Exposure, Highlights, Shadows, Whites, Blacks, Contrast, Vibrance, Saturation, Sensor White Balance (`Warmth` / `Tint` + neutral patch picker), Natural / Neutral / Legacy base renderings, shared RGB curve (with keyboard nudging), 8-color HSL Mixer, 3-way Color Grading wheels, and native-scale Detail (`Sharpening`, `Edge masking`, `Luminance NR`, `Color NR`, `DETAIL_HALO_PX = 20`).
 - **Local Masks, Geometry & Presets**: Crop/straighten, manual Lens Distortion, Vignetting, Lateral CA (`ca_red` / `ca_blue`), healing/clone `SpotRemoval`, up to 4 Linear/Radial/Brush masks with luminance-range & edge-aware guided filtering (`MASK_EDGE_HALO_PX = 16`), Named Snapshots A/B, and reusable look presets (`presets.json` + portable JSON bundles).
-- **Clear Darkroom Ergonomics**: High-contrast Graphite labels (`#f2f2f2` primary, `#a8d1ff` active / `#cfd4da` neutral values), bordered **Compare** group (`Before ▾` / `After` / `Split` / `Hold`), clear **Save project** vs **Export image** actions with an amber **`● Unsaved`** badge and window-title marker, **collapsible right-side Coach dock**, and an interactive **Open / drag-and-drop hero** supporting `.ARW`, `.NEF`, and `.photocoach`.
-- **Full bilingual interface (`中文 / EN`)**: Top-bar language toggle with accessible names, focus rings, keyboard Tab order, and High-DPI layout verification.
+- **Gallery Home, Focus View & Precision Controls**: Drag-and-drop launcher with interactive *Morning Alpenglow* curve comparison, **Resume editing** live thumbnail, local **Recent projects**, **`F`** Focus view, compact `< 1140 px` shared sidebar, **40** sliders with direct numeric entry (`F2`, or `Return` on macOS) and one-step Undo for held arrow keys, **Adjusted** badges, and non-blocking batched saves (`64 MiB / 200,000-event` UTF-8 pre-write limit).
+- **Clear Darkroom Ergonomics**: High-contrast Graphite labels (`#f2f2f2` primary, `#a8d1ff` active / `#cfd4da` neutral values), bordered **Compare** group (`Before ▾` / `After` / `Split` / `Hold`), clear **Save project** vs **Export image** actions with an amber **`● Unsaved`** badge, and **collapsible right-side Coach dock** with 3 draft-only starter questions.
+- **Full bilingual interface (`中文 / EN`)**: Top-bar language toggle with accessible names, native `⌘` shortcuts on macOS, focus rings, keyboard Tab order, and High-DPI layout verification.
 - **Export**: Full-resolution or Lanczos-downscaled (no upscale) **JPEG (8-bit sRGB)** and **TIFF (16-bit sRGB)** with configurable JPEG quality, output sharpening, embedded sRGB ICC profile, and zero source EXIF/GPS.
 
 ### Bounded Multimodal AI Agent (Agent v2)
@@ -64,7 +63,8 @@ All edits below run through PhotoCoach's non-destructive linear/sRGB RAW pipelin
   5. Local-mask stack EV overfill, feather hardness & bright/dark backdrop halo bleed
 - **Active Vision & Reflexion**: 1:1 demosaiced crop (`inspect_region_100pct`), Bayer CFA headroom probing (`probe_sensor_headroom`), canvas ROI diagnostic probes (`inspect_region_diagnostics`), multi-candidate **Trial Ledger** with auto-backtracking, and interactive bilingual **Refine…** candidate steering.
 - **Batch Auto-Retouch**: Queue folders or multiple `.ARW`/`.NEF`/`.photocoach` files with upfront confirmation, cloud hard call/USD caps, strict verification gating, outcome count/filter pills (`All` / `Needs review` / `Failed`), expandable gate disclosure, and sanitized replay.
-- **Multi-protocol & MCP**: Gemini, OpenAI Responses, Chat Completions, local Ollama (`qwen3.6:27b`), bilingual BM25 Playbook RAG, read-only MCP stdio server (`photocoach-mcp`, protocol `2025-06-18`), and a **96-scenario / 29-category** offline evaluation benchmark (`photocoach-eval`, `v1 27.1% -> v2 100.0%`).
+- **Backlit Safety, Selective Apply & Adaptive Budgets**: Enforces explicit user edit limits before rendering/saving, re-verifies selected partial-suggestion subsets against their own pixels, guards backlit selected-region dark foregrounds with a Cancel-default **Apply anyway** confirmation, keeps opt-in per-scene style memory synced with Undo/Redo, ranks diverse candidates, caches exact `EditValues` renders within each run (`PerRunRenderCache`), and prunes exhausted trial tools in Auto mode.
+- **Multi-protocol Streaming, Prompt Cache & MCP**: Gemini, OpenAI Responses (session `prompt_cache_key` & `cached_input_tokens`), Chat Completions, local Ollama (`qwen3.6:27b` with NDJSON streaming & cancellation), loopback-only OpenTelemetry / Arize Phoenix trace replay (`scripts/inspect_otel_traces.py --trace-dir`), bilingual BM25 Playbook RAG, read-only MCP stdio server (`photocoach-mcp`, protocol `2025-06-18`), and a **101-scenario / 30-category** offline evaluation benchmark (`photocoach-eval`, `v1 26.7% -> v2 100.0%`).
 
 ## Run from Source
 

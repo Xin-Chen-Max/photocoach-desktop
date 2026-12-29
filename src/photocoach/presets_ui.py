@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .platform_support import native_shortcut_text
 from .presets import (
     EditPreset,
     MAX_PRESETS,
@@ -161,12 +162,7 @@ class PresetsPanel(QWidget):
         self.list_widget.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.list_widget.setTextElideMode(Qt.TextElideMode.ElideRight)
         self.list_widget.setAccessibleName("Saved look presets")
-        self.list_widget.setStyleSheet(
-            "QListWidget { background:#222222; border:1px solid #3c3c3c; border-radius:4px; }"
-            "QListWidget:focus { border-color:#79afff; }"
-            "QListWidget::item { padding:5px 7px; border-radius:2px; }"
-            "QListWidget::item:selected { background:#315c91; color:#ffffff; }"
-        )
+        self.list_widget.setObjectName("presetList")
         self.list_widget.currentItemChanged.connect(self._selection_changed)
         self.list_widget.itemDoubleClicked.connect(self._on_item_double_clicked)
         layout.addWidget(self.list_widget)
@@ -404,11 +400,11 @@ class PresetsPanel(QWidget):
         )
         self.apply_button.setText("应用" if zh else "Apply")
         self.apply_button.setAccessibleName("应用选中调色预设" if zh else "Apply selected look preset")
-        self.apply_button.setToolTip(
+        self.apply_button.setToolTip(native_shortcut_text(
             "将选中预设的非破坏性调色外观应用到当前照片（单步 Ctrl+Z 可撤销）。"
             if zh
             else "Apply the selected look preset to the open photo in one Undo step."
-        )
+        ))
         self.rename_button.setText("重命名" if zh else "Rename")
         self.rename_button.setAccessibleName("重命名选中预设" if zh else "Rename selected preset")
         self.rename_button.setToolTip(

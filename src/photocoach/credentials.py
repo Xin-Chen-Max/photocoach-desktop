@@ -1,14 +1,20 @@
-"""PhotoCoach-only Windows Credential Manager access, without third-party packages.
+"""PhotoCoach-only OS credential storage, without third-party packages.
+
+- Windows: Credential Manager via ``Advapi32`` (``WindowsCredentialStore``).
+- macOS: login Keychain via ``/usr/bin/security`` (``MacOSKeychainStore``); the key is
+  passed hex-encoded on stdin to ``security -i`` so it never appears in any process argv.
 
 Generic credential blobs are application-defined ASCII bytes, not UTF-16 passwords.
 Keys remain Python strings while in use; wiping temporary native buffers is best effort
-and cannot erase every copy made by Python, Windows, or an API transport.
+and cannot erase every copy made by Python, the OS, or an API transport.
 """
 from __future__ import annotations
 
 import ctypes
 import os
 import re
+import subprocess
+import sys
 from typing import Callable
 
 
@@ -52,15 +58,18 @@ _PCREDENTIALW = ctypes.POINTER(_CREDENTIALW)
 
 class CredentialError(RuntimeError):
     """Fixed user-facing messages never include a key, target, or native error text."""
-    def __init__(self, code: str):
+    def __init__(self, code: str, *, store: str | None = None):
+        if store is None:
+            from .platform_support import credential_store_name
+            store = credential_store_name()[0]
         messages = {
-            "unavailable": "Windows Credential Manager is unavailable. Use a key for this session only.",
+            "unavailable": f"{store} is unavailable. Use a key for this session only.",
             "target": "The saved-key destination is invalid.",
             "key": "Enter a nonempty API key containing printable ASCII characters without spaces.",
-            "too_long": "This API key is too long for Windows Credential Manager. Use it for this session only.",
-            "read": "The saved API key could not be read from Windows Credential Manager.",
-            "write": "The API key could not be saved to Windows Credential Manager.",
-            "delete": "The saved API key could not be deleted from Windows Credential Manager.",
+            "too_long": f"This API key is too long for {store}. Use it for this session only.",
+            "read": f"The saved API key could not be read from {store}.",
+            "write": f"The API key could not be saved to {store}.",
+            "delete": f"The saved API key could not be deleted from {store}.",
             "invalid": "The saved API key is invalid. Replace or delete the saved key.",
         }
         self.code = code if isinstance(code, str) and code in messages else "unavailable"
@@ -211,3 +220,136 @@ class WindowsCredentialStore:
             raise
         except Exception:
             raise CredentialError("delete") from None
+
+
+
+# ---------------------------------------------------------------------------
+# macOS Keychain
+# ---------------------------------------------------------------------------
+
+SECURITY_BINARY = "/usr/bin/security"
+KEYCHAIN_ACCOUNT = "PhotoCoach"
+KEYCHAIN_STORE_NAME = "macOS Keychain"
+SEC_ITEM_NOT_FOUND_EXIT = 44  # errSecItemNotFound as reported by security(1)
+_KEYCHAIN_TIMEOUT_SECONDS = 30  # a locked keychain may show an unlock prompt
+
+
+class _SecurityCLI:
+    """Runs fixed ``security`` subcommands; never uses a shell or puts a key in argv."""
+
+    def __init__(self, binary: str = SECURITY_BINARY, runner: Callable | None = None):
+        self.binary = binary
+        self.runner = runner or subprocess.run
+
+    def run(self, args: list[str], stdin: bytes | None = None) -> tuple[int, bytes]:
+        proc = self.runner(
+            [self.binary, *args],
+            input=stdin if stdin is not None else b"",
+            capture_output=True,
+            timeout=_KEYCHAIN_TIMEOUT_SECONDS,
+            check=False,
+        )
+        return int(proc.returncode), bytes(proc.stdout or b"")
+
+
+def _load_keychain_api() -> _SecurityCLI:
+    if sys.platform != "darwin" or not os.path.isfile(SECURITY_BINARY):
+        raise CredentialError("unavailable", store=KEYCHAIN_STORE_NAME)
+    return _SecurityCLI()
+
+
+class MacOSKeychainStore:
+    """Exact-target generic passwords in the user's login Keychain (service = target).
+
+    Same contract and error codes as ``WindowsCredentialStore``: construction does not
+    touch the Keychain; ``read`` returns ``None`` when nothing is saved; ``delete`` of a
+    missing item succeeds. Writes pass the key hex-encoded (``-X``) on stdin to
+    ``security -i`` so it is absent from every process argument list, then read the item
+    back to confirm it was stored. ``_loader`` is an offline-test injection point.
+    """
+
+    def __init__(self, *, _loader: Callable | None = None):
+        self._loader = _loader
+        self._api = None
+
+    def _error(self, code: str) -> CredentialError:
+        return CredentialError(code, store=KEYCHAIN_STORE_NAME)
+
+    def _get_api(self):
+        if self._api is None:
+            try:
+                self._api = (self._loader or _load_keychain_api)()
+            except Exception:
+                raise self._error("unavailable") from None
+        return self._api
+
+    def _validate(self, target: str, key=...) -> None:
+        try:
+            _validate_target(target)
+            if key is not ...:
+                _validate_key(key)
+        except CredentialError as error:
+            raise self._error(error.code) from None
+
+    def read(self, target: str) -> str | None:
+        self._validate(target)
+        api = self._get_api()
+        try:
+            code, out = api.run(["find-generic-password", "-a", KEYCHAIN_ACCOUNT, "-s", target, "-w"])
+        except Exception:
+            raise self._error("read") from None
+        if code == SEC_ITEM_NOT_FOUND_EXIT:
+            return None
+        if code != 0:
+            raise self._error("read")
+        data = bytearray(out)
+        try:
+            while data and data[-1] in (0x0A, 0x0D):
+                data.pop()
+            if (not 0 < len(data) <= MAX_CREDENTIAL_BLOB_BYTES or
+                    any(value < 33 or value > 126 for value in data)):
+                raise self._error("invalid")
+            return bytes(data).decode("ascii")
+        finally:
+            for index in range(len(data)):
+                data[index] = 0
+
+    def write(self, target: str, key: str) -> None:
+        self._validate(target, key)
+        api = self._get_api()
+        # Target matches [A-Za-z0-9._:/-] and the payload is hex, so no quoting is needed.
+        command = bytearray(
+            f"add-generic-password -U -a {KEYCHAIN_ACCOUNT} -s {target} -l {target} -X ".encode("ascii"))
+        command += key.encode("ascii").hex().encode("ascii") + b"\n"
+        try:
+            code, _ = api.run(["-i"], stdin=bytes(command))
+        except Exception:
+            raise self._error("write") from None
+        finally:
+            for index in range(len(command)):
+                command[index] = 0
+        if code != 0:
+            raise self._error("write")
+        try:
+            stored = self.read(target)
+        except CredentialError:
+            raise self._error("write") from None
+        if stored != key:
+            raise self._error("write")
+
+    def delete(self, target: str) -> None:
+        self._validate(target)
+        api = self._get_api()
+        try:
+            code, _ = api.run(["delete-generic-password", "-a", KEYCHAIN_ACCOUNT, "-s", target])
+        except Exception:
+            raise self._error("delete") from None
+        if code not in (0, SEC_ITEM_NOT_FOUND_EXIT):
+            raise self._error("delete")
+
+
+def default_credential_store(*, platform: str | None = None):
+    """Keychain on macOS; Windows Credential Manager elsewhere (reports ``unavailable`` off Windows)."""
+    from .platform_support import is_macos
+
+    return MacOSKeychainStore() if is_macos(platform) else WindowsCredentialStore()

@@ -736,6 +736,9 @@ def test_photo_toolbar_single_row_at_1280x800_en_zh(tmp_path, application):
     try:
         win.resize(1280, 800)
         win.show()
+        win.store.activate(tmp_path / "preview.NEF", "toolbar")
+        win._set_controls(True)
+        assert win.photo_toolbar.isVisible()
         for lang, expected_split, expected_hold in (("en", "Split", "Hold"), ("zh", "分屏", "按住")):
             win.set_language(lang)
             for _ in range(4):
@@ -775,7 +778,10 @@ def test_photo_toolbar_keeps_controls_visible_with_wider_edit_panel(tmp_path, ap
     try:
         win.resize(1280, 800)
         win.show()
+        win.store.activate(tmp_path / "preview.NEF", "toolbar-resize")
+        win._set_controls(True)
         application.processEvents()
+        assert win.photo_toolbar.isVisible()
         win.editor_splitter.setSizes([840, 440])
         for lang in ("en", "zh"):
             win.set_language(lang)

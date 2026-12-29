@@ -1,6 +1,10 @@
-PhotoCoach source is Copyright (c) 2026 Xin Chen, distributed under the MIT license included as LICENSE.
+PhotoCoach desktop distribution - third-party components
 
-PhotoCoach Windows distribution - third-party components
+Gallery photograph
+Morning Alpenglow, NPS Photo / Mary Lewandowski, National Park Service.
+Public domain. The original JPEG is bundled as denali.jpg. The application
+uses a local RGB curve to demonstrate an adjustment in the comparison view.
+https://npgallery.nps.gov/AssetDetail/e885fa3a-6679-4523-858e-9af1ae55d4b5
 
 This folder includes a Python runtime, PySide6/Qt and shiboken6, NumPy, rawpy
 and LibRaw, Pillow and its imaging libraries, tifffile, and the PyInstaller

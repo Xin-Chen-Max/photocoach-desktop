@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import copy
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import json
 from pathlib import Path
 import re
@@ -16,6 +16,8 @@ from .gradients import LinearGradient, RadialGradient, gradient_from_dict
 from .snapshots import EditSnapshot, validate_snapshots
 
 MAX_PROJECT_BYTES = 64 * 1024 * 1024
+# Each event can repeat a brush mask's complete point list before and after an edit.
+_HISTORY_BATCH = 4
 SCHEMA_VERSION = 15
 _V14_MASK_KEYS = frozenset(("luma_min", "luma_max", "luma_feather", "edge_aware"))
 _LEGACY_LENS_KEYS = frozenset(("distortion", "vignetting_ev"))
@@ -26,25 +28,61 @@ class SourceMissing(FileNotFoundError):
     """The UI can offer to locate the same source by its stored hash."""
 
 
-def snapshot_project(store: StateStore) -> dict:
-    """Called on the UI thread after finishing the current gesture; no I/O."""
+@dataclass(frozen=True, repr=False)
+class ProjectCapture:
+    """Save-time state and membership of the history lists, independent of the live store."""
+
+    state: EditState
+    project_id: str
+    created_utc: str
+    saved_utc: str
+    snapshots: tuple[EditSnapshot, ...]
+    undo: tuple[HistoryEntry, ...]
+    redo: tuple[HistoryEntry, ...]
+    _events: tuple[dict, ...]
+
+    def to_dict(self) -> dict:
+        """Return a detached document that the caller may edit."""
+        document = self._for_write()
+        document["history"]["events"] = copy.deepcopy(document["history"]["events"])
+        return document
+
+    def _for_write(self) -> dict:
+        """Only validation and encoding may borrow the append-only event records."""
+        state = self.state
+        return {"format": "photocoach-project", "schema_version": SCHEMA_VERSION,
+                "pipeline_version": EDIT_PIPELINE_VERSION, "project_id": self.project_id,
+                "created_utc": self.created_utc, "saved_utc": self.saved_utc,
+                "source": {"path": str(state.source_path), "sha256": state.photo_id},
+                "state": {"revision": state.revision, "parameters": state.values.to_dict(),
+                          "compare_baseline": state.compare_baseline,
+                          "compare_snapshot_id": state.compare_snapshot_id},
+                "snapshots": [snapshot.to_dict() for snapshot in self.snapshots],
+                "history": {"events": list(self._events),
+                            "undo": [entry.to_dict() for entry in self.undo],
+                            "redo": [entry.to_dict() for entry in self.redo]},
+                "provenance": {"application_version": __version__, "dependencies": dependency_versions()},
+                "coach": {"mode": "mock", "automatic": False}}
+
+
+def capture_project(store: StateStore) -> ProjectCapture:
+    """Finish the gesture and pin this photo's records without serializing them."""
     store.end_drag()
     state = store.current
     if state is None:
         raise ValueError("Open a photo before saving a project.")
-    return {"format": "photocoach-project", "schema_version": SCHEMA_VERSION,
-            "pipeline_version": EDIT_PIPELINE_VERSION, "project_id": store.project_id,
-            "created_utc": store.created_utc, "saved_utc": store._now(),
-            "source": {"path": str(state.source_path), "sha256": state.photo_id},
-            "state": {"revision": state.revision, "parameters": state.values.to_dict(),
-                      "compare_baseline": state.compare_baseline,
-                      "compare_snapshot_id": state.compare_snapshot_id},
-            "snapshots": [snapshot.to_dict() for snapshot in store.snapshots],
-            "history": {"events": store.project_events(),
-                        "undo": [entry.to_dict() for entry in store.undo_stack],
-                        "redo": [entry.to_dict() for entry in store.redo_stack]},
-            "provenance": {"application_version": __version__, "dependencies": dependency_versions()},
-            "coach": {"mode": "mock", "automatic": False}}
+    # StateStore appends complete events and never edits them in place. New events,
+    # stack changes and photo switches cannot change the captured sequences.
+    return ProjectCapture(
+        state, store.project_id, store.created_utc, store._now(),
+        tuple(store.snapshots), tuple(store.undo_stack), tuple(store.redo_stack),
+        tuple(store.events[store._event_start:]),
+    )
+
+
+def snapshot_project(store: StateStore) -> dict:
+    """Return a detached, editable document for synchronous callers."""
+    return capture_project(store).to_dict()
 
 
 def _require(condition: bool, message="Project state and operation history disagree.") -> None:
@@ -313,19 +351,51 @@ def validate_project(data: dict) -> tuple[list[HistoryEntry], list[HistoryEntry]
         raise ValueError("Malformed or inconsistent project data.") from error
 
 
-def write_project(path: Path, data: dict, *, overwrite: bool = False) -> Path:
+def _encode_project(data: dict) -> bytes:
+    """Bound each history encoding call so the GUI can run between batches."""
+    encode = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode
+    history = data["history"]
+    if len(history["events"]) <= _HISTORY_BATCH:
+        return encode(data).encode("utf-8")
+
+    def fragments(mapping):
+        yield b"{"
+        for index, (key, value) in enumerate(mapping.items()):
+            if index:
+                yield b","
+            if mapping is data and key == "history":
+                yield b'"history":'
+                yield from fragments(history)
+            elif mapping is history and key in ("events", "undo", "redo"):
+                yield encode(key).encode("ascii") + b":["
+                for start in range(0, len(value), _HISTORY_BATCH):
+                    if start:
+                        yield b","
+                    # Strip only the outer brackets of each complete JSON array.
+                    yield encode(value[start:start + _HISTORY_BATCH])[1:-1].encode("utf-8")
+                yield b"]"
+            else:
+                yield encode({key: value})[1:-1].encode("utf-8")
+        yield b"}"
+
+    return b"".join(fragments(data))
+
+
+def write_project(path: Path, data: dict | ProjectCapture, *, overwrite: bool = False) -> Path:
     """Run in a worker. Overwrite is permitted only after explicit UI consent."""
     if path.suffix.lower() not in (".photocoach", ".json"):
         raise ValueError("Projects use .photocoach or .json files.")
-    data = upgrade_project(copy.deepcopy(data))
+    data = data._for_write() if isinstance(data, ProjectCapture) else upgrade_project(copy.deepcopy(data))
     source = Path(data["source"]["path"]).resolve(strict=True)
     _require(sha256_file(source) == data["source"]["sha256"], "The original photo has changed; project save stopped.")
     data["source"]["byte_length"] = source.stat().st_size
     validate_project(data)
-    content = json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False)
-    if len(content.encode("utf-8")) > MAX_PROJECT_BYTES:
+    # Check the bytes we publish. Text-mode newline conversion on Windows
+    # could otherwise push an accepted project over the reader's size limit.
+    content = _encode_project(data)
+    if len(content) > MAX_PROJECT_BYTES:
         raise ValueError("Project history exceeds the 64 MiB format limit.")
-    return atomic_write(path, lambda temporary: temporary.write_text(content, encoding="utf-8"),
+    return atomic_write(path, lambda temporary: temporary.write_bytes(content),
                         forbidden_paths=(source,), overwrite=overwrite)
 
 

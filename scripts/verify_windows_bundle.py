@@ -27,7 +27,7 @@ def main():
             assert not path.is_absolute() and '..' not in path.parts
             assert path.parts[0] == 'PhotoCoach'
             assert path.suffix.lower() not in ('.arw', '.nef', '.photocoach', '.pem', '.key')
-            assert path.name not in ('settings.json', '.env', 'PROJECT_AUDIT_REPORT.md', 'PhotoCoach-source.png')
+            assert path.name not in ('settings.json', 'recent_projects.json', '.env', 'PROJECT_AUDIT_REPORT.md', 'PhotoCoach-source.png')
         archive.extractall(extracted)
     application = extracted / 'PhotoCoach'
     executable = application / 'PhotoCoach.exe'
@@ -63,8 +63,12 @@ def main():
     assert code == 0, f'Bundled executable exit: {code}; inspect process.log'
     report = json.loads((results / 'report.json').read_text(encoding='utf-8'))
     assert report['frozen'] and report['version'] == manifest['version']
+    assert report['gallery_checked'] and report['provider_calls'] == 0
+    assert report['precision_fields'] == 40 and report['wheel_safe_selectors'] == 6
     if args.raw:
         assert report['raw_checked'] and report['source_unchanged'] and report['sharpening_undo']
+        assert report['focus_checked'] and report['precision_undo'] and report['resume_checked']
+        assert report['held_key_undo'] and report['sharpening_visible']
     report.update(architecture='win_amd64', exit_code=code, isolated_path=True,
                   archive_sha256=hashlib.sha256(args.archive.read_bytes()).hexdigest())
     (output / 'report.json').write_text(json.dumps(report, indent=2), encoding='utf-8')

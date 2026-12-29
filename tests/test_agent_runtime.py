@@ -1,6 +1,7 @@
 """Tests for AgentRuntime state graph, RunBudget, 4-protocol tool calling, reflexion repair, and replay."""
 from __future__ import annotations
 
+from decimal import Decimal
 import json
 from pathlib import Path
 import threading
@@ -21,7 +22,7 @@ from photocoach.agent_tools import (
     ToolResult,
     build_default_tool_registry,
 )
-from photocoach.budget import SessionBudget
+from photocoach.budget import BudgetExceeded, SessionBudget
 from photocoach.coach import build_request
 from photocoach.imaging import quantize_srgb
 from photocoach.state import StateStore
@@ -140,6 +141,143 @@ def _final_response(protocol: str, body_dict: dict):
         "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": text}}],
         "usage": {"prompt_tokens": 150, "completion_tokens": 80},
     }).encode()
+
+
+@pytest.mark.parametrize("bad", [True, -1, float("inf"), float("nan"), Decimal("NaN"), "oops"])
+def test_invalid_run_limits_rejected(bad):
+    with pytest.raises(ValueError):
+        RunBudget(max_run_usd=bad)
+    with pytest.raises(ValueError):
+        RunBudget(max_wall_seconds=bad)
+
+
+def test_run_budget_resolver_rejects_invalid_timeouts_and_false_like_flags():
+    from photocoach.agent_runtime import resolve_run_budget
+    for invalid in (False, True, -10, 0, float("nan"), float("inf"), None, "90"):
+        with pytest.raises(ValueError, match="timeout_seconds"):
+            resolve_run_budget("gemini", timeout_seconds=invalid)
+    for invalid in (0, 1, None, "false"):
+        with pytest.raises(ValueError, match="verify_before_finalize"):
+            resolve_run_budget("gemini", verify_before_finalize=invalid)
+    assert not resolve_run_budget("gemini", timeout_seconds=30, verify_before_finalize=False).verify_before_finalize
+
+
+@pytest.mark.parametrize("case", ["missing_session", "missing_reserve", "too_small", "pre_reserved"])
+def test_run_allocation_blocks_unfunded_first_turn_before_transport(case):
+    _, state, req = _make_request()
+    cfg = api.ApiConfig(api.GEMINI_ENDPOINT, "gemini-3.8-flash", "gemini")
+    calls = []
+
+    def transport(*args):
+        calls.append(1)
+        return 200, _final_response("gemini", _final_json())
+
+    budget = None if case == "missing_session" else SessionBudget(
+        call_limit=8, reserve_usd=None if case == "missing_reserve" else "0.05",
+    )
+    ticket = budget.reserve() if case == "pre_reserved" else None
+    runtime = AgentRuntime(api.ApiCoach(cfg, "k", transport), session_budget=budget,
+                           run_budget=RunBudget(max_run_usd=Decimal("0.01")))
+    with pytest.raises(api.ApiError) as failed:
+        runtime.run(req, state=state, initial_ticket=ticket)
+    assert failed.value.code == "rate_limit" and isinstance(failed.value.__cause__, BudgetExceeded)
+    assert replay_run_record(failed.value.__cause__.trace_record)["valid"]
+    assert not calls
+    if budget:
+        assert budget.attempts == int(ticket is not None) and not budget.in_flight
+
+
+def test_run_allocation_resets_per_run_and_does_not_count_other_session_attempts():
+    from photocoach.agent_runtime import resolve_run_budget
+    _, state, req = _make_request()
+    cfg = api.ApiConfig(api.GEMINI_ENDPOINT, "gemini-3.8-flash", "gemini")
+    budget = SessionBudget(call_limit=10, budget_usd="0.30", reserve_usd="0.05")
+    seen = []
+
+    def transport(c, k, payload, cancel):
+        seen.append(json.loads(payload))
+        if len(seen) % 2:
+            # An unrelated session call must not consume this run's allowance.
+            budget.settle(budget.reserve(), success=False)
+            return 200, _tool_response("gemini", "analyze_color_zones", {})
+        return 200, _final_response("gemini", _final_json())
+
+    runtime = AgentRuntime(api.ApiCoach(cfg, "k", transport), session_budget=budget,
+                           run_budget=resolve_run_budget("gemini", max_run_usd=Decimal("0.10")))
+    for ticket in (budget.reserve(), None):
+        result = runtime.run(req, state=state, initial_ticket=ticket)
+        assert result.turns_used == 2 and not result.aborted_reason
+        assert "tools" in seen[-2] and "tools" not in seen[-1]
+        assert not budget.in_flight
+    assert budget.attempts == 6 and budget.allocated_usd == Decimal("0.30")
+
+
+def test_run_allocation_honors_actual_overrun_and_unresolved_reservations():
+    from photocoach.i18n import localize_budget_reason
+    _, state, req = _make_request()
+    cfg = api.ApiConfig(api.GEMINI_ENDPOINT, "gemini-3.8-flash", "gemini")
+    for cap, price in (("0.05", None), ("0.10", "1000")):
+        budget = SessionBudget(call_limit=10, reserve_usd="0.05",
+                               input_usd_per_million=price, output_usd_per_million=price)
+        seen = []
+
+        def transport(c, k, payload, cancel):
+            seen.append(1)
+            return 200, _tool_response("gemini", "analyze_color_zones", {})
+
+        runtime = AgentRuntime(api.ApiCoach(cfg, "k", transport), session_budget=budget,
+                               run_budget=RunBudget(max_run_usd=Decimal(cap)))
+        with pytest.raises(BudgetExceeded, match="Run dollar allocation") as failed:
+            runtime.run(req, state=state)
+        assert replay_run_record(failed.value.trace_record)["nodes"][-1] == "abort"
+        assert "预算" in localize_budget_reason(str(failed.value), zh=True)
+        assert budget.attempts == len(seen) == 1 and not budget.in_flight
+        assert not budget.blocked_reason
+
+
+@pytest.mark.parametrize("cap", ["0.10", "0.15"])
+def test_run_allocation_reserves_rate_limit_retry_and_forces_last_answer(monkeypatch, cap):
+    from types import SimpleNamespace
+    import photocoach.agent_runtime as runtime_module
+
+    clock = [0.0]
+    progress = AgentProgress(5)
+    waits = []
+
+    def wait(seconds):
+        waits.append(progress.agent_snapshot()[2])
+        clock[0] += seconds
+
+    monkeypatch.setattr(runtime_module, "time", SimpleNamespace(
+        monotonic=lambda: clock[0], sleep=wait,
+    ))
+    _, state, req = _make_request()
+    cfg = api.ApiConfig(api.GEMINI_ENDPOINT, "gemini-3.8-flash", "gemini")
+    seen = []
+
+    def transport(c, k, payload, cancel):
+        seen.append(json.loads(payload))
+        if len(seen) == 1:
+            return 200, _tool_response("gemini", "analyze_color_zones", {})
+        if len(seen) == 2:
+            raise api.ApiError("rate_limit", http_status=429)
+        assert progress.agent_snapshot() == (2, 5, "Finalizing structured guidance")
+        return 200, _final_response("gemini", _final_json())
+
+    budget = SessionBudget(call_limit=9, reserve_usd="0.05")
+    runtime = AgentRuntime(api.ApiCoach(cfg, "k", transport), session_budget=budget,
+                           run_budget=RunBudget(max_llm_turns=5, max_run_usd=Decimal(cap)))
+    if cap == "0.10":
+        with pytest.raises(api.ApiError) as err:
+            runtime.run(req, state=state, progress=progress)
+        assert err.value.code == "rate_limit" and len(seen) == 2 and clock[0] == 0.0
+        assert not waits
+    else:
+        result = runtime.run(req, state=state, progress=progress)
+        assert set(waits) == {"Waiting to retry after a rate limit"}
+        assert len(seen) == 3 and result.turn_diagnostics[-1]["retries"] == 1
+        assert "tools" in seen[1] and "tools" not in seen[2]
+    assert budget.allocated_usd == Decimal(cap) and not budget.in_flight
 
 
 def test_session_budget_can_authorize_turns():
@@ -282,7 +420,7 @@ def test_visual_reflexion_self_repair_and_detail_gate():
 
     assert result.turns_used == 5
     assert result.trial_renders_used == 2  # Turn 1 blocked before rendering; Turn 3 + Turn 4 rendered; Turn 5 reused!
-    assert render_calls == 4  # 2 trials * (before + after) = 4, zero redundant render on finalize!
+    assert render_calls == 3  # 1 baseline (reused on Turn 4) + 2 distinct trials = 3, zero redundant render on finalize!
     assert result.feedback.agent_report.can_apply is True
     assert store.current is state and tuple(store.undo_stack) == before_history
 
@@ -290,6 +428,46 @@ def test_visual_reflexion_self_repair_and_detail_gate():
     replayed = replay_run_record(record)
     assert replayed["valid"] and replayed["can_apply"]
     assert "reflect" in replayed["nodes"] and "trial_render" in replayed["nodes"]
+
+
+def test_replay_validates_conflicts_at_span_and_run_level_and_keeps_legacy_records():
+    from photocoach.coach_actions import ACTION_CONFLICT_CODES
+
+    record = {
+        "schema_version": 1, "turns_used": 1, "tool_calls_used": 1, "trial_renders_used": 0,
+        "spans": [{"step_index": 0, "node": "trial_render"}],
+    }
+    assert replay_run_record(record)["valid"]
+    detail = record["spans"][0]["detail"] = {}
+    recovery = {}
+    record["diagnostics"] = {"fault_recovery": recovery}
+    for target, key in ((detail, "conflict_codes"), (recovery, "action_conflict_kinds")):
+        for codes in ([], list(ACTION_CONFLICT_CODES), ["no_op_mask"]):
+            target[key] = codes
+            assert replay_run_record(record)["valid"]
+        for invalid in (None, 1, "no_op_mask", ("no_op_mask",), ["bad"], ["no_op_mask"] * 2,
+                        ["no_op_mask"] * 9, [["no_op_mask"]], [{}], [True]):
+            target[key] = invalid
+            with pytest.raises(ValueError, match=key):
+                replay_run_record(record)
+        target.pop(key)
+
+
+def test_replay_rejects_corrupt_span_data_and_both_token_ledger_mismatches():
+    span = {"step_index": 0, "node": "reason", "input_tokens": 7, "output_tokens": 2, "duration_ms": 0.5}
+    record = {
+        "schema_version": 1, "turns_used": 1, "tool_calls_used": 0, "trial_renders_used": 0,
+        "spans": [span], "total_input_tokens": 7, "total_output_tokens": 2,
+    }
+    assert replay_run_record(record)["tokens"] == (7, 2)
+    for key in ("total_output_tokens", "total_input_tokens"):
+        with pytest.raises(ValueError, match="ledger"):
+            replay_run_record({**record, key: 9})
+    for bad_span in (None, {}, {**span, "step_index": False}, {**span, "node": []}, {**span, "detail": []},
+                     {**span, "input_tokens": "7"}, {**span, "output_tokens": 2.1}, {**span, "duration_ms": -1},
+                     {**span, "duration_ms": float("nan")}, {**span, "duration_ms": 10**500}):
+        with pytest.raises(ValueError):
+            replay_run_record({**record, "spans": [bad_span]})
 
 
 def test_cancellation_and_stale_guard_abort_cleanly_and_settle_budget():
@@ -317,6 +495,126 @@ def test_cancellation_and_stale_guard_abort_cleanly_and_settle_budget():
     with pytest.raises(api.ApiError, match="cancelled"):
         runtime2.run(request, state=state, stale_check=lambda: True)
     assert budget2.attempts == 0
+
+
+@pytest.mark.parametrize("stage", ["reply", "render"])
+@pytest.mark.parametrize("failure", ["timeout", "cancelled"])
+def test_late_or_stale_final_never_becomes_ready(monkeypatch, stage, failure):
+    from types import SimpleNamespace
+    from photocoach import agent_runtime
+    clock = [10.0]
+    monkeypatch.setattr(agent_runtime, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    _, state, request = _make_request()
+    rendered = []
+
+    def transport(*_):
+        if stage == "reply":
+            clock[0] += 4.0
+        return 200, _final_response("gemini", _final_json(
+            actions=[{"operation": "add", "parameter": "exposure_ev", "value": 0.25}]))
+
+    def render(values):
+        rendered.append(values)
+        if stage == "render":
+            clock[0] += 4.0
+        return np.full_like(request.current_preview, 96)
+
+    budget = SessionBudget(call_limit=2, input_usd_per_million="1", output_usd_per_million="2")
+    cfg = api.ApiConfig(api.GEMINI_ENDPOINT, "gemini-3.8-flash", "gemini")
+    agent = AgentRuntime(api.ApiCoach(cfg, "k", transport), session_budget=budget,
+                         run_budget=RunBudget(max_llm_turns=1, max_wall_seconds=3))
+    with pytest.raises(api.ApiError) as exc:
+        agent.run(request, state=state, render_trial=render,
+                  stale_check=lambda: failure == "cancelled" and clock[0] > 10)
+    assert exc.value.code == failure
+    assert budget.in_flight == 0 and budget.attempts == 1
+    assert budget.known_cost_usd == Decimal("0.00033")
+    assert bool(rendered) == (stage == "render")
+    if failure == "timeout":
+        record = exc.value.trace_record
+        assert record["total_input_tokens"] == 150 and record["total_output_tokens"] == 90
+        assert record["decision"] == "aborted" and not record["can_apply"]
+        assert replay_run_record(record)["nodes"][-1] == "abort"
+        if stage == "reply":
+            last = record["diagnostics"]["per_turn"][-1]
+            assert last["status"] == "aborted" and last["input_tokens"] == 150 and last["output_tokens"] == 90
+            assert record["spans"][-1]["duration_ms"] == 4000
+    else:
+        assert getattr(exc.value, "trace_record", None) is None
+
+
+def test_turn_timeout_shrinks_with_remaining_run_time_and_preserves_config(monkeypatch):
+    from types import SimpleNamespace
+    from photocoach import agent_runtime
+    clock = [0.0]
+    monkeypatch.setattr(agent_runtime, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    _, state, request = _make_request()
+    timeouts = []
+
+    def transport(config, *_):
+        timeouts.append(config.timeout_seconds)
+        if len(timeouts) == 1:
+            clock[0] += 1.5
+            return 200, _tool_response("gemini", "analyze_color_zones", {})
+        return 200, _final_response("gemini", _final_json(workflow=_sample_workflow("stop")))
+
+    cfg = api.ApiConfig(api.GEMINI_ENDPOINT, "gemini-3.8-flash", "gemini", timeout_seconds=30)
+    adapter = api.ApiCoach(cfg, "k", transport)
+    run = AgentRuntime(adapter, run_budget=RunBudget(max_llm_turns=2, max_wall_seconds=3))
+    progress = AgentProgress(2)
+    assert run.run(request, state=state, progress=progress).turns_used == 2
+    assert len(timeouts) == 2 and 2.9 < timeouts[0] <= 3 and 1.4 < timeouts[1] <= 1.5
+    assert adapter.config is cfg and cfg.timeout_seconds == 30
+    assert progress.attempt_timeout == timeouts[-1]
+
+
+@pytest.mark.parametrize("failure", ["cancelled", "timeout"])
+def test_abort_during_payload_encoding_prevents_transport(monkeypatch, failure):
+    from types import SimpleNamespace
+    from photocoach import agent_runtime
+    now = [0.0]
+    monkeypatch.setattr(agent_runtime, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    _, state, request = _make_request()
+    encode = api.build_tool_turn_payload
+
+    def slow_encode(*args, **kwargs):
+        result = encode(*args, **kwargs)
+        now[0] += 5
+        return result
+
+    monkeypatch.setattr(api, "build_tool_turn_payload", slow_encode)
+    cfg = api.ApiConfig(api.GEMINI_ENDPOINT, "gemini-3.8-flash", "gemini")
+    adapter = api.ApiCoach(cfg, "k", lambda *_: pytest.fail("expired payload must not be sent"))
+    budget = SessionBudget(call_limit=3)
+    run = AgentRuntime(adapter, session_budget=budget, run_budget=RunBudget(max_wall_seconds=4))
+    with pytest.raises(api.ApiError) as exc:
+        run.run(request, state=state, stale_check=lambda: failure == "cancelled" and now[0] > 0)
+    assert exc.value.code == failure and not budget.in_flight
+    if failure == "timeout":
+        assert exc.value.timeout_seconds == 4
+        assert replay_run_record(exc.value.trace_record)["nodes"].count("abort") == 1
+
+
+@pytest.mark.parametrize("case", ["cancel", "stale", "observe"])
+def test_unused_initial_ticket_settled_on_early_exit(case):
+    from types import SimpleNamespace
+    _, state, request = _make_request()
+    cancel = threading.Event()
+    if case == "cancel":
+        cancel.set()
+
+    def fail_prepare(*args, **kwargs):
+        raise ValueError("playbook fixture unavailable")
+
+    budget = SessionBudget(call_limit=3, reserve_usd="0.05")
+    ticket = budget.reserve()
+    cfg = api.ApiConfig(api.GEMINI_ENDPOINT, "gemini-3.8-flash", "gemini")
+    adapter = api.ApiCoach(cfg, "k", lambda *_: pytest.fail("no transport before preparation"))
+    run = AgentRuntime(adapter, session_budget=budget, playbook=SimpleNamespace(search=fail_prepare))
+    with pytest.raises(ValueError if case == "observe" else api.ApiError):
+        run.run(request, state=state, initial_ticket=ticket, cancel=cancel, stale_check=lambda: case == "stale")
+    assert budget.is_settled(ticket) and not budget.in_flight
+    assert budget.attempts == 1 and budget.allocated_usd == Decimal("0.05")
 
 
 def test_agent_progress_preserves_transport_progress_contract():
@@ -590,6 +888,44 @@ def test_stop_or_inspect_after_trial_does_not_force_apply(decision):
     assert res.feedback.agent_report is not None
     assert res.feedback.agent_report.status == "no_edit"
     assert res.feedback.agent_report.can_apply is False
+
+
+@pytest.mark.parametrize("forbidden_first", [True, False])
+def test_explicit_edit_limit_cannot_be_bypassed_by_tool_or_final(forbidden_first):
+    from dataclasses import replace
+
+    _, state, request = _make_request()
+    request = replace(request, question="Lift shadows but do not change exposure.")
+    cfg = api.ApiConfig(api.GEMINI_ENDPOINT, "gemini-3.5-flash", "gemini")
+    calls, renders = [], []
+
+    def transport(config, key, body, cancel):
+        first = not calls
+        calls.append(json.loads(body))
+        target = "exposure_ev" if first == forbidden_first else "shadows"
+        proposal = dict(actions=[dict(operation="add", parameter=target, value=.35)],
+                        workflow=_sample_workflow())
+        if first:
+            return 200, _tool_response("gemini", "propose_and_preview_trial", proposal)
+        return 200, _final_response("gemini", _final_json(**proposal))
+
+    def render(values):
+        renders.append(values)
+        return quantize_srgb(render_edit(np.full((64, 96, 3), .1, dtype=np.float32), values))
+
+    runtime = AgentRuntime(api.ApiCoach(cfg, "test-key", transport=transport), build_default_tool_registry(),
+                           run_budget=RunBudget(max_llm_turns=3))
+    result = runtime.run(request, state=state, render_trial=render)
+    assert len(calls) == 2 and len(renders) == 2
+    assert all(v.exposure_ev == 0 for v in renders) and renders[-1].shadows == .35
+    fb = result.feedback
+    if forbidden_first:
+        assert "No trial was rendered" in json.dumps(calls[1])
+        assert fb.actions[0].parameter == "shadows" and fb.agent_report.can_apply
+        assert not fb.action_notice
+    else:
+        assert not fb.actions and "exposure" in fb.action_notice.lower()
+        assert not fb.agent_report.can_apply
 
 
 def test_policy_blocked_final_actions_are_not_overridden_by_best_trial():
@@ -1857,6 +2193,107 @@ def test_round35_steering_fallback_prefers_in_scope_candidate_and_strict_replay(
         replay_run_record(bad2)
 
 
+@pytest.mark.parametrize("turns,calls,supports_tools", [(2, 5, True), (5, 2, True), (5, 5, False)])
+def test_gate_requires_a_tool_turn_and_a_final_turn(turns, calls, supports_tools):
+    _, state, request = _make_request()
+    sent = []
+
+    def transport(cfg, key, payload, cancel):
+        sent.append(json.loads(payload))
+        return 200, _final_response("gemini", _final_json(
+            actions=[{"operation": "add", "parameter": "exposure_ev", "value": 0.35}],
+            workflow=_sample_workflow("recommend", "visual", "visual"),
+        ))
+
+    adapter = api.ApiCoach(api.ApiConfig(api.GEMINI_ENDPOINT, "gemini-3.8-flash", "gemini"), "k",
+                           transport=transport, supports_tools=supports_tools)
+    result = AgentRuntime(adapter, run_budget=RunBudget(max_llm_turns=turns),
+                          session_budget=SessionBudget(call_limit=calls)).run(
+        request, state=state, render_trial=lambda values: np.full((64, 96, 3), 72 + 80 * values.exposure_ev, dtype=np.uint8),
+    )
+    assert result.turns_used == len(sent) == 1
+    assert result.verification_gate["gate_rejections"] == 0
+    report = result.feedback.agent_report
+    assert report.can_apply and report.trial_preview is not None
+    verified = " ".join(result.feedback.evidence_breakdown["verified"])
+    assert f"{report.score.total:.1f}/100" in verified
+    assert "objective verification checks" not in verified
+
+
+@pytest.mark.parametrize("refine", [True, False])
+def test_steering_can_outweigh_a_higher_score_and_evidence_matches_selected_report(refine):
+    from photocoach.coach_actions import build_candidate_refinement_context
+    from photocoach.state import EditValues
+    from photocoach.telemetry import summarize_trace_diagnostics
+
+    store, state, _ = _make_request()
+    pixels = np.full((64, 96, 3), 72, dtype=np.uint8)
+    ref = build_candidate_refinement_context(
+        "protect_highlights", state.values, EditValues(exposure_ev=0.25, vibrance=0.2),
+        trial_index=1, candidate_score=89.0, candidate_can_apply=True,
+    )
+    request = build_request(state, state, store.events, pixels, pixels, question="Protect highlights.",
+                            source_size=(96, 64), candidate_refinement=ref if refine else None)
+    scoped = [{"operation": "set", "parameter": key, "value": value}
+              for key, value in (("exposure_ev", 0.25), ("vibrance", 0.2), ("highlights", -0.3))]
+    off_scope = [*scoped, {"operation": "set", "parameter": "saturation", "value": 1.1}]
+    visual = _sample_workflow("recommend", "visual", "visual")
+    responses = iter([
+        _tool_response("gemini", "propose_and_preview_trial", {"actions": scoped, "workflow": visual}),
+        _tool_response("gemini", "propose_and_preview_trial", {"actions": off_scope, "workflow": _sample_workflow()}),
+        _final_response("gemini", _final_json(actions=off_scope)),
+    ])
+    adapter = api.ApiCoach(api.ApiConfig(api.GEMINI_ENDPOINT, "gemini-3.8-flash", "gemini"), "k",
+                           transport=lambda *_: (200, next(responses)))
+    result = AgentRuntime(adapter, run_budget=RunBudget(max_llm_turns=3, retouch_mode="full_retouch")).run(
+        request, state=state, render_trial=lambda values: np.full_like(pixels, 72 + 80 * values.exposure_ev),
+    )
+    first, second = result.feedback.trial_candidates
+    assert first.can_apply and second.can_apply and first.score.total < second.score.total
+    selected = first if refine else second
+    assert result.feedback.actions == selected.actions
+    assert result.feedback.agent_report.score == selected.score
+    assert result.feedback.agent_plan.checks == selected.plan.checks
+    assert f"{selected.score.total:.1f}/100" in " ".join(result.feedback.evidence_breakdown["verified"])
+    if refine:
+        assert result.candidate_refinement["within_scope"]
+        assert result.backtracked_trial["reason"] == "final_steering_drift"
+        record = result.to_record(request)
+        assert replay_run_record(record)["backtracked_trial"]["reason"] == "final_steering_drift"
+        assert summarize_trace_diagnostics(record)["backtracked_trial"]["reason"] == "final_steering_drift"
+    else:
+        assert result.backtracked_trial is None
+
+
+def test_final_recheck_uses_the_selected_reports_metrics_with_identical_edit_parameters(monkeypatch):
+    from photocoach import agent_runtime
+
+    _, state, request = _make_request()
+    actions = [{"operation": "add", "parameter": "exposure_ev", "value": 0.25}]
+    responses = iter([
+        _tool_response("gemini", "propose_and_preview_trial", {
+            "actions": actions, "workflow": _sample_workflow("recommend", "visual", "visual"),
+        }),
+        _final_response("gemini", _final_json(actions=actions)),
+    ])
+    adapter = api.ApiCoach(api.ApiConfig(api.GEMINI_ENDPOINT, "gemini-3.8-flash", "gemini"), "k",
+                           transport=lambda *_: (200, next(responses)))
+    evaluate = agent_runtime.evaluate_trial_candidate
+
+    def distinguish_recheck(*args, **kwargs):
+        report, delta = evaluate(*args, **kwargs)
+        return report, {**delta, "highlight_clip_kind": "single_channel"}
+
+    monkeypatch.setattr(agent_runtime, "evaluate_trial_candidate", distinguish_recheck)
+    result = AgentRuntime(adapter, run_budget=RunBudget(max_llm_turns=2)).run(
+        request, state=state, render_trial=lambda values: np.full((64, 96, 3), 72 + 80 * values.exposure_ev, np.uint8)
+    )
+    old, selected = result.feedback.trial_candidates
+    assert old.actions == selected.actions and old.plan.checks != selected.plan.checks
+    assert result.feedback.agent_report is selected.report
+    assert result.clipping_grounding["final_trial_clip_kind"] == selected.metrics_delta["highlight_clip_kind"]
+
+
 def test_adaptive_turn_budget_and_anti_overconfidence_verification_gate():
     from photocoach.agent_runtime import (
         AUTO_CLOUD_MAX_TURNS,
@@ -2916,9 +3353,130 @@ def test_agent_runtime_turn2_budget_exhausted_without_trial_raises_budget_exceed
         run_budget=RunBudget(max_llm_turns=3, max_trial_renders=2),
         session_budget=budget,
     )
-    with pytest.raises(BudgetExceeded, match="Session request limit reached"):
+    with pytest.raises(BudgetExceeded, match="Session request limit reached") as exc_info:
         rt.run(req, state=state)
     assert budget.attempts == 1
+    tr = exc_info.value.trace_record
+    assert isinstance(tr, dict)
+    assert tr["decision"] == "aborted"
+    assert tr["can_apply"] is False
+    assert tr["aborted_reason"] == "Session request limit reached (failed and in-flight calls count)."
+    assert any(s["node"] == "abort" and s["name"] == "budget_exhausted" for s in tr["spans"])
+    replayed = replay_run_record(tr)
+    assert replayed["valid"] is True
+    assert "abort" in replayed["nodes"]
+    assert len(replayed["nodes"]) == len(tr["spans"])
+
+
+def test_agent_runtime_cancelled_run_attaches_no_abort_trace(tmp_path):
+    store = StateStore()
+    state = store.activate(tmp_path / "r49_cancel.ARW", "e" * 64)
+    px = np.full((64, 64, 3), 90, dtype=np.uint8)
+    req = build_request(state, state, [], px, px, question="Analyze exposure.")
+    cfg = api.ApiConfig("https://generativelanguage.googleapis.com/v1beta/models", "gemini-3.8-flash", "gemini")
+    cancel_ev = threading.Event()
+    cancel_ev.set()
+
+    rt = AgentRuntime(
+        api.ApiCoach(cfg, "k", transport=lambda *a: (500, b"{}")),
+        build_default_tool_registry(),
+        run_budget=RunBudget(max_llm_turns=2, max_trial_renders=1),
+        session_budget=SessionBudget(call_limit=2),
+    )
+    with pytest.raises(api.ApiError) as cancel_exc:
+        rt.run(req, state=state, cancel=cancel_ev)
+    assert cancel_exc.value.code == "cancelled"
+    assert getattr(cancel_exc.value, "trace_record", None) is None
+
+    def transport_cancelled(cfg_, key_, payload_, cancel_):
+        raise api.ApiError("cancelled")
+
+    rt2 = AgentRuntime(
+        api.ApiCoach(cfg, "k", transport=transport_cancelled),
+        build_default_tool_registry(),
+        run_budget=RunBudget(max_llm_turns=2, max_trial_renders=1),
+        session_budget=SessionBudget(call_limit=2),
+    )
+    with pytest.raises(api.ApiError) as api_cancel:
+        rt2.run(req, state=state)
+    assert api_cancel.value.code == "cancelled"
+    assert getattr(api_cancel.value, "trace_record", None) is None
+
+
+def test_agent_runtime_turn1_budget_and_non_recoverable_api_error_attach_sanitized_trace(tmp_path):
+    from photocoach.budget import BudgetExceeded, SessionBudget
+    from photocoach.telemetry import format_run_diagnostics_html, format_run_diagnostics_text, summarize_trace_diagnostics
+
+    store = StateStore()
+    state = store.activate(tmp_path / "r49_abort_trace.ARW", "a" * 64)
+    px = np.full((64, 64, 3), 90, dtype=np.uint8)
+    req = build_request(state, state, [], px, px, question="Analyze highlights carefully.")
+    cfg = api.ApiConfig("https://generativelanguage.googleapis.com/v1beta/models", "gemini-3.8-flash", "gemini")
+
+    # Turn-1 BudgetExceeded wrapped as ApiError("rate_limit") keeps sanitized trace_record on __cause__
+    exhausted = SessionBudget(call_limit=0)
+    rt_budget = AgentRuntime(
+        api.ApiCoach(cfg, "k", transport=lambda *a: (500, b"{}")),
+        build_default_tool_registry(),
+        run_budget=RunBudget(max_llm_turns=2, max_trial_renders=1),
+        session_budget=exhausted,
+    )
+    with pytest.raises(api.ApiError) as budget_exc:
+        rt_budget.run(req, state=state)
+    assert isinstance(budget_exc.value.__cause__, BudgetExceeded)
+    b_rec = budget_exc.value.__cause__.trace_record
+    assert isinstance(b_rec, dict) and b_rec["decision"] == "aborted"
+    assert any(s["node"] == "abort" and s["name"] == "budget_exhausted" for s in b_rec["spans"])
+    assert replay_run_record(b_rec)["valid"] is True
+    assert "abort" in replay_run_record(b_rec)["nodes"]
+    b_sum = summarize_trace_diagnostics(b_rec)
+    assert "Stopped early (Not completed)" in format_run_diagnostics_text([b_sum], zh=False)
+    assert "提前中止（未完成）" in format_run_diagnostics_text([b_sum], zh=True)
+    assert "当前会话请求次数已达上限" in format_run_diagnostics_text([b_sum], zh=True)
+    assert "Session request limit reached" not in format_run_diagnostics_text([b_sum], zh=True)
+    assert "#f08b8b" in format_run_diagnostics_html([b_sum], zh=False)
+
+    # Non-recoverable ApiError("authentication") attaches sanitized aborted trace_record
+    def auth_fail(cfg_, key_, payload_, cancel_):
+        return 401, b"{}"
+
+    rt_auth = AgentRuntime(
+        api.ApiCoach(cfg, "k", transport=auth_fail),
+        build_default_tool_registry(),
+        run_budget=RunBudget(max_llm_turns=2, max_trial_renders=1),
+        session_budget=SessionBudget(call_limit=3),
+    )
+    with pytest.raises(api.ApiError) as auth_exc:
+        rt_auth.run(req, state=state)
+    assert auth_exc.value.code == "authentication"
+    a_rec = auth_exc.value.trace_record
+    assert isinstance(a_rec, dict) and a_rec["decision"] == "aborted"
+    assert any(s["node"] == "abort" and s["name"] == "turn_1_authentication" for s in a_rec["spans"])
+    assert replay_run_record(a_rec)["valid"] is True
+
+    # Unrecoverable final invalid_response (no abort span yet) attaches sanitized abort trace
+    prose_turn = 0
+
+    def prose_only(cfg_, key_, payload_, cancel_):
+        nonlocal prose_turn
+        prose_turn += 1
+        if prose_turn == 1:
+            return 200, _tool_response("gemini", "analyze_color_zones", {"region": "whole"})
+        return 200, json.dumps({"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "plain prose only"}]}}]}).encode()
+
+    rt_invalid = AgentRuntime(
+        api.ApiCoach(cfg, "k", transport=prose_only),
+        build_default_tool_registry(),
+        run_budget=RunBudget(max_llm_turns=2, max_trial_renders=1),
+        session_budget=SessionBudget(call_limit=4),
+    )
+    with pytest.raises(api.ApiError) as inv_exc:
+        rt_invalid.run(req, state=state)
+    assert inv_exc.value.code == "invalid_response"
+    i_rec = inv_exc.value.trace_record
+    assert isinstance(i_rec, dict) and i_rec["decision"] == "aborted"
+    assert any(s["node"] == "abort" and s["name"] in ("invalid_response", "turn_2_invalid_response") for s in i_rec["spans"])
+    assert replay_run_record(i_rec)["valid"] is True
 
 
 def test_agent_runtime_mask_stack_grounding_tracking_and_replay_validation():
@@ -3065,9 +3623,1319 @@ def test_agent_runtime_mask_stack_grounding_tracking_and_replay_validation():
     assert replay_run_record(legacy_rec)["mask_stack_grounding"] is None
 
 
+def test_runtime_action_conflict_recovery_partial_reedit_and_convergence():
+    lin = np.full((64, 96, 3), 0.10, dtype=np.float32)
+    lin.setflags(write=False)
+    px = quantize_srgb(render_edit(lin, StateStore().activate(Path("tmp.ARW"), "tmp").values))
+
+    store = StateStore()
+    state = store.activate(Path("mac-rt.ARW"), "hash-mac-rt")
+    req = build_request(state, state, store.events, px, px, question="Build a balanced multi-control edit.", source_size=(96, 64))
+
+    pass1 = [
+        {"operation": "set", "parameter": "exposure_ev", "value": 0.45},
+        {"operation": "set", "parameter": "highlights", "value": -0.20},
+        {"operation": "set", "parameter": "shadows", "value": 0.30},
+    ]
+    partial = [
+        {"operation": "set", "parameter": "contrast", "value": 0.15},
+        {"operation": "set", "parameter": "vibrance", "value": 0.18},
+        {"operation": "set", "parameter": "blacks", "value": -0.08},
+    ]
+    merged = pass1 + partial
+    micro = [{"operation": "set", "parameter": "exposure_ev", "value": 0.47}] + merged[1:]
+
+    turn = 0
+    seen_payloads: list[dict] = []
+
+    def transport(cfg, key, payload_bytes, cancel):
+        nonlocal turn
+        turn += 1
+        seen_payloads.append(json.loads(payload_bytes.decode("utf-8")))
+        if turn == 1:
+            return 200, _tool_response("gemini", "propose_and_preview_trial", {
+                "actions": [
+                    {"operation": "set", "parameter": "exposure_ev", "value": 0.85},
+                    {"operation": "set_curve", "points": [[0.0, 0.0], [0.25, 0.16], [0.50, 0.34], [0.75, 0.58], [1.0, 1.0]]},
+                ],
+                "workflow": _sample_workflow("recommend", "visual", "visual"),
+            })
+        if turn == 2:
+            return 200, _tool_response("gemini", "propose_and_preview_trial", {
+                "actions": pass1, "workflow": _sample_workflow("recommend", "visual", "visual"),
+            })
+        if turn == 3:
+            return 200, _tool_response("gemini", "propose_and_preview_trial", {
+                "actions": partial, "workflow": _sample_workflow("recommend", "visual", "visual"),
+            })
+        if turn == 4:
+            return 200, _tool_response("gemini", "propose_and_preview_trial", {
+                "actions": merged, "workflow": _sample_workflow("recommend", "visual", "visual"),
+            })
+        if turn == 5:
+            return 200, _tool_response("gemini", "propose_and_preview_trial", {
+                "actions": micro, "workflow": _sample_workflow("recommend", "visual", "visual"),
+            })
+        return 200, _final_response("gemini", _final_json(
+            actions=micro, workflow=_sample_workflow("recommend", "visual", "visual"),
+        ))
+
+    cfg = api.ApiConfig("https://generativelanguage.googleapis.com/v1beta/models", "gemini-3.8-flash", "gemini")
+    res = AgentRuntime(
+        api.ApiCoach(cfg, "k", transport=transport),
+        build_default_tool_registry(),
+        run_budget=RunBudget(max_llm_turns=6, max_tool_calls=8, max_trial_renders=5, retouch_mode="full_retouch"),
+    ).run(req, state=state, render_trial=lambda ev: quantize_srgb(render_edit(lin, ev)))
+
+    assert res.turns_used == 6 and res.trial_renders_used == 4
+    rec = res.to_record(req)
+    replayed = replay_run_record(rec)
+    fr = replayed["fault_recovery"]
+    assert fr["action_conflicts_blocked"] == 1
+    assert "exposure_curve_conflict" in fr["action_conflict_kinds"]
+    assert fr["partial_reedit_drops"] == 1
+    assert fr["reedit_convergences"] == 1
+    assert fr["forced_final_reason"] == "reedit_converged"
+    assert any(s.node == "reflect" and s.name == "reedit_converged" for s in res.spans)
+
+    # Confirm baseline reminder surfaced on Turn 4 and retry guidance surfaced on Turn 2.
+    t2_blob = json.dumps(seen_payloads[1])
+    t4_blob = json.dumps(seen_payloads[3])
+    assert "action_conflict" in t2_blob and "exposure_curve_conflict" in t2_blob
+    assert "dropped_prior_edits" in t4_blob and "from baseline" in t4_blob
+
+    # Strict replay validation for new Round 50 fields + legacy compatibility.
+    for mut_fn, pat in (
+        (lambda d: d["diagnostics"]["fault_recovery"].__setitem__("action_conflicts_blocked", True), "action_conflicts_blocked"),
+        (lambda d: d["diagnostics"]["fault_recovery"].__setitem__("action_conflicts_blocked", -1), "action_conflicts_blocked"),
+        (lambda d: d["diagnostics"]["fault_recovery"].__setitem__("partial_reedit_drops", 10**400), "partial_reedit_drops"),
+        (lambda d: d["diagnostics"]["fault_recovery"].__setitem__("reedit_convergences", "1"), "reedit_convergences"),
+        (lambda d: d["diagnostics"]["fault_recovery"].__setitem__("action_conflict_kinds", ["bogus_code"]), "action_conflict_kinds"),
+        (lambda d: d["diagnostics"]["fault_recovery"].__setitem__("action_conflict_kinds", ["no_op_mask"] * 17), "action_conflict_kinds"),
+    ):
+        bad = json.loads(json.dumps(rec))
+        mut_fn(bad)
+        with pytest.raises(ValueError, match=pat):
+            replay_run_record(bad)
+
+    legacy = json.loads(json.dumps(rec))
+    for k in ("action_conflicts_blocked", "action_conflict_kinds", "partial_reedit_drops", "reedit_convergences"):
+        legacy["diagnostics"]["fault_recovery"].pop(k, None)
+    assert replay_run_record(legacy)["valid"] is True
+
+    # Review regressions: duplicate action_conflict_kinds rejected, hue flip != converged,
+    # and restored_controls exemption does NOT mask overshoots or sign flips.
+    dup = json.loads(json.dumps(rec))
+    dup["diagnostics"]["fault_recovery"]["action_conflict_kinds"] = ["no_op_mask", "no_op_mask"]
+    with pytest.raises(ValueError, match="action_conflict_kinds"):
+        replay_run_record(dup)
+
+    from photocoach.agent_runtime import (
+        _assess_reedit_convergence,
+        _detect_trial_oscillation,
+        _extract_non_numeric_signature,
+    )
+    from photocoach.coach_actions import resolve_actions
+
+    base_ev = StateStore().activate(Path("hue.ARW"), "hash-hue").values
+    warm_act, = resolve_actions([
+        {"operation": "set", "parameter": "color_grading.shadows.hue", "value": 30.0},
+        {"operation": "set", "parameter": "color_grading.shadows.saturation", "value": 0.20},
+    ], base_ev)
+    cool_act, = resolve_actions([
+        {"operation": "set", "parameter": "color_grading.shadows.hue", "value": 210.0},
+        {"operation": "set", "parameter": "color_grading.shadows.saturation", "value": 0.20},
+    ], base_ev)
+    conv_hue = _assess_reedit_convergence(
+        prev_paths={"color_grading.shadows.hue", "color_grading.shadows.saturation"},
+        prev_groups={"color"},
+        prev_params={"color_grading.shadows.saturation": 0.20},
+        prev_non_numeric=_extract_non_numeric_signature((warm_act,)),
+        prev_clean=True,
+        curr_paths={"color_grading.shadows.hue", "color_grading.shadows.saturation"},
+        curr_groups={"color"},
+        curr_params={"color_grading.shadows.saturation": 0.20},
+        curr_non_numeric=_extract_non_numeric_signature((cool_act,)),
+        current_can_apply=True,
+        current_clean=True,
+        needs_repair=False,
+        osc_info=None,
+        comparison={"score_delta": 0.0},
+        turn=2,
+        max_turns=5,
+        trials_used=2,
+        max_trials=4,
+    )
+    assert conv_hue["state"] == "progressing" and conv_hue["should_finalize"] is False
+
+    # Overshoot (0.5 -> omitted -> 1.5 / 0.8) must still flag sign_reversal; exact restore (0.5) is exempted;
+    # monotonic downward shift (0.5 -> omitted -> -0.5) has d1*d2 > 0 so is not a sign reversal.
+    assert _detect_trial_oscillation(
+        [("t1",), ("t2",)],
+        [{"exposure_ev": 0.5}, {"contrast": 0.1}],
+        ("t3",),
+        {"exposure_ev": 1.5, "contrast": 0.1},
+        baseline_params={"exposure_ev": 0.0, "contrast": 0.0},
+        restored_controls=frozenset({"exposure_ev"}),
+        current_can_apply=True,
+        is_best=True,
+    ) is not None
+    assert _detect_trial_oscillation(
+        [("t1",), ("t2",)],
+        [{"exposure_ev": 0.5}, {"contrast": 0.1}],
+        ("t3",),
+        {"exposure_ev": 0.8, "contrast": 0.1},
+        baseline_params={"exposure_ev": 0.0, "contrast": 0.0},
+        restored_controls=frozenset({"exposure_ev"}),
+        current_can_apply=True,
+        is_best=True,
+    ) is not None
+    assert _detect_trial_oscillation(
+        [("t1",), ("t2",)],
+        [{"exposure_ev": 0.5}, {"contrast": 0.1}],
+        ("t3",),
+        {"exposure_ev": -0.5, "contrast": 0.1},
+        baseline_params={"exposure_ev": 0.0, "contrast": 0.0},
+        restored_controls=frozenset({"exposure_ev"}),
+        current_can_apply=True,
+        is_best=True,
+    ) is None
+    assert _detect_trial_oscillation(
+        [("t1",), ("t2",)],
+        [{"exposure_ev": 0.5}, {"contrast": 0.1}],
+        ("t3",),
+        {"exposure_ev": 0.5, "contrast": 0.1},
+        baseline_params={"exposure_ev": 0.0, "contrast": 0.0},
+        restored_controls=frozenset({"exposure_ev"}),
+        current_can_apply=True,
+        is_best=True,
+    ) is None
 
 
+def test_agent_runtime_module_split_reexports_dag_purity_and_line_cap():
+    import ast
+    import itertools
+    from pathlib import Path
+    import re
+    import subprocess
+    import sys
+    import typing
+
+    from photocoach import (
+        agent_runtime,
+        agent_runtime_diagnostics,
+        agent_runtime_grounding,
+    )
+
+    pkg_dir = Path(__file__).resolve().parents[1] / "src" / "photocoach"
+    split_mods = (
+        agent_runtime_grounding,
+        agent_runtime_diagnostics,
+        agent_runtime,
+    )
+    for mod in split_mods:
+        fname = f"{mod.__name__.rsplit('.', 1)[-1]}.py"
+        text = (pkg_dir / fname).read_text(encoding="utf-8")
+        assert len(text.splitlines()) <= 2000, f"{fname} exceeds 2,000-line soft cap ({len(text.splitlines())})"
+        assert not re.search(r"#\s*noqa\b", text, re.I), f"{fname} must not contain noqa comments"
+        assert not re.search(r"\btype\s*:\s*ignore\b", text, re.I), f"{fname} must not contain type: ignore comments"
+
+    seen_defs: dict[str, str] = {}
+    for mod in split_mods:
+        mod_short = mod.__name__.rsplit(".", 1)[-1]
+        tree = ast.parse((pkg_dir / f"{mod_short}.py").read_text(encoding="utf-8"), filename=f"{mod_short}.py")
+        for node in tree.body:
+            names: list[str] = []
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                names = [node.name]
+            elif isinstance(node, ast.Assign):
+                names = [t.id for t in node.targets if isinstance(t, ast.Name)]
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                names = [node.target.id]
+            for name in names:
+                assert name not in seen_defs, f"duplicate definition {name} in {seen_defs[name]} and {mod_short}"
+                seen_defs[name] = mod_short
+                if mod is not agent_runtime and not name.startswith("_"):
+                    assert hasattr(agent_runtime, name), f"agent_runtime missing re-export {name}"
+                    assert getattr(agent_runtime, name) is getattr(mod, name), f"identity mismatch for {name}"
+            if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+                typing.get_type_hints(getattr(mod, node.name))
+
+    compat_priv_owners = {
+        "_VALID_BACKTRACK_REASONS": agent_runtime_diagnostics,
+        "_actions_signature": agent_runtime_diagnostics,
+        "_assess_reedit_convergence": agent_runtime_diagnostics,
+        "_baseline_numeric_params": agent_runtime_diagnostics,
+        "_canonical_tool_call_key": agent_runtime_diagnostics,
+        "_detect_trial_oscillation": agent_runtime_diagnostics,
+        "_extract_action_control_paths": agent_runtime_diagnostics,
+        "_extract_non_numeric_signature": agent_runtime_diagnostics,
+        "_extract_numeric_trial_params": agent_runtime_diagnostics,
+        "_oscillation_eps": agent_runtime_diagnostics,
+        "_replay_bounded_float": agent_runtime_diagnostics,
+        "_summarize_tool_call": agent_runtime_diagnostics,
+        "_summarize_turn_diagnostics": agent_runtime_diagnostics,
+    }
+    for compat_priv, owner_mod in compat_priv_owners.items():
+        assert getattr(agent_runtime, compat_priv) is getattr(owner_mod, compat_priv)
+
+    ui_forbidden = {
+        "PySide6", "histogram", "app", "workspace_ui", "coach_view",
+        "preview_view", "theme", "batch_ui", "importlib",
+    }
+    forbidden_by_file = {
+        "agent_runtime_grounding.py": ui_forbidden | {
+            "i18n", "telemetry", "agent_runtime", "agent_runtime_diagnostics",
+            "agent_tools", "agent_memory", "api_coach",
+        },
+        "agent_runtime_diagnostics.py": ui_forbidden | {
+            "i18n", "agent_runtime", "agent_runtime_grounding", "coach_agent", "api_coach",
+        },
+        "agent_runtime.py": ui_forbidden,
+    }
+    for fname, forbidden in forbidden_by_file.items():
+        tree = ast.parse((pkg_dir / fname).read_text(encoding="utf-8"), filename=fname)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                parts = set((node.module or "").split("."))
+                names = {alias.name for alias in node.names}
+                assert not (parts & forbidden), f"{fname} illegally imports from {node.module}"
+                assert not (names & forbidden), f"{fname} illegally imports {sorted(names & forbidden)} from {node.module}"
+                if (node.module or "").split(".")[-1] == "telemetry":
+                    bad_priv = [alias.name for alias in node.names if alias.name.startswith("_VALID_")]
+                    assert not bad_priv, f"{fname} imports private {bad_priv} from telemetry"
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert not (set(alias.name.split(".")) & forbidden), f"{fname} illegally imports {alias.name}"
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "__import__":
+                raise AssertionError(f"{fname} must not call __import__")
+
+    mod_names = ("photocoach.agent_runtime_grounding", "photocoach.agent_runtime_diagnostics", "photocoach.agent_runtime")
+    for order in itertools.permutations(mod_names):
+        stmt = "; ".join(f"import {name}" for name in order)
+        proc = subprocess.run([sys.executable, "-c", stmt], capture_output=True, text=True, check=False, timeout=15)
+        assert proc.returncode == 0, f"cold import order {order} failed: {proc.stderr}"
 
 
+@pytest.mark.parametrize("bad", ["corrupt", "NaN", float("inf"), float("-inf"), True, 10**500])
+def test_grounding_invalid_baselines_are_finite_and_symmetric(bad):
+    from dataclasses import asdict
+    from photocoach.agent_runtime_grounding import GroundingRunTracker
+
+    hist = {
+        "white_percent": bad, "all_white_percent": "123.4", "black_percent": "-2.5",
+        "any_channel_black_percent": "2.347", "all_near_black_percent": bad,
+    }
+    tracker = GroundingRunTracker.from_evidence({
+        "histogram_clipping": hist, "roi_histogram_clipping": hist,
+        "mask_stack": {"active_mask_count": float("inf"), "isolated_mask_count": True},
+        "curve_diagnostics": {"black_point_y": bad},
+    })
+    for prefix in ("whole", "roi"):
+        assert getattr(tracker, f"{prefix}_white_pct") == 0.0
+        assert getattr(tracker, f"{prefix}_all_white_pct") == 100.0
+        assert getattr(tracker, f"{prefix}_black_pct") == 0.0
+        assert getattr(tracker, f"{prefix}_any_black_pct") == 2.35
+        assert getattr(tracker, f"{prefix}_all_near_black_pct") == 0.0
+    assert tracker.baseline_black_y == tracker.baseline_active_masks == tracker.baseline_isolated_masks == 0
+    detail = {}
+    tracker.populate_observe_detail(detail)
+    json.dumps([asdict(tracker), detail], allow_nan=False)
 
 
+def test_grounding_absent_or_invalid_blocks_and_empty_roi():
+    from photocoach.agent_runtime_grounding import GroundingRunTracker
+
+    tracker = GroundingRunTracker.from_evidence({
+        "histogram_clipping": "unavailable", "roi_histogram_clipping": [1],
+        "curve_diagnostics": 42, "mask_stack": ["unknown"],
+        "color_balance": {"zones": {"midtones": "unavailable"}, "neutral_gray": True},
+    })
+    assert tracker == GroundingRunTracker.from_evidence({})
+    assert tracker.roi_white_pct is None
+    assert GroundingRunTracker.from_evidence({"roi_histogram_clipping": {}}).roi_white_pct == 0
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf"), True, "0.6", 10**500])
+def test_grounding_ignores_non_numeric_or_nonfinite_trial_deltas(bad):
+    from photocoach.agent_runtime_grounding import GroundingRunTracker
+
+    tracker = GroundingRunTracker.from_evidence({})
+    detail = {}
+    tracker.record_trial({
+        "all_channels_ceiling_delta": bad, "roi_clipping": {"all_channels_ceiling_delta": bad},
+        "all_channels_floor_delta": bad, "all_channels_near_floor_delta": bad,
+        "roi_shadow_crush": {"all_channels_floor_delta": bad, "all_channels_near_floor_delta": bad,
+                             "after_all_near_black_percent": bad},
+        "moody_shadow_intent": True,
+    }, detail)
+    assert tracker.neutral_blowout_trials == tracker.roi_blowout_trials == 0
+    assert tracker.moody_intent_trials == tracker.roi_shadow_crush_trials == 0
+    assert detail == {}
+    tracker.record_trial({
+        "all_channels_ceiling_delta": 0.010001, "roi_clipping": {"all_channels_ceiling_delta": 0.020001},
+        "all_channels_floor_delta": 0.2, "roi_shadow_crush": {"all_channels_near_floor_delta": 0.08},
+    }, detail)
+    assert tracker.neutral_blowout_trials == tracker.roi_blowout_trials == tracker.roi_shadow_crush_trials == 1
+    assert detail == {"all_channels_ceiling_delta": 0.01, "all_channels_floor_delta": 0.2}
+
+
+def test_grounding_run_tracker_observe_trial_and_finalize_parity():
+    from photocoach.agent_runtime import _values_after_actions
+    from photocoach.agent_runtime_grounding import GroundingRunTracker
+    from photocoach.coach_agent import AgentReport, TrialCandidate, TrialScore, parse_plan
+    from photocoach.state import EditValues
+
+    idle_tracker = GroundingRunTracker.from_evidence({
+        "histogram_clipping": {"highlight_clip_kind": "bogus", "shadow_crush_kind": "bogus", "shadow_chromatic_tone": "bogus"},
+        "curve_diagnostics": {"status": "bogus", "black_point_y": 2.0},
+        "color_balance": {"color_balance_kind": "bogus", "dominant_cast": "bogus"},
+        "mask_stack": {"mask_stack_kind": "bogus", "active_mask_count": 9, "peak_positive_ev": 0.4, "peak_negative_ev": -1.2},
+    })
+    assert idle_tracker.whole_clip_kind == "none"
+    assert idle_tracker.whole_shadow_kind == "none"
+    assert idle_tracker.whole_shadow_tone == "neutral"
+    assert idle_tracker.baseline_curve_status == "identity"
+    assert idle_tracker.baseline_black_y == 1.0
+    assert idle_tracker.baseline_mid_slope == 1.0
+    assert idle_tracker.baseline_active_masks == 4
+    assert idle_tracker.baseline_peak_ev == -1.2
+    assert idle_tracker.roi_clip_kind is None and idle_tracker.roi_balance_kind is None
+
+    idle_obs: dict = {}
+    idle_tracker.populate_observe_detail(idle_obs)
+    assert "curve_status" not in idle_obs
+    assert "roi_highlight_clip_kind" not in idle_obs
+    assert "color_balance_kind" not in idle_obs
+    assert "roi_balance_kind" not in idle_obs
+    assert idle_obs["mask_stack_kind"] == "none" and idle_obs["active_mask_count"] == 4
+
+    active_tracker = GroundingRunTracker.from_evidence({
+        "histogram_clipping": {"highlight_clip_kind": "single_channel", "white_percent": 1.25, "all_white_percent": 0.0},
+        "roi_histogram_clipping": {"highlight_clip_kind": "neutral_blowout", "white_percent": 3.0, "all_white_percent": 1.5, "shadow_crush_kind": "blocked_blacks", "shadow_chromatic_tone": "neutral", "black_percent": 2.0, "any_channel_black_percent": 2.5, "all_near_black_percent": 4.0},
+        "curve_diagnostics": {"status": "washed_black", "black_point_y": 0.12, "midtone_max_slope": 1.6},
+        "color_balance": {"color_balance_kind": "midtone_cast", "dominant_cast": "warm_amber", "zones": {"midtones": {"chroma": 12.5}}, "neutral_gray": {"chroma": 5.0}},
+        "roi_color_balance": {"color_balance_kind": "skin_tone_shift", "dominant_cast": "green_cast"},
+        "mask_stack": {"mask_stack_kind": "isolated_stack", "active_mask_count": 2, "isolated_mask_count": 2, "overlap_fraction": 0.25, "peak_positive_ev": 0.8},
+    })
+    active_obs: dict = {}
+    active_tracker.populate_observe_detail(active_obs)
+    assert active_obs["curve_status"] == "washed_black"
+    assert active_obs["roi_highlight_clip_kind"] == "neutral_blowout"
+    assert active_obs["roi_shadow_crush_kind"] == "blocked_blacks"
+    assert active_obs["color_balance_kind"] == "midtone_cast"
+    assert active_obs["roi_balance_kind"] == "skin_tone_shift"
+    assert active_obs["mask_stack_kind"] == "isolated_stack" and active_obs["mask_overlap_percent"] == 25.0
+    assert active_tracker.whole_white_pct == 1.25
+    assert active_tracker.whole_all_white_pct == 0.0
+    assert active_tracker.roi_white_pct == 3.0
+    assert active_tracker.roi_all_white_pct == 1.5
+    assert active_tracker.roi_black_pct == 2.0
+    assert active_tracker.roi_any_black_pct == 2.5
+    assert active_tracker.roi_all_near_black_pct == 4.0
+    assert active_tracker.whole_midtone_chroma == 12.5
+    assert active_tracker.whole_neutral_chroma == 5.0
+    assert active_tracker.baseline_isolated_masks == 2
+
+    ref_detail: dict = {}
+    active_tracker.record_trial({
+        "chromatic_ceiling_only": True,
+        "highlight_clip_kind": "single_channel",
+        "all_channels_ceiling_delta": 0.0,
+        "moody_shadow_intent": True,
+        "chromatic_shadow_only": True,
+        "shadow_crush_kind": "single_channel_shadow",
+        "shadow_chromatic_tone": "warm_split_tone",
+        "all_channels_floor_delta": 0.01,
+        "shadow_grounding": {"guard_triggered": False},
+        "roi_shadow_crush": {
+            "all_channels_floor_delta": 0.08,
+            "all_channels_near_floor_delta": 0.01,
+            "after_kind": "blocked_blacks",
+            "after_chromatic_tone": "neutral",
+            "after_all_near_black_percent": 9.5,
+        },
+        "curve_grounding": {"status": "matte_film_intent", "curve_changed": True, "matte_film_intent": True, "black_point_y": 0.12, "midtone_max_slope": 1.1},
+        "color_balance_grounding": {"color_balance_kind": "creative_grade_intent", "dominant_cast": "teal_cyan", "creative_grade_intent": True, "color_balance_changed": True},
+        "mask_stack_grounding": {"mask_stack_kind": "backdrop_halo_bleed", "backdrop_bleed_kind": "low_luma_backdrop", "guard_triggered": True, "triggered_issues": ["backdrop_halo_bleed"], "active_mask_count": 1, "overlap_fraction": 0.0, "peak_positive_ev": 0.9},
+    }, ref_detail)
+    assert active_tracker.chromatic_only_trials == 1
+    assert active_tracker.chromatic_shadow_only_trials == 1
+    assert active_tracker.moody_intent_trials == 1
+    assert active_tracker.roi_shadow_crush_trials == 1
+    assert active_tracker.matte_intent_trials == 1
+    assert active_tracker.creative_grade_trials == 1
+    assert active_tracker.backdrop_bleed_trials == 1
+    assert ref_detail["roi_shadow_crush_kind"] == "blocked_blacks"
+    assert ref_detail["backdrop_bleed_kind"] == "low_luma_backdrop"
+
+    plan = parse_plan({
+        "version": 1, "decision": "recommend", "objective": "Test finalize asymmetry",
+        "findings": [{"region": "whole", "observation": "ok", "interpretation": "ok", "category": "technical", "confidence": "high"}],
+        "checks": [{"region": "whole", "metric": "mean_luminance", "direction": "increase", "expectation": "brighter"}],
+        "uncertainty": "none",
+    })
+    cand = TrialCandidate(
+        1, (), plan, AgentReport("review", True),
+        {
+            "highlight_clip_kind": "single_channel",
+            "shadow_crush_kind": "single_channel_shadow",
+            "shadow_chromatic_tone": "warm_split_tone",
+            "curve_grounding": {"status": "clean", "black_point_y": 0.02, "midtone_max_slope": 1.3},
+            "color_balance_grounding": {"color_balance_kind": "split_tone_clean", "dominant_cast": "warm_amber"},
+            "mask_stack_grounding": {"mask_stack_kind": "isolated_stack", "active_mask_count": 2, "overlap_fraction": 0.1, "peak_positive_ev": 0.4, "backdrop_bleed_kind": "none"},
+        },
+        TrialScore(80.0, 80.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+        rendered=True,
+    )
+    blocked_out = active_tracker.finalize_diagnostics(
+        final_cand_match=cand,
+        unblocked_cand_match=None,
+        final_actions=(),
+        final_policy_blocked=True,
+        live_ev=EditValues(),
+        goal="",
+        question="",
+        values_after_actions_fn=_values_after_actions,
+    )
+    assert blocked_out["clipping_grounding"]["final_trial_clip_kind"] == "single_channel"
+    assert blocked_out["shadow_grounding"]["final_trial_shadow_kind"] == "single_channel_shadow"
+    assert blocked_out["curve_grounding"]["final_curve_status"] is None
+    assert blocked_out["color_balance_grounding"]["final_trial_balance_kind"] is None
+    assert blocked_out["mask_stack_grounding"]["final_stack_kind"] is None
+
+    from photocoach.coach_actions import resolve_actions
+
+    curve_acts = resolve_actions([
+        {"operation": "set_curve", "points": [[0.0, 0.05], [0.5, 0.52], [1.0, 1.0]]},
+        {"operation": "set", "parameter": "contrast", "value": 0.1},
+    ], EditValues())
+    unblocked_curve_fallback = active_tracker.finalize_diagnostics(
+        final_cand_match=None,
+        unblocked_cand_match=None,
+        final_actions=curve_acts,
+        final_policy_blocked=False,
+        live_ev=EditValues(),
+        goal="",
+        question="",
+        values_after_actions_fn=_values_after_actions,
+    )
+    assert unblocked_curve_fallback["curve_grounding"]["final_curve_status"] == "clean"
+    assert unblocked_curve_fallback["curve_grounding"]["final_black_point_y"] == 0.05
+    assert unblocked_curve_fallback["curve_grounding"]["final_midtone_max_slope"] is not None
+
+
+def test_runtime_multipair_mask_conflict_dedupes_span_codes_and_recovers():
+    lin = np.full((64, 96, 3), 0.10, dtype=np.float32)
+    lin.setflags(write=False)
+    px = quantize_srgb(render_edit(lin, StateStore().activate(Path("tmp.ARW"), "tmp").values))
+
+    store = StateStore()
+    state = store.activate(Path("mac-mp.ARW"), "hash-mac-mp")
+    req = build_request(state, state, store.events, px, px, question="Add clean directional light.", source_size=(96, 64))
+
+    bad_acts = [
+        {
+            "operation": "create_mask", "kind": "linear", "name": "Lin +",
+            "start": [0.50, 0.10], "end": [0.50, 0.55], "exposure_ev": 0.60,
+            "warmth": 0.0, "highlights": 0.0, "shadows": 0.0, "inverted": False,
+            "angle": 0.0, "feather": 0.0, "luma_min": 0.0, "luma_max": 1.0,
+            "luma_feather": 0.15, "edge_aware": False,
+        },
+        {
+            "operation": "create_mask", "kind": "linear", "name": "Lin -",
+            "start": [0.50, 0.55], "end": [0.50, 0.10], "exposure_ev": -0.60,
+            "warmth": 0.0, "highlights": 0.0, "shadows": 0.0, "inverted": True,
+            "angle": 0.0, "feather": 0.0, "luma_min": 0.0, "luma_max": 1.0,
+            "luma_feather": 0.15, "edge_aware": False,
+        },
+        {
+            "operation": "create_mask", "kind": "radial", "name": "Warm +",
+            "start": [0.05, 0.15], "end": [0.40, 0.85], "exposure_ev": 0.0,
+            "warmth": 0.45, "highlights": 0.0, "shadows": 0.0, "inverted": False,
+            "angle": 0.0, "feather": 0.80, "luma_min": 0.0, "luma_max": 1.0,
+            "luma_feather": 0.15, "edge_aware": False,
+        },
+        {
+            "operation": "create_mask", "kind": "radial", "name": "Warm -",
+            "start": [0.06, 0.16], "end": [0.39, 0.84], "exposure_ev": 0.0,
+            "warmth": -0.45, "highlights": 0.0, "shadows": 0.0, "inverted": False,
+            "angle": 0.0, "feather": 0.80, "luma_min": 0.0, "luma_max": 1.0,
+            "luma_feather": 0.15, "edge_aware": False,
+        },
+    ]
+    clean_acts = [
+        {
+            "operation": "create_mask", "kind": "radial", "name": "Subject Key",
+            "start": [0.25, 0.20], "end": [0.75, 0.80], "exposure_ev": 0.42,
+            "warmth": 0.08, "highlights": 0.05, "shadows": 0.15, "inverted": False,
+            "angle": 0.0, "feather": 0.85, "luma_min": 0.10, "luma_max": 0.90,
+            "luma_feather": 0.10, "edge_aware": True,
+        },
+        {
+            "operation": "create_mask", "kind": "radial", "name": "Ambient Falloff",
+            "start": [0.20, 0.15], "end": [0.80, 0.85], "exposure_ev": -0.20,
+            "warmth": -0.05, "highlights": 0.0, "shadows": -0.05, "inverted": True,
+            "angle": 0.0, "feather": 0.85, "luma_min": 0.0, "luma_max": 1.0,
+            "luma_feather": 0.15, "edge_aware": False,
+        },
+    ]
+
+    turn = 0
+    seen_payloads: list[dict] = []
+
+    def transport(cfg, key, payload_bytes, cancel):
+        nonlocal turn
+        turn += 1
+        seen_payloads.append(json.loads(payload_bytes.decode("utf-8")))
+        if turn == 1:
+            return 200, _tool_response("gemini", "propose_and_preview_trial", {
+                "actions": bad_acts, "workflow": _sample_workflow("recommend", "visual", "visual"),
+            })
+        if turn == 2:
+            return 200, _tool_response("gemini", "propose_and_preview_trial", {
+                "actions": clean_acts, "workflow": _sample_workflow("recommend", "visual", "visual"),
+            })
+        return 200, _final_response("gemini", _final_json(
+            actions=clean_acts, workflow=_sample_workflow("recommend", "visual", "visual"),
+        ))
+
+    cfg = api.ApiConfig("https://generativelanguage.googleapis.com/v1beta/models", "gemini-3.8-flash", "gemini")
+    res = AgentRuntime(
+        api.ApiCoach(cfg, "k", transport=transport),
+        build_default_tool_registry(),
+        run_budget=RunBudget(max_llm_turns=5, max_tool_calls=6, max_trial_renders=4, retouch_mode="full_retouch"),
+    ).run(req, state=state, render_trial=lambda ev: quantize_srgb(render_edit(lin, ev)))
+
+    assert res.trial_renders_used == 1
+    rec = res.to_record(req)
+    replayed = replay_run_record(rec)
+    assert replayed["valid"] is True
+    fr = replayed["fault_recovery"]
+    assert fr["action_conflicts_blocked"] == 1
+    assert fr["action_conflict_kinds"] == ["local_mask_self_cancel"]
+
+    blocked_spans = [
+        s for s in res.spans
+        if s.node == "trial_render" and s.status == "blocked" and s.detail.get("error") == "action_conflict"
+    ]
+    assert len(blocked_spans) == 1
+    assert blocked_spans[0].detail["conflict_codes"] == ["local_mask_self_cancel"]
+
+    t2_blob = json.dumps(seen_payloads[1])
+    for name in ("Lin +", "Lin -", "Warm +", "Warm -"):
+        assert name in t2_blob
+
+
+def test_agent_runtime_multi_factor_tiebreak_and_ledger_diversity_replay():
+    import copy
+    lin = np.full((64, 96, 3), 0.18, dtype=np.float32)
+    store = StateStore()
+    store.activate(Path("diversity.arw"), "d" * 64, base_rendering="natural_v1")
+    state = store.current
+    px = quantize_srgb(render_edit(lin, state.values))
+    req = build_request(state, state, store.events, px, px, question="Give options", source_size=(96, 64))
+    api = __import__("photocoach.api_coach", fromlist=["ApiCoach"])
+    act_1 = [{"operation": "set", "parameter": "exposure_ev", "value": 0.30}]
+    act_2 = [{"operation": "set", "parameter": "exposure_ev", "value": 0.32}]  # near-duplicate of act_1
+    act_3 = [{"operation": "set", "parameter": "shadows", "value": 0.35}]      # distinct alternative
+    turn = 0
+
+    def transport(_cfg, _key, _payload, _cancel):
+        nonlocal turn
+        turn += 1
+        if turn == 1:
+            return 200, _tool_response("gemini", "propose_and_preview_trial", {
+                "actions": act_1, "workflow": _sample_workflow("recommend", "visual", "visual"),
+            })
+        if turn == 2:
+            # Distinct alternative first so Round 50 reedit_converged doesn't stop before Trial #3
+            return 200, _tool_response("gemini", "propose_and_preview_trial", {
+                "actions": act_3, "workflow": _sample_workflow("recommend", "visual", "visual"),
+            })
+        if turn == 3:
+            return 200, _tool_response("gemini", "propose_and_preview_trial", {
+                "actions": act_2, "workflow": _sample_workflow("recommend", "visual", "visual"),
+            })
+        return 200, _final_response("gemini", _final_json(
+            actions=act_3, workflow=_sample_workflow("recommend", "visual", "visual"),
+        ))
+
+    cfg = api.ApiConfig("https://generativelanguage.googleapis.com/v1beta/models", "gemini-3.8-flash", "gemini")
+    res = AgentRuntime(
+        api.ApiCoach(cfg, "k", transport=transport),
+        build_default_tool_registry(),
+        run_budget=RunBudget(max_llm_turns=5, max_tool_calls=6, max_trial_renders=4, retouch_mode="full_retouch"),
+    ).run(req, state=state, render_trial=lambda ev: quantize_srgb(render_edit(lin, ev)))
+
+    assert res.trial_renders_used == 3
+    rec = res.to_record(req)
+    replayed = replay_run_record(rec)
+    assert replayed["valid"] is True
+    ledger_rows = replayed["trial_ledger"]
+    assert len(ledger_rows) == 3
+    assert all(isinstance(r.get("rank"), int) and 1 <= r["rank"] <= 3 for r in ledger_rows)
+    # Near-duplicate between Trial 1 (0.30 EV) and Trial 3 (0.32 EV) is recorded cleanly
+    assert any(r.get("near_duplicate_of") in (1, 3) for r in ledger_rows if r["trial_index"] in (1, 3))
+
+    # Replay rejects invalid rank and self-referencing near_duplicate_of
+    bad_rank = copy.deepcopy(rec)
+    bad_rank["diagnostics"]["trial_ledger"][0]["rank"] = 99
+    with pytest.raises(ValueError, match="trial_ledger.rank"):
+        replay_run_record(bad_rank)
+
+    bad_dup = copy.deepcopy(rec)
+    row0 = bad_dup["diagnostics"]["trial_ledger"][0]
+    row0["near_duplicate_of"] = row0["trial_index"]
+    with pytest.raises(ValueError, match="trial_ledger.near_duplicate_of"):
+        replay_run_record(bad_dup)
+
+
+def test_per_run_render_cache_exact_identity_isolation_and_bounds():
+    from concurrent.futures import CancelledError
+    from photocoach.agent_runtime_cache import PerRunRenderCache
+    from photocoach.detail import DetailControls
+    from photocoach.gradients import LinearGradient
+    from photocoach.imaging import RawOptions
+    from photocoach.lens import LensCorrections
+    from photocoach.state import EditValues
+
+    calls: list[EditValues] = []
+    returned_buf: np.ndarray | None = None
+    fail_next = False
+    bad_next: object = None
+    cancel = threading.Event()
+    stale_flag = {"stale": False}
+
+    def render_fn(vals: EditValues) -> np.ndarray:
+        nonlocal returned_buf, fail_next, bad_next
+        calls.append(vals)
+        if fail_next:
+            fail_next = False
+            raise RuntimeError("boom")
+        if bad_next is not None:
+            out = bad_next
+            bad_next = None
+            return out  # type: ignore[return-value]
+        val = int(round(max(0.0, min(255.0, 100.0 + vals.exposure_ev * 50.0))))
+        returned_buf = np.full((8, 12, 3), val, dtype=np.uint8)
+        return returned_buf
+
+    cache = PerRunRenderCache(
+        render_fn,
+        cancel=cancel,
+        stale_check=lambda: stale_flag["stale"],
+        max_entries=3,
+        max_bytes=3 * 8 * 12 * 3,
+    )
+
+    ev_35 = EditValues(exposure_ev=0.35)
+    ev_35_same = EditValues(exposure_ev=0.35)
+    ev_3501 = EditValues(exposure_ev=0.3501)
+    ev_goal = EditValues(exposure_ev=0.35, goal="warm mood")
+    ev_mask = EditValues(
+        exposure_ev=0.35,
+        local_gradients=(LinearGradient(id="g1", name="Sky", start=(0.0, 0.0), end=(0.0, 0.5), exposure_ev=-0.2),),
+    )
+    ev_detail = EditValues(exposure_ev=0.35, detail=DetailControls(sharpening=20.0))
+    ev_ca = EditValues(exposure_ev=0.35, lens_corrections=LensCorrections(ca_red=0.1))
+    ev_wb = EditValues(exposure_ev=0.35, raw_options=RawOptions(wb_mode="custom", wb_gains=(1.1, 1.0, 0.9)))
+
+    # 1. Exact hit returns independent copy; mutating caller copy or renderer buffer cannot corrupt cache.
+    out1 = cache(ev_35)
+    assert len(calls) == 1 and cache.misses == 1 and cache.hits == 0
+    expected_val = int(out1[0, 0, 0])
+    out1[:] = 255
+    assert returned_buf is not None
+    returned_buf[:] = 1
+    out2 = cache(ev_35_same)
+    assert len(calls) == 1 and cache.hits == 1
+    assert np.all(out2 == expected_val)
+
+    # 2. Full EditValues identity: near-duplicates and metadata/sub-struct changes never collide.
+    for distinct in (ev_3501, ev_goal, ev_mask, ev_detail, ev_ca, ev_wb):
+        before_len = len(calls)
+        cache(distinct)
+        assert len(calls) == before_len + 1
+    assert cache.evictions >= 4
+
+    # 3. Error / invalid outputs never poison the cache.
+    ev_err = EditValues(exposure_ev=0.9)
+    fail_next = True
+    with pytest.raises(RuntimeError, match="boom"):
+        cache(ev_err)
+    before_len = len(calls)
+    valid_after_err = cache(ev_err)
+    assert len(calls) == before_len + 1 and np.all(valid_after_err == 145)
+
+    for idx, bad_payload in enumerate((
+        np.zeros((8, 12, 3), dtype=np.float32),
+        np.zeros((8, 12), dtype=np.uint8),
+        np.zeros((769, 10, 3), dtype=np.uint8),
+        "not-an-array",
+    )):
+        ev_bad = EditValues(exposure_ev=1.1 + idx * 0.1)
+        bad_next = bad_payload
+        assert cache(ev_bad) is bad_payload
+        before_len = len(calls)
+        recovered = cache(ev_bad)
+        assert len(calls) == before_len + 1 and recovered.dtype == np.uint8
+
+    # 4. Non-EditValues passthrough skips cache.
+    sentinel = object()
+    bad_next = np.full((8, 12, 3), 7, dtype=np.uint8)
+    before_len = len(calls)
+    out_s = cache(sentinel)  # type: ignore[arg-type]
+    assert len(calls) == before_len + 1 and out_s is not None and np.all(out_s == 7)
+
+    # 5. Byte bound rejects oversized single entry without evicting valid entries or caching it.
+    tiny_cache = PerRunRenderCache(render_fn, cancel=cancel, max_entries=4, max_bytes=100)
+    ev_big = EditValues(exposure_ev=0.25)
+    tiny_cache(ev_big)
+    tiny_cache(ev_big)
+    assert tiny_cache.hits == 0 and tiny_cache.misses == 2
+
+    # 6. Cancel and stale checks fail closed even on a cache hit and prevent caching after miss.
+    ev_hit = EditValues(exposure_ev=0.5)
+    cache(ev_hit)
+    cancel.set()
+    with pytest.raises(CancelledError):
+        cache(ev_hit)
+    cancel.clear()
+    stale_flag["stale"] = True
+    with pytest.raises(CancelledError):
+        cache(ev_hit)
+
+    # Stale triggered during in-flight render must raise CancelledError and not populate cache.
+    stale_flag["stale"] = False
+    mid_calls = 0
+
+    def stale_during_render(vals: EditValues) -> np.ndarray:
+        nonlocal mid_calls
+        mid_calls += 1
+        if mid_calls == 1:
+            stale_flag["stale"] = True
+        return np.full((8, 12, 3), 120, dtype=np.uint8)
+
+    mid_cache = PerRunRenderCache(stale_during_render, cancel=threading.Event(), stale_check=lambda: stale_flag["stale"])
+    ev_mid = EditValues(exposure_ev=0.4)
+    with pytest.raises(CancelledError):
+        mid_cache(ev_mid)
+    stale_flag["stale"] = False
+    mid_cache(ev_mid)
+    assert mid_calls == 2 and mid_cache.hits == 0
+
+
+def test_agent_runtime_render_cache_reuses_exact_pixels_and_revalidates_checks():
+    from photocoach.api_coach import ModelTurnResponse
+    from photocoach.coach import CoachFeedback, CoachRequest
+    from photocoach.state import EditValues
+    from types import SimpleNamespace
+
+    def _make_lin() -> np.ndarray:
+        h, w = 80, 120
+        yy, xx = np.meshgrid(np.linspace(0.0, 1.0, h, dtype=np.float32), np.linspace(0.0, 1.0, w, dtype=np.float32), indexing="ij")
+        base = 0.05 + 0.07 * (1.0 - yy) + 0.03 * np.sin(xx * 6.28318)
+        return np.clip(np.stack([base * 1.02, base, base * 0.96], axis=-1), 0.0, 1.0).astype(np.float32)
+
+    lin = _make_lin()
+    true_base = quantize_srgb(render_edit(lin, EditValues(base_rendering="natural_v1")))
+    # Intentionally distinct sentinel preview to verify baseline is rendered via render_trial, never blindly substituted.
+    sentinel_preview = np.full_like(true_base, 250)
+
+    def _wf(direction: str, expectation: str = "Adjust brightness.") -> dict:
+        return {
+            "version": 1,
+            "decision": "recommend",
+            "objective": "Adjust exposure.",
+            "findings": [{"region": "whole", "observation": "Tone observed.", "interpretation": "Test.", "category": "technical", "confidence": "medium"}],
+            "checks": [{"region": "whole", "metric": "mean_luminance", "direction": direction, "expectation": expectation}],
+            "uncertainty": "Verify visually.",
+        }
+
+    def _trial_resp(cid: str, actions: list[dict], wf: dict) -> ModelTurnResponse:
+        tc = ToolCall(cid, "propose_and_preview_trial", {"actions": actions, "workflow": wf})
+        return ModelTurnResponse(
+            tool_calls=(tc,), final_feedback=None,
+            raw_assistant_message={"role": "assistant", "content": "", "tool_calls": [tc]},
+            input_tokens=None, output_tokens=None, live_photo_response=False,
+        )
+
+    def _final_resp(req: CoachRequest, actions: list[dict], wf: dict) -> ModelTurnResponse:
+        from photocoach.coach_actions import resolve_actions
+        from photocoach.coach_agent import parse_plan
+        plan = parse_plan(wf)
+        resolved = resolve_actions(actions, EditValues.from_dict(req.parameters), (120, 80)) if actions else ()
+        fb = CoachFeedback(
+            photo_id=req.photo_id, session_id=req.session_id, state_version=req.state_version,
+            main_change=plan.objective, reason="ok", next_step_or_stop="review",
+            observe_and_stop_when=plan.uncertainty, evidence=("obs",), source="scripted",
+            answer=plan.objective, question=req.question, actions=resolved, action_notice="", agent_plan=plan,
+        )
+        return ModelTurnResponse(
+            tool_calls=(), final_feedback=fb, raw_assistant_message={"role": "assistant", "content": "{}"},
+            input_tokens=None, output_tokens=None, live_photo_response=False,
+        )
+
+    class _Adapter:
+        supports_tools = True
+
+        def __init__(self, steps):
+            self._steps = list(steps)
+            self._i = 0
+            self.config = SimpleNamespace(protocol="ollama", model="scripted", max_output_tokens=0, timeout_seconds=30.0)
+
+        def step(self, request, _sys, _msgs, _tools, *, force_final_schema=False, **_kw):
+            fn = self._steps[min(self._i, len(self._steps) - 1)]
+            self._i += 1
+            return fn(request, force_final_schema)
+
+    a35 = [{"operation": "set", "parameter": "exposure_ev", "value": 0.35}]
+    a37 = [{"operation": "set", "parameter": "exposure_ev", "value": 0.37}]
+
+    def _run(steps, *, preview=None, photo_id="p1", runtime_obj=None):
+        store = StateStore()
+        state = store.activate(Path(f"{photo_id}.raw"), "a" * 64, base_rendering="natural_v1")
+        px = true_base if preview is None else preview
+        req = build_request(state, state, [], px, px, source_size=(120, 80), question="Retouch exposure.")
+        calls: list[EditValues] = []
+
+        def rfn(vals: EditValues) -> np.ndarray:
+            calls.append(vals)
+            return quantize_srgb(render_edit(lin, vals))
+
+        rt = runtime_obj or AgentRuntime(
+            _Adapter(steps), build_default_tool_registry(),
+            run_budget=RunBudget(max_llm_turns=5, max_tool_calls=12, max_trial_renders=4, retouch_mode="full_retouch"),
+        )
+        res = rt.run(req, state=state, render_trial=rfn)
+        return res, req, calls
+
+    # R1: near-duplicate (+0.35 -> +0.37) reuses baseline only: 4 -> 3 actual renders, sentinel NOT substituted.
+    r1_res, r1_req, r1_calls = _run([
+        lambda req, ff: _final_resp(req, a35, _wf("increase")) if ff else _trial_resp("t1", a35, _wf("increase")),
+        lambda req, ff: _final_resp(req, a35, _wf("increase")) if ff else _trial_resp("t2", a37, _wf("increase")),
+        lambda req, ff: _final_resp(req, a37, _wf("increase")),
+    ], preview=sentinel_preview)
+    assert len(r1_calls) == 3
+    assert [round(v.exposure_ev, 2) for v in r1_calls] == [0.0, 0.35, 0.37]
+    assert r1_res.feedback.agent_report is not None and r1_res.feedback.agent_report.can_apply is True
+    fin_span = next(s for s in r1_res.spans if s.node == "finalize")
+    assert fin_span.detail["render_cache_hits"] == 1
+    assert fin_span.detail["render_cache_misses"] == 3
+    assert fin_span.detail["render_cache_evictions"] == 0
+    assert fin_span.detail["render_cache_key_policy"] == "exact_edit_values"
+    assert replay_run_record(r1_res.to_record(r1_req))["valid"] is True
+
+    # R2: identical actions with reworded check reuse both baseline and trial: 4 -> 2 actual renders.
+    r2_res, r2_req, r2_calls = _run([
+        lambda req, ff: _final_resp(req, a35, _wf("increase")) if ff else _trial_resp("t1", a35, _wf("increase")),
+        lambda req, ff: _final_resp(req, a35, _wf("increase")) if ff else _trial_resp("t2", a35, _wf("increase", "Brighten overall.")),
+        lambda req, ff: _final_resp(req, a35, _wf("increase", "Brighten overall.")),
+    ])
+    assert len(r2_calls) == 2
+    assert r2_res.feedback.agent_report is not None and r2_res.feedback.agent_report.can_apply is True
+    r2_fin = next(s for s in r2_res.spans if s.node == "finalize")
+    assert r2_fin.detail["render_cache_hits"] == 2 and r2_fin.detail["render_cache_misses"] == 2
+
+    # C4: identical actions with opposite checks reuse pixels (4 -> 2) AND evaluate checks freshly with distinct verdicts.
+    c4_res, _c4_req, c4_calls = _run([
+        lambda req, ff: _final_resp(req, a35, _wf("increase")) if ff else _trial_resp("t1", a35, _wf("increase")),
+        lambda req, ff: _final_resp(req, a35, _wf("increase")) if ff else _trial_resp("t2", a35, _wf("decrease", "Darken.")),
+        lambda req, ff: _final_resp(req, a35, _wf("increase")),
+    ])
+    assert len(c4_calls) == 2
+    assert len(c4_res.trial_ledger) == 2
+    t1, t2 = c4_res.trial_ledger[0], c4_res.trial_ledger[1]
+    assert t1["can_apply"] is True and t1["score"]["total"] == 84.0
+    assert t2["can_apply"] is False and t2["score"]["total"] == 0.0
+
+    # Cross-run isolation: reusing the same AgentRuntime instance does NOT share cached renders across runs.
+    shared_adapter = _Adapter([
+        lambda req, ff: _final_resp(req, a35, _wf("increase")) if ff else _trial_resp("t1", a35, _wf("increase")),
+        lambda req, ff: _final_resp(req, a35, _wf("increase")),
+        lambda req, ff: _final_resp(req, a35, _wf("increase")) if ff else _trial_resp("t2", a35, _wf("increase")),
+        lambda req, ff: _final_resp(req, a35, _wf("increase")),
+    ])
+    shared_rt = AgentRuntime(
+        shared_adapter, build_default_tool_registry(),
+        run_budget=RunBudget(max_llm_turns=5, max_tool_calls=12, max_trial_renders=4, retouch_mode="full_retouch"),
+    )
+    _, _, run1_calls = _run([], photo_id="photo-1", runtime_obj=shared_rt)
+    _, _, run2_calls = _run([], photo_id="photo-2", runtime_obj=shared_rt)
+    assert len(run1_calls) == 2 and len(run2_calls) == 2
+
+    # Zero-noise on non-trial stop run.
+    stop_wf = {
+        "version": 1, "decision": "stop", "objective": "Already balanced.",
+        "findings": [{"region": "whole", "observation": "OK.", "interpretation": "Keep.", "category": "technical", "confidence": "medium"}],
+        "checks": [{"region": "whole", "metric": "visual", "direction": "visual", "expectation": "Unchanged."}],
+        "uncertainty": "None.",
+    }
+    stop_res, _stop_req, stop_calls = _run([lambda req, ff: _final_resp(req, [], stop_wf)])
+    assert stop_calls == []
+    stop_fin = next(s for s in stop_res.spans if s.node == "finalize")
+    assert "render_cache_hits" not in stop_fin.detail
+    assert "render_cache_misses" not in stop_fin.detail
+
+
+def test_agent_runtime_render_cache_preserves_stall_recovery_and_repair():
+    from photocoach.api_coach import ModelTurnResponse
+    from photocoach.coach import CoachFeedback
+    from photocoach.coach_actions import resolve_actions
+    from photocoach.coach_agent import parse_plan
+    from photocoach.state import EditValues
+    from types import SimpleNamespace
+
+    h, w = 80, 120
+    yy, xx = np.meshgrid(np.linspace(0.0, 1.0, h, dtype=np.float32), np.linspace(0.0, 1.0, w, dtype=np.float32), indexing="ij")
+    base = 0.05 + 0.07 * (1.0 - yy) + 0.03 * np.sin(xx * 6.28318)
+    lin = np.clip(np.stack([base * 1.02, base, base * 0.96], axis=-1), 0.0, 1.0).astype(np.float32)
+    px = quantize_srgb(render_edit(lin, EditValues(base_rendering="natural_v1")))
+    store = StateStore()
+    state = store.activate(Path("c1.raw"), "c" * 64, base_rendering="natural_v1")
+    req = build_request(state, state, [], px, px, source_size=(w, h), question="Balanced full retouch.")
+
+    wf = {
+        "version": 1, "decision": "recommend", "objective": "Balance tones.",
+        "findings": [{"region": "whole", "observation": "Low tones.", "interpretation": "Lift.", "category": "technical", "confidence": "medium"}],
+        "checks": [{"region": "whole", "metric": "mean_luminance", "direction": "increase", "expectation": "Increase luminance."}],
+        "uncertainty": "Verify visually.",
+    }
+    a35 = [{"operation": "set", "parameter": "exposure_ev", "value": 0.35}]
+    a_better = [
+        {"operation": "set", "parameter": "exposure_ev", "value": 0.35},
+        {"operation": "set", "parameter": "shadows", "value": 0.25},
+        {"operation": "set", "parameter": "highlights", "value": -0.15},
+        {"operation": "set", "parameter": "vibrance", "value": 0.18},
+    ]
+
+    def _tc(cid: str, acts: list[dict]) -> ModelTurnResponse:
+        tc = ToolCall(cid, "propose_and_preview_trial", {"actions": acts, "workflow": wf})
+        return ModelTurnResponse(tool_calls=(tc,), final_feedback=None, raw_assistant_message={"role": "assistant", "content": "", "tool_calls": [tc]}, input_tokens=None, output_tokens=None, live_photo_response=False)
+
+    def _fin(acts: list[dict]) -> ModelTurnResponse:
+        plan = parse_plan(wf)
+        resolved = resolve_actions(acts, EditValues.from_dict(req.parameters), (w, h))
+        fb = CoachFeedback(
+            photo_id=req.photo_id, session_id=req.session_id, state_version=req.state_version,
+            main_change=plan.objective, reason="ok", next_step_or_stop="review",
+            observe_and_stop_when=plan.uncertainty, evidence=("obs",), source="scripted",
+            answer=plan.objective, question=req.question, actions=resolved, action_notice="", agent_plan=plan,
+        )
+        return ModelTurnResponse(tool_calls=(), final_feedback=fb, raw_assistant_message={"role": "assistant", "content": "{}"}, input_tokens=None, output_tokens=None, live_photo_response=False)
+
+    ff_seen: list[bool] = []
+    steps = [
+        lambda: _tc("t1", a35),
+        lambda: _tc("t2", a35),
+        lambda: _tc("t3", a_better),
+        lambda: _fin(a_better),
+    ]
+
+    class _Adapter:
+        supports_tools = True
+        config = SimpleNamespace(protocol="ollama", model="scripted", max_output_tokens=0, timeout_seconds=30.0)
+
+        def step(self, _req, _sys, _msgs, _tools, *, force_final_schema=False, **_kw):
+            ff_seen.append(bool(force_final_schema))
+            if force_final_schema:
+                return _fin(a35)
+            return steps[len(ff_seen) - 1]()
+
+    render_calls = 0
+
+    def rfn(vals: EditValues) -> np.ndarray:
+        nonlocal render_calls
+        render_calls += 1
+        return quantize_srgb(render_edit(lin, vals))
+
+    res = AgentRuntime(
+        _Adapter(), build_default_tool_registry(),
+        run_budget=RunBudget(max_llm_turns=8, max_tool_calls=32, max_trial_renders=7, retouch_mode="full_retouch"),
+    ).run(req, state=state, render_trial=rfn)
+    assert ff_seen == [False, False, False, False]
+    assert res.fault_recovery["repeated_tool_calls_blocked"] == 1
+    assert len(res.trial_ledger) == 2
+    assert res.feedback.agent_report is not None
+    assert len(res.feedback.actions[0].changes) == 4
+    assert render_calls == 3  # baseline rendered once, a35 once, a_better once
+
+
+def test_agent_runtime_cache_module_hygiene():
+    import ast
+    import itertools
+    import re
+    import subprocess
+    import sys
+    import typing
+    from photocoach import agent_runtime_cache
+
+    cache_path = Path(__file__).resolve().parents[1] / "src" / "photocoach" / "agent_runtime_cache.py"
+    text = cache_path.read_text(encoding="utf-8")
+    assert len(text.splitlines()) <= 2000
+    assert not re.search(r"#\s*noqa\b", text, re.I)
+    assert not re.search(r"\btype\s*:\s*ignore\b", text, re.I)
+    tree = ast.parse(text, filename="agent_runtime_cache.py")
+    forbidden = {"PySide6", "histogram", "app", "workspace_ui", "coach_view", "preview_view", "theme", "batch_ui"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            parts = set((node.module or "").split("."))
+            assert not (parts & forbidden)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                assert not (set(alias.name.split(".")) & forbidden)
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+            typing.get_type_hints(getattr(agent_runtime_cache, node.name))
+    for order in itertools.permutations(("photocoach.agent_runtime_cache", "photocoach.agent_runtime")):
+        stmt = "; ".join(f"import {name}" for name in order)
+        proc = subprocess.run([sys.executable, "-c", stmt], capture_output=True, text=True, check=False, timeout=15)
+        assert proc.returncode == 0, proc.stderr
+
+
+def test_auto_trial_budget_exhaustion_prunes_and_preserves_controls():
+    from types import SimpleNamespace
+    from photocoach.agent_runtime import resolve_run_budget
+    from photocoach.agent_runtime_cache import (
+        prune_exhausted_trial_tools,
+        should_finalize_trial_budget_exhausted,
+    )
+    from photocoach.api_coach import ModelTurnResponse
+    from photocoach.coach import CoachFeedback
+    from photocoach.coach_actions import resolve_actions
+    from photocoach.coach_agent import parse_plan
+    from photocoach.state import EditValues
+
+    # Direct helper checks: custom untouched, auto prunes only consumes_trial=True.
+    all_tools = build_default_tool_registry().specs()
+    assert len(all_tools) == 9
+    assert prune_exhausted_trial_tools(all_tools, turn_policy="custom", trial_count=4, max_trial_renders=4) == all_tools
+    assert prune_exhausted_trial_tools(all_tools, turn_policy="auto", trial_count=3, max_trial_renders=4) == all_tools
+    pruned = prune_exhausted_trial_tools(all_tools, turn_policy="auto", trial_count=4, max_trial_renders=4)
+    assert len(pruned) == 8 and all(not t.consumes_trial for t in pruned)
+    assert "inspect_region_100pct" in {t.name for t in pruned}
+    assert not should_finalize_trial_budget_exhausted(
+        turn_policy="custom",
+        trial_count=4,
+        max_trial_renders=4,
+        turn_tool_rows=[{"name": "propose_and_preview_trial", "ok": False, "error": "trial_limit"}],
+        unresolved_failed_tools={"propose_and_preview_trial": "trial_limit"},
+        best_cand=None,
+        trial_history=[],
+        inspected_100pct=False,
+        inspected_corner_100pct=False,
+    )
+
+    h, w = 80, 120
+    yy, xx = np.meshgrid(np.linspace(0.0, 1.0, h, dtype=np.float32), np.linspace(0.0, 1.0, w, dtype=np.float32), indexing="ij")
+    base = 0.05 + 0.07 * (1.0 - yy) + 0.03 * np.sin(xx * 6.28318)
+    lin = np.clip(np.stack([base * 1.02, base, base * 0.96], axis=-1), 0.0, 1.0).astype(np.float32)
+    px = quantize_srgb(render_edit(lin, EditValues(base_rendering="natural_v1")))
+
+    wf = {
+        "version": 1, "decision": "recommend", "objective": "Balance exposure cleanly.",
+        "findings": [{"region": "whole", "observation": "Low tones.", "interpretation": "Lift.", "category": "technical", "confidence": "medium"}],
+        "checks": [{"region": "whole", "metric": "mean_luminance", "direction": "increase", "expectation": "Increase luminance."}],
+        "uncertainty": "Verify visually.",
+    }
+    wf_vis = {
+        **wf, "objective": "Sharpen gently after 100% check.",
+        "checks": [{"region": "whole", "metric": "visual", "direction": "visual", "expectation": "Check edges."}],
+    }
+    a_ev = lambda v: [{"operation": "set", "parameter": "exposure_ev", "value": v}]
+    a_best = [
+        {"operation": "set", "parameter": "exposure_ev", "value": 0.35},
+        {"operation": "set", "parameter": "shadows", "value": 0.25},
+        {"operation": "set", "parameter": "highlights", "value": -0.15},
+        {"operation": "set", "parameter": "vibrance", "value": 0.18},
+    ]
+    a_detail = [{"operation": "set", "parameter": "detail.sharpening", "value": 25.0}]
+    a_ol_7 = [
+        a_ev(0.20),
+        [{"operation": "set", "parameter": "shadows", "value": 0.25}],
+        [{"operation": "set", "parameter": "contrast", "value": 0.18}],
+        [{"operation": "set", "parameter": "vibrance", "value": 0.22}],
+        [{"operation": "set", "parameter": "highlights", "value": -0.20}],
+        [{"operation": "set", "parameter": "exposure_ev", "value": 0.35}, {"operation": "set", "parameter": "shadows", "value": 0.20}],
+        a_best,
+    ]
+
+    def _tc(cid, acts, wf_doc=wf):
+        return ToolCall(cid, "propose_and_preview_trial", {"actions": acts, "workflow": wf_doc})
+
+    def _mresp(calls):
+        return ModelTurnResponse(
+            tool_calls=tuple(calls), final_feedback=None,
+            raw_assistant_message={"role": "assistant", "content": "", "tool_calls": list(calls)},
+            input_tokens=None, output_tokens=None, live_photo_response=False,
+        )
+
+    def _fresp(req, acts, wf_doc=wf):
+        plan = parse_plan(wf_doc)
+        resolved = resolve_actions(acts, EditValues.from_dict(req.parameters), (w, h)) if acts else ()
+        fb = CoachFeedback(
+            photo_id=req.photo_id, session_id=req.session_id, state_version=req.state_version,
+            main_change=plan.objective, reason="ok", next_step_or_stop="review",
+            observe_and_stop_when=plan.uncertainty, evidence=("obs",), source="scripted",
+            answer=plan.objective, question=req.question, actions=resolved, action_notice="", agent_plan=plan,
+        )
+        return ModelTurnResponse(
+            tool_calls=(), final_feedback=fb, raw_assistant_message={"role": "assistant", "content": "{}"},
+            input_tokens=None, output_tokens=None, live_photo_response=False,
+        )
+
+    def _run(proto, fn, *, turn_policy="auto", custom_max_turns=None, custom_max_trials=None):
+        store = StateStore()
+        state = store.activate(Path(f"{proto}.raw"), "b" * 64, base_rendering="natural_v1")
+        req = build_request(state, state, [], px, px, source_size=(w, h), question="Give this photo a balanced full retouch.")
+        offered_log: list[list[str]] = []
+        ff_log: list[bool] = []
+        n = {"c": 0}
+
+        class _A:
+            supports_tools = True
+            config = SimpleNamespace(protocol=proto, model="scripted", max_output_tokens=0, timeout_seconds=30.0)
+
+            def step(self, r, _sys, _msgs, tools, *, force_final_schema=False, **_kw):
+                n["c"] += 1
+                names = [t.name for t in tools]
+                offered_log.append(names)
+                ff_log.append(bool(force_final_schema))
+                return fn(n["c"], r, names, bool(force_final_schema))
+
+        rb = resolve_run_budget(
+            proto, turn_policy=turn_policy, custom_max_turns=custom_max_turns,
+            custom_max_trials=custom_max_trials, retouch_mode="full_retouch", timeout_seconds=30.0,
+        )
+        res = AgentRuntime(_A(), build_default_tool_registry(), run_budget=rb).run(
+            req, state=state, render_trial=lambda vals: quantize_srgb(render_edit(lin, vals)),
+            render_crop_100pct=lambda x, y, s=128, apply_current_edits=True: (px[:64, :64].copy(), {"ok": True}),
+        )
+        return res, req, offered_log, ff_log
+
+    # 1. Cloud Auto faithful: Turn 1 exhausts 4/4 -> Turn 2 prunes propose_and_preview_trial -> finalizes in 2 calls (was 5).
+    r1, r1_req, r1_off, r1_ff = _run("gemini", lambda c, r, names, ff: (
+        _fresp(r, a_best) if (ff or (c > 1 and "propose_and_preview_trial" not in names))
+        else _mresp([_tc("t1", a_ev(0.20)), _tc("t2", a_ev(0.30)), _tc("t3", a_ev(0.40)), _tc("t4", a_best)]) if c == 1
+        else _mresp([_tc(f"tx{c}", a_ev(0.5 + 0.05 * c))])
+    ))
+    assert r1.turns_used == 2 and r1.trial_renders_used == 4
+    assert "propose_and_preview_trial" in r1_off[0] and "propose_and_preview_trial" not in r1_off[1]
+    assert "inspect_region_100pct" in r1_off[1]
+    assert r1.feedback.agent_report is not None and r1.feedback.agent_report.can_apply is True
+    assert replay_run_record(r1.to_record(r1_req))["valid"] is True
+
+    # 2. Ollama Auto faithful: Turns 1-2 exhaust 7/7 -> Turn 3 prunes -> finalizes in 3 calls (was 8).
+    r2, _r2_req, r2_off, _r2_ff = _run("ollama", lambda c, r, names, ff: (
+        _fresp(r, a_best) if (ff or (c > 2 and "propose_and_preview_trial" not in names))
+        else _mresp([_tc(f"t{i+1}", a_ol_7[i]) for i in range(4)]) if c == 1
+        else _mresp([_tc(f"t{i+1}", a_ol_7[i]) for i in range(4, 7)]) if c == 2
+        else _mresp([_tc(f"tx{c}", a_ev(0.45 + 0.05 * c))])
+    ))
+    assert r2.turns_used == 3 and r2.trial_renders_used == 7
+    assert "propose_and_preview_trial" in r2_off[1] and "propose_and_preview_trial" not in r2_off[2]
+
+    # 3. Cloud Auto adversarial ignores pruning -> requires 2 consecutive trial_limit-only turns (5 -> 4).
+    r3, r3_req, _r3_off, r3_ff = _run("gemini", lambda c, r, names, ff: (
+        _fresp(r, a_best) if ff
+        else _mresp([_tc("t1", a_ev(0.20)), _tc("t2", a_ev(0.30)), _tc("t3", a_ev(0.40)), _tc("t4", a_best)]) if c == 1
+        else _mresp([_tc(f"tx{c}", a_ev(0.5 + 0.05 * c))])
+    ))
+    assert r3.turns_used == 4 and r3_ff == [False, False, False, True]
+    assert r3.fault_recovery["forced_final_reason"] == "trial_budget_exhausted"
+    assert replay_run_record(r3.to_record(r3_req))["valid"] is True
+
+    # 3b. Single dead-end trial_limit turn followed by recovery 100% inspection MUST preserve inspection.
+    r3b, _r3b_req, r3b_off, r3b_ff = _run("gemini", lambda c, r, names, ff: (
+        _fresp(r, a_best) if ff
+        else _mresp([_tc("t1", a_ev(0.20)), _tc("t2", a_ev(0.30)), _tc("t3", a_ev(0.40)), _tc("t4", a_best)]) if c == 1
+        else _mresp([_tc("tx2", a_ev(0.55))]) if c == 2
+        else _mresp([ToolCall("insp3", "inspect_region_100pct", {"x_norm": 0.5, "y_norm": 0.5, "size_px": 128})]) if c == 3
+        else _fresp(r, a_best)
+    ))
+    assert r3b.turns_used == 4 and len(r3b.feedback.inspected_crops) == 1
+    assert "propose_and_preview_trial" not in r3b_off[2] and r3b_ff == [False, False, False, False]
+    assert r3b.fault_recovery["forced_final_reason"] == ""
+
+    # 3c. Consecutive streak resets on a prose turn.
+    r3c, _r3c_req, _r3c_off, r3c_ff = _run("gemini", lambda c, r, names, ff: (
+        _fresp(r, a_best) if ff
+        else _mresp([_tc("t1", a_ev(0.20)), _tc("t2", a_ev(0.30)), _tc("t3", a_ev(0.40)), _tc("t4", a_best)]) if c == 1
+        else ModelTurnResponse(tool_calls=(), final_feedback=None, raw_assistant_message={"role": "assistant", "content": "Thinking."}, input_tokens=None, output_tokens=None, live_photo_response=False) if c == 3
+        else _mresp([_tc(f"tx{c}", a_ev(0.5 + 0.05 * c))])
+    ))
+    assert r3c.turns_used == 5 and r3c.fault_recovery["forced_final_reason"] == ""
+
+    # 3d. Older clean best + latest blocked trial MUST NOT trigger trial_budget_exhausted.
+    r3d, _r3d_req, _r3d_off, _r3d_ff = _run("gemini", lambda c, r, names, ff: (
+        _fresp(r, a_ev(0.25)) if ff
+        else _mresp([
+            _tc("t1", a_ev(0.25)),
+            _tc("t2", [{"operation": "set", "parameter": "shadows", "value": 0.25}]),
+            _tc("t3", [{"operation": "set", "parameter": "contrast", "value": 0.18}]),
+            _tc("t4", a_ev(-0.50)),
+        ]) if c == 1
+        else _mresp([_tc(f"tx{c}", a_ev(0.5 + 0.05 * c))])
+    ))
+    assert r3d.turns_used == 5 and r3d.fault_recovery["forced_final_reason"] != "trial_budget_exhausted"
+
+    # 3e. Older clean best + latest warned trial MUST NOT trigger trial_budget_exhausted.
+    from photocoach.coach_agent import TrialCandidate, TrialScore, AgentReport
+    assert not should_finalize_trial_budget_exhausted(
+        turn_policy="auto",
+        trial_count=4,
+        max_trial_renders=4,
+        turn_tool_rows=[{"name": "propose_and_preview_trial", "ok": False, "error": "trial_limit"}],
+        unresolved_failed_tools={"propose_and_preview_trial": "trial_limit"},
+        best_cand=TrialCandidate(1, (), parse_plan(wf), AgentReport("review", True, warnings=()), {}, TrialScore(88.0, 80.0, 0.0, 0.0, 8.0, 1, 1, 0, 0), rendered=True),
+        latest_cand=TrialCandidate(4, (), parse_plan(wf), AgentReport("review", True, warnings=("clipping",)), {}, TrialScore(54.0, 80.0, 30.0, 0.0, 4.0, 1, 1, 1, 0), rendered=True),
+        trial_history=[],
+        inspected_100pct=False,
+        inspected_corner_100pct=False,
+        consecutive_trial_limit_turns=2,
+    )
+
+    # 3f. Pending ca_requires_100pct gate alongside exhausted trials MUST NOT trigger trial_budget_exhausted.
+    r3f, _r3f_req, _r3f_off, _r3f_ff = _run("gemini", lambda c, r, names, ff: (
+        _fresp(r, a_best) if ff
+        else _mresp([_tc("tca", [{"operation": "set", "parameter": "lens_corrections.ca_red", "value": 0.2}], wf_vis), _tc("t1", a_ev(0.20)), _tc("t2", a_ev(0.30)), _tc("t3", a_ev(0.40)), _tc("t4", a_best)]) if c == 1
+        else _mresp([_tc(f"tx{c}", [{"operation": "set", "parameter": "lens_corrections.ca_red", "value": 0.2 + 0.05 * c}], wf_vis)])
+    ))
+    assert r3f.turns_used == 5 and r3f.fault_recovery["forced_final_reason"] != "trial_budget_exhausted"
+
+    # 4. Control: genuine late 100% inspection after trial exhaustion still executes.
+    r4, _r4_req, r4_off, r4_ff = _run("gemini", lambda c, r, names, ff: (
+        _fresp(r, a_best) if ff
+        else _mresp([_tc("t1", a_ev(0.20)), _tc("t2", a_ev(0.30)), _tc("t3", a_ev(0.40)), _tc("t4", a_best)]) if c == 1
+        else _mresp([ToolCall("insp", "inspect_region_100pct", {"x_norm": 0.5, "y_norm": 0.5, "size_px": 128})]) if c == 2
+        else _fresp(r, a_best)
+    ))
+    assert r4.turns_used == 3 and len(r4.feedback.inspected_crops) == 1
+    assert "propose_and_preview_trial" not in r4_off[1] and r4_ff == [False, False, False]
+
+    # 5. Control: pending detail_requires_100pct gate alongside exhausted trials does NOT force trial_budget_exhausted.
+    r5, _r5_req, _r5_off, _r5_ff = _run("gemini", lambda c, r, names, ff: (
+        _fresp(r, a_best) if ff
+        else _mresp([_tc("td", a_detail, wf_vis), _tc("t1", a_ev(0.20)), _tc("t2", a_ev(0.30)), _tc("t3", a_ev(0.40)), _tc("t4", a_best)]) if c == 1
+        else _mresp([_tc(f"tx{c}", [{"operation": "set", "parameter": "detail.sharpening", "value": 25.0 + c}], wf_vis)])
+    ))
+    assert r5.fault_recovery["forced_final_reason"] != "trial_budget_exhausted"
+
+    # 6. Control: all-blocked (no passing candidate) does NOT force trial_budget_exhausted.
+    r6, _r6_req, _r6_off, _r6_ff = _run("gemini", lambda c, r, names, ff: (
+        _fresp(r, a_ev(-0.50)) if ff
+        else _mresp([_tc("t1", a_ev(-0.20)), _tc("t2", a_ev(-0.30)), _tc("t3", a_ev(-0.40)), _tc("t4", a_ev(-0.50))]) if c == 1
+        else _mresp([_tc(f"tx{c}", a_ev(-0.55 - 0.05 * c))])
+    ))
+    assert r6.fault_recovery["forced_final_reason"] != "trial_budget_exhausted"
+    assert r6.turns_used == 5
+
+    # 7. Control: custom budget remains completely untouched.
+    r7, _r7_req, r7_off, _r7_ff = _run("gemini", lambda c, r, names, ff: (
+        _fresp(r, a_best) if (ff or (c > 1 and "propose_and_preview_trial" not in names))
+        else _mresp([_tc("t1", a_ev(0.25)), _tc("t2", a_best)]) if c == 1
+        else _mresp([_tc(f"tx{c}", a_ev(0.55 + 0.05 * c))])
+    ), turn_policy="custom", custom_max_turns=5, custom_max_trials=2)
+    assert r7.turns_used == 5 and all("propose_and_preview_trial" in o for o in r7_off[:-1])
+    assert r7.fault_recovery["forced_final_reason"] != "trial_budget_exhausted"

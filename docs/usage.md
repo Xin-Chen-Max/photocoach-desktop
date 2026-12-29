@@ -22,9 +22,9 @@ Export writes the current edit as JPEG or 16-bit TIFF with an sRGB ICC profile. 
 
 ## Manual coaching
 
-Expand the bottom Coach pane and open **Choose coach**. Select a saved connection/model, configure **Cloud connections**, or open **Local models**. Opening these controls does not send a photograph.
+Open the right-side **Coach** dock and open **Choose coach**. Select a saved connection/model, configure **Cloud connections**, or open **Local models**. Opening these controls does not send a photograph.
 
-Type a question or choose a common question. Enter adds a line; Ctrl+Enter or **Analyze photo** starts the manual flow. **More / Edit goal** reveals an optional goal. **Usage and diagnostics** contains budgets and troubleshooting.
+Type a question or choose a starter question. Enter adds a line; Ctrl+Enter (`⌘Return` on macOS) or **Analyze photo** starts the manual flow. **More / Edit goal** reveals an optional goal. **Usage and diagnostics** contains budgets and troubleshooting.
 
 The cloud review shows the destination, model, matching preview images and editing context before sending. The original RAW, source path and source EXIF/GPS are not attached. Text entered into the goal or question is part of the displayed request. Provider retention rules and possible charges still apply. Session-only direct sending requires an explicit choice and is reset by connection changes or restart.
 
@@ -40,7 +40,7 @@ Local inference does not use an API key or the cloud dollar budget. It has a sep
 
 ## Settings and credentials
 
-Nonsecret connection settings live under `%LOCALAPPDATA%/PhotoCoach`, outside the repository and photo projects. A cloud key can be session-only, explicitly saved to Windows Credential Manager, or resolved from a named environment variable. There is no fallback between key sources. JSON settings, model metadata and projects do not contain key values. Startup restores configuration without reading the credential vault or contacting providers.
+Nonsecret connection settings live under `%LOCALAPPDATA%\PhotoCoach` (Windows), `~/Library/Application Support/PhotoCoach` (macOS), or `$XDG_DATA_HOME/PhotoCoach` (Linux), outside the repository and photo projects. A cloud key can be session-only, explicitly saved to Windows Credential Manager / macOS Keychain, or resolved from a named environment variable. There is no fallback between key sources. JSON settings, model metadata and projects do not contain key values. Startup restores configuration without reading the credential vault or contacting providers.
 
 Deleting/changing a connection does not erase photo projects or local model downloads. Session budgets are application guards, not a provider billing guarantee. Restarting resets local counters, not provider charges or quota.
 

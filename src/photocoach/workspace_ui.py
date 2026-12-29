@@ -1,27 +1,30 @@
 """Workspace presentation and widget construction. The window owns business callbacks."""
-from PySide6.QtCore import QEvent, Qt
+from PySide6.QtCore import QEvent, QSize, Qt
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QGroupBox, QLabel, QToolButton,
     QMenu, QPushButton, QSplitter, QProgressBar, QFrame, QDialog, QDialogButtonBox,
     QFormLayout, QComboBox, QCheckBox, QScrollArea, QTabWidget, QListWidget,
-    QLineEdit, QSlider, QSpinBox, QDoubleSpinBox, QSizePolicy)
+    QLineEdit, QSlider, QSpinBox, QDoubleSpinBox, QSizePolicy, QStackedWidget)
 from .i18n import get_language, tr
+from .platform_support import native_shortcut_text
 from .imaging import (DEFAULT_EXPORT_LONG_EDGE, DEFAULT_JPEG_QUALITY, ExportOptions,
                       MAX_EXPORT_LONG_EDGE, MIN_EXPORT_LONG_EDGE, export_target_size)
 from .workspace_widgets import ToolSection, ParameterLabel
 from .coach_view import CoachResponsePanel, ElidedLabel, QuestionInput
 from .preview_view import ImageView, PhotoToolbar, ZOOM_PRESETS
 from .histogram import HistogramView
-from .edit_controls import EditSlider, DraftGainSpinBox
+from .edit_controls import DraftGainSpinBox, EditComboBox, EditSlider
 from .color_mixer_ui import ColorMixerEditor
 from .color_grading_ui import ColorGradingEditor
 from .curve import CurveEditor
 from .lens_ui import LensEditor
 from .detail_ui import DetailEditor
-from .state import IDENTITY_CURVE
+from .state import EditValues, IDENTITY_CURVE
 from .gradient_ui import GradientEditor,GradientController
 from .spots_ui import SpotEditor, SpotController
 from .snapshots_ui import SnapshotsPanel
 from .presets_ui import PresetsPanel
+from .home_ui import HomePage
+from .ui_icons import brand_icon, icon, label_icon
 
 
 _SHORTCUT_GROUPS: tuple[tuple[str, str, tuple[tuple[str, str, str, str], ...]], ...] = (
@@ -29,6 +32,9 @@ _SHORTCUT_GROUPS: tuple[tuple[str, str, tuple[tuple[str, str, str, str], ...]], 
         "Navigation / Comparison",
         "导航与对比",
         (
+            ("PhotoCoach", "PhotoCoach", "Use the toolbar logo to return home without closing the current edit.", "点击工具栏图标返回首页，保留当前编辑。"),
+            ("Esc", "Esc", "On Home, close the sample comparison or resume the current edit.", "在首页退出样片对比，或继续编辑当前照片。"),
+            ("F / Esc", "F / Esc", "Press F on the canvas to hide or restore the side panels. Esc leaves Focus view after active tools are dismissed.", "在画布按 F 隐藏或恢复侧栏。按 Esc 先退出当前工具，再退出专注模式。"),
             ("Hold \\", "长按 \\", "Temporarily peek Before (Baseline or active A/B snapshot) without changing history.", "按住 \\ 键临时查看原片基准（或当前 A/B 对比快照），不产生历史记录。"),
             ("Space + Drag", "空格 + 拖动", "Pan around the canvas while zoomed in (works even during mask or spot editing).", "放大时拖动画布平移（在局部蒙版或污点修复状态下同样可用）。"),
             ("Ctrl + Wheel", "Ctrl + 滚轮", "Zoom in or out centered under the cursor.", "以鼠标指针为中心缩放画面。"),
@@ -41,7 +47,9 @@ _SHORTCUT_GROUPS: tuple[tuple[str, str, tuple[tuple[str, str, str, str], ...]], 
         "Editing / History",
         "调色与历史",
         (
-            ("Double-click slider", "双击滑块", "Reset any adjustment slider to its neutral or default value (1 Undo step).", "将任意调色滑块复位至中性或默认值（记为 1 步可撤销操作）。"),
+            ("F2 / Enter", "F2 / Enter", "Type a value on any editing slider. Enter confirms, Esc cancels. Apply white balance separately.", "选中任意调参滑杆，按 F2 或回车输入数值。回车确认，Esc 取消。白平衡需单独应用。"),
+            ("Arrows / PgUp / PgDn", "方向键 / 翻页键", "Hold to adjust a slider in one step. Esc cancels. Tap to make separate changes.", "按住连续调整滑杆，松开算一步。按 Esc 取消，单次点按可逐格微调。"),
+            ("Double-click slider", "双击滑块", "Reset one slider. Esc cancels a drag. Only applied edits enter history.", "双击复位一个滑杆，拖动中按 Esc 取消。已应用的调整才记入历史。"),
             ("Ctrl+Z", "Ctrl+Z", "Undo the last committed edit.", "撤销上一步已提交的修改。"),
             ("Ctrl+Shift+Z / Y", "Ctrl+Shift+Z / Y", "Redo the previously undone edit.", "重做已撤销的修改。"),
             ("Ctrl+O", "Ctrl+O", "Open a Sony .ARW or Nikon .NEF RAW photo (read-only).", "打开 Sony .ARW 或 Nikon .NEF 原始照片（严格只读）。"),
@@ -107,8 +115,8 @@ class ShortcutsHelpDialog(QDialog):
         self.setMinimumSize(380, 280)
 
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(10, 10, 10, 10)
-        outer.setSpacing(8)
+        outer.setContentsMargins(16, 14, 16, 14)
+        outer.setSpacing(10)
 
         self.intro_label = QLabel()
         self.intro_label.setProperty("secondary", True)
@@ -145,10 +153,7 @@ class ShortcutsHelpDialog(QDialog):
                 key_label.setWordWrap(True)
                 key_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
                 key_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
-                key_label.setStyleSheet(
-                    "background:#353535;border:1px solid #525252;border-radius:4px;"
-                    "padding:2px 8px;font-weight:600;color:#f0f0f0;"
-                )
+                key_label.setObjectName("shortcutKey")
                 desc_label = QLabel()
                 desc_label.setTextFormat(Qt.TextFormat.PlainText)
                 desc_label.setWordWrap(True)
@@ -171,6 +176,7 @@ class ShortcutsHelpDialog(QDialog):
         body.addStretch(1)
 
         self.scroll.setWidget(content)
+        content.setAutoFillBackground(False)
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         self.close_button = buttons.button(QDialogButtonBox.StandardButton.Close)
@@ -232,8 +238,8 @@ class ShortcutsHelpDialog(QDialog):
         for group, title_en, title_zh in self._group_boxes:
             group.setTitle(title_zh if zh else title_en)
         for key_label, desc_label, (key_en, key_zh, desc_en, desc_zh) in self._shortcut_rows:
-            key_label.setText(key_zh if zh else key_en)
-            desc_label.setText(desc_zh if zh else desc_en)
+            key_label.setText(native_shortcut_text(key_zh if zh else key_en))
+            desc_label.setText(native_shortcut_text(desc_zh if zh else desc_en))
         self.notes_group.setTitle(tr("Editing notes", "编辑说明", lang))
         self.notes_label.setText(_EDITING_NOTES_ZH if zh else _EDITING_NOTES_EN)
         if self.close_button is not None:
@@ -271,23 +277,19 @@ class ExportDialog(QDialog):
         screen = self.screen()
         available = screen.availableGeometry() if screen is not None else None
         if available is not None:
-            self.resize(min(490, max(400, available.width() - 40)), min(480, max(280, available.height() - 60)))
+            self.resize(min(510, max(400, available.width() - 40)), min(500, max(280, available.height() - 60)))
         else:
             self.resize(480, 460)
         self.setMinimumWidth(400)
 
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(12, 12, 12, 12)
-        outer.setSpacing(10)
+        outer.setContentsMargins(18, 16, 18, 16)
+        outer.setSpacing(14)
 
         self.dimensions_label = QLabel()
         self.dimensions_label.setObjectName("exportDimensionsPreview")
         self.dimensions_label.setTextFormat(Qt.TextFormat.PlainText)
         self.dimensions_label.setWordWrap(True)
-        self.dimensions_label.setStyleSheet(
-            "background:#222222;border:1px solid #3c3c3c;border-radius:4px;"
-            "padding:8px 10px;color:#9fc6ff;font-weight:600;"
-        )
         outer.addWidget(self.dimensions_label)
 
         self.scroll = QScrollArea()
@@ -401,12 +403,14 @@ class ExportDialog(QDialog):
         body_layout.addStretch(1)
 
         self.scroll.setWidget(body)
+        body.setAutoFillBackground(False)
 
         button_row = QHBoxLayout()
         button_row.addStretch(1)
         self.cancel_button = QPushButton("Cancel")
         self.cancel_button.clicked.connect(self.reject)
         self.confirm_button = QPushButton("Choose filename and export…")
+        label_icon(self.confirm_button, "export", "#10243b")
         self.confirm_button.setObjectName("exportAction")
         self.confirm_button.setDefault(True)
         self.confirm_button.clicked.connect(self.accept)
@@ -579,9 +583,9 @@ class ExportDialog(QDialog):
                 )
             else:
                 dim_text = (
-                    f"导出尺寸：{tw} × {th} px（{mp:.2f} MP · 完整原生分辨率）"
+                    f"导出尺寸：{tw} × {th} px（{mp:.2f} MP · 原始尺寸）"
                     if zh
-                    else f"Output dimensions: {tw} × {th} px ({mp:.2f} MP · full native resolution)"
+                    else f"Output dimensions: {tw} × {th} px ({mp:.2f} MP · full size)"
                 )
         elif opts.resize_mode == "max_long_edge":
             dim_text = (
@@ -732,20 +736,39 @@ class ExportDialog(QDialog):
         self._update_preview()
 
 
+class _CanvasHints(ElidedLabel):
+    """Show only complete shortcuts beside the loupe. Keep all of them on hover."""
+    def _fit(self):
+        visible = self._full_text
+        while visible and self.fontMetrics().horizontalAdvance(visible) > self.width():
+            visible = visible.rpartition(" · ")[0]
+        QLabel.setText(self, visible)
+
+
 def build_workspace(self) -> None:
-    body = QWidget()
-    body.setObjectName("appBody")
+    body = self.editor_page = QWidget()
+    body.setObjectName("editorPage")
     layout = QVBoxLayout(body)
     layout.setContentsMargins(12, 10, 12, 8)
     layout.setSpacing(6)
-    toolbar = QHBoxLayout()
-    toolbar.setSpacing(7)
-    title = QLabel("PhotoCoach")
-    title.setObjectName("appTitle")
-    title.setStyleSheet("font-weight:600;padding-right:6px")
-    toolbar.addWidget(title)
+    bar = QWidget()
+    bar.setObjectName("editorHeader")
+    toolbar = self.header_layout = QHBoxLayout(bar)
+    toolbar.setContentsMargins(0, 0, 0, 0)
+    toolbar.setSpacing(5)
+    self.home_button = QToolButton()
+    self.home_button.setObjectName("homeButton")
+    self.home_button.setIcon(brand_icon())
+    self.home_button.setIconSize(QSize(26, 26))
+    self.home_button.setAccessibleName("PhotoCoach home")
+    self.home_button.setToolTip("Return home and keep this edit open")
+    self.home_button.clicked.connect(self.show_home)
+    toolbar.addWidget(self.home_button)
     self.open_button = QToolButton()
     self.open_button.setText("Open")
+    self.open_button.setToolTip("Open RAW photo or project")
+    label_icon(self.open_button, "folder")
+    self.open_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
     self.open_button.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
     open_menu = QMenu(self.open_button)
     self.open_raw_action = open_menu.addAction("Open RAW…", self.choose_raw)
@@ -753,11 +776,15 @@ def build_workspace(self) -> None:
     self.open_button.setMenu(open_menu)
     self.open_button.clicked.connect(self.choose_raw)
     self.save_project_button = QPushButton("Save project")
-    self.save_project_button.setToolTip(
+    label_icon(self.save_project_button, "save")
+    self.save_project_button.setToolTip(native_shortcut_text(
         "Save non-destructive edits, snapshots, and audit history to a .photocoach project file (Ctrl+S). Originals stay read-only."
-    )
+    ))
     self.save_project_button.clicked.connect(self.save_project)
-    self.batch_button = QPushButton("Batch…")
+    self.batch_button = QToolButton()
+    self.batch_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+    self.batch_button.setText("Batch…")
+    label_icon(self.batch_button, "batch")
     self.batch_button.setObjectName("batchRetouchButton")
     self.batch_button.setAccessibleName("Batch auto-retouch and save")
     self.batch_button.setToolTip(
@@ -765,6 +792,7 @@ def build_workspace(self) -> None:
     )
     self.batch_button.clicked.connect(self.open_batch_retouch)
     self.export_button = QPushButton("Export image")
+    label_icon(self.export_button, "export", "#10243b")
     self.export_button.setObjectName("exportAction")
     self.export_button.setToolTip(
         "Render and export a finished JPEG or 16-bit TIFF image to a new file (originals stay read-only)."
@@ -772,18 +800,23 @@ def build_workspace(self) -> None:
     self.export_button.clicked.connect(self.choose_export)
     for button in (self.open_button, self.save_project_button, self.batch_button):
         toolbar.addWidget(button)
-    self.filename = ElidedLabel()
+    self.filename = ElidedLabel(mode=Qt.TextElideMode.ElideMiddle)
+    self.filename.setObjectName("fileTitle")
+    self.filename.setAlignment(Qt.AlignmentFlag.AlignCenter)
     self.filename.setText("No photo open")
     toolbar.addWidget(self.filename, 1)
     self.unsaved_label = QLabel("● Unsaved")
     self.unsaved_label.setObjectName("unsavedBadge")
     self.unsaved_label.setAccessibleName("Unsaved project changes")
-    self.unsaved_label.setToolTip(
+    self.unsaved_label.setToolTip(native_shortcut_text(
         "This photo has unsaved project changes. Click Save project (Ctrl+S) to save a .photocoach project file."
-    )
+    ))
     self.unsaved_label.hide()
     toolbar.addWidget(self.unsaved_label)
-    self.photo_info_button = QPushButton("Info")
+    self.photo_info_button = QToolButton()
+    self.photo_info_button.setText("Info")
+    self.photo_info_button.setIcon(icon("info"))
+    self.photo_info_button.setAccessibleName("Photo information")
     self.photo_info_button.setToolTip("Dimensions and shooting information")
     self.photo_info_button.setCheckable(True)
     toolbar.addWidget(self.photo_info_button)
@@ -793,6 +826,7 @@ def build_workspace(self) -> None:
     self.lang_button.clicked.connect(self.toggle_language)
     toolbar.addWidget(self.lang_button)
     self.coach_collapse = QPushButton("Open coach")
+    label_icon(self.coach_collapse, "coach", "#b4d4ff")
     self.coach_collapse.setObjectName("coachToggleButton")
     self.coach_collapse.setCheckable(True)
     self.coach_collapse.setAccessibleName("Toggle Coach side dock")
@@ -811,13 +845,17 @@ def build_workspace(self) -> None:
     toolbar.addWidget(self.more_button)
     self.connection_label = QLabel("Local processing · Mock coach")
     self.connection_label.setProperty("secondary", True)
-    layout.addLayout(toolbar)
+    layout.addWidget(bar)
     top_divider = QFrame()
     top_divider.setFrameShape(QFrame.Shape.HLine)
-    top_divider.setStyleSheet("color:#343434;")
+    top_divider.setObjectName("headerRule")
+    top_divider.setFixedHeight(1)
     layout.addWidget(top_divider)
     self.workspace_splitter = QSplitter(Qt.Orientation.Horizontal)
     self.workspace_splitter.setObjectName("workspaceSplitter")
+    # Allow the window to cross into the shared-sidebar layout while Coach is
+    # open. The minimum of three simultaneous panes would block that resize.
+    self.workspace_splitter.setMinimumWidth(840)
     self.workspace_splitter.setChildrenCollapsible(False)
     self.workspace_splitter.setHandleWidth(8)
     splitter = self.editor_splitter = QSplitter()
@@ -986,11 +1024,18 @@ def build_workspace(self) -> None:
     self.photo_toolbar = PhotoToolbar(navigation, comparison, quality)
     image_layout.addWidget(self.photo_toolbar)
     image_layout.addWidget(self.preview, 1)
-    hint = self.canvas_hint_label = ElidedLabel()
-    hint.setText("Ctrl + wheel: zoom · Space + drag: pan · Hold \\: peek Before · Double-click: Fit / 100%")
+    hint = self.canvas_hint_label = _CanvasHints()
+    hint.setText(native_shortcut_text("Ctrl + wheel: zoom · Space + drag: pan · Hold \\: peek Before · Double-click: Fit / 100%"))
     hint.setStyleSheet("color:#c4c4c4;font-size:12px")
     hints = QHBoxLayout()
     hints.setSpacing(10)
+    self.focus_button = QPushButton()
+    self.focus_button.setObjectName("focusView")
+    self.focus_button.setCheckable(True)
+    self.focus_button.setCursor(Qt.CursorShape.PointingHandCursor)
+    self.focus_button.toggled.connect(self._set_focus_view)
+    self._refresh_focus_button()
+    hints.addWidget(self.focus_button)
     hints.addWidget(hint, 1)
     self.loupe_container = QWidget()
     self.loupe_container.setObjectName("loupeReadout")
@@ -1055,19 +1100,25 @@ def build_workspace(self) -> None:
         self.photo_info.setVisible(visible)
     self.photo_info_button.toggled.connect(show_info)
     self.photo_info.finished.connect(lambda: self.photo_info_button.setChecked(False))
-    self.undo_button = QPushButton("Undo")
-    self.redo_button = QPushButton("Redo")
+    self.undo_button = QToolButton()
+    self.redo_button = QToolButton()
+    for button, command, title in ((self.undo_button, "undo", "Undo"), (self.redo_button, "redo", "Redo")):
+        button.setIcon(icon(command))
+        button.setText(title)
+        button.setAccessibleName(title)
+        button.setToolTip(title)
+        button.setIconSize(QSize(17, 17))
     self.reset_button = QPushButton("Reset edits")
     self.reset_button.setProperty("compact", True)
     self.undo_button.clicked.connect(self.undo)
     self.redo_button.clicked.connect(self.redo)
     self.reset_button.clicked.connect(self.reset_edits)
-    toolbar.insertWidget(3, self.undo_button)
-    toolbar.insertWidget(4, self.redo_button)
+    toolbar.insertWidget(4, self.undo_button)
+    toolbar.insertWidget(5, self.redo_button)
     self.histogram = HistogramView(compact=True)
     self.histogram.channelClippingToggled.connect(self._on_channel_clipping_toggled)
     side.addWidget(self.histogram)
-    self.base_rendering = QComboBox()
+    self.base_rendering = EditComboBox()
     for title, mode in (("Natural / As Shot", "natural_v1"), ("Neutral / Flat", "neutral_v1"), ("Legacy", "legacy_v1")):
         self.base_rendering.addItem(title, mode)
     self.base_rendering.setCurrentIndex(0)
@@ -1133,17 +1184,31 @@ def build_workspace(self) -> None:
     self.spots_controller = SpotController(self, self.spots_editor)
     self.color_section = ToolSection("Color")
     self.curve_section = ToolSection("Curve")
-    for section in (self.presets_section, self.light_section, self.crop_section, self.lens_section, self.detail_section, self.local_section, self.spots_section, self.color_section, self.curve_section):
+    self._section_defaults = EditValues()
+    self._section_parameters = {
+        self.light_section: ("exposure_ev", "contrast", "highlights", "shadows", "whites", "blacks"),
+        self.crop_section: ("composition",),
+        self.lens_section: ("lens_corrections",),
+        self.detail_section: ("detail",),
+        self.local_section: ("local_gradients",),
+        self.spots_section: ("spots",),
+        self.color_section: ("raw_options", "vibrance", "saturation", "color_mixer", "color_grading"),
+        self.curve_section: ("rgb_curve",),
+    }
+    for section in (self.presets_section, *self._section_parameters):
         side.addWidget(section)
     light = self.light_section.content
+    light.setSpacing(1)
     color = self.color_section.content
     curve = self.curve_section.content
-    self.exposure_label = ParameterLabel("Exposure  +0.00 EV")
-    light.addWidget(self.exposure_label)
     self.exposure_slider = EditSlider(Qt.Orientation.Horizontal)
     self.exposure_slider.setAccessibleName("Exposure")
     self.exposure_slider.setToolTip("Global linear exposure compensation (-5.00 to +5.00 EV). Double-click to reset.")
     self.exposure_slider.setRange(-500, 500)
+    self.exposure_label = ParameterLabel(
+        "Exposure  +0.00 EV", slider=self.exposure_slider, parameter="exposure_ev", unit=" EV",
+    )
+    light.addWidget(self.exposure_label)
     self.exposure_slider.sliderPressed.connect(lambda: self._begin_parameter_gesture("exposure_ev"))
     self.exposure_slider.sliderReleased.connect(self._finish_gesture)
     self.exposure_slider.valueChanged.connect(self.change_exposure)
@@ -1151,7 +1216,7 @@ def build_workspace(self) -> None:
     light.addWidget(self.exposure_slider)
     form = QFormLayout()
     self.wb_form = form
-    self.wb_mode = QComboBox()
+    self.wb_mode = EditComboBox()
     self.wb_mode.setAccessibleName("White balance mode")
     self.wb_mode.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
     self.wb_mode.setMinimumContentsLength(10)
@@ -1162,10 +1227,10 @@ def build_workspace(self) -> None:
     self.balance_sliders = []
     self.balance_labels = []
     for index, (name, limit) in enumerate((("Warmth", 200), ("Tint", 400))):
-        label = ParameterLabel()
         slider = EditSlider(Qt.Orientation.Horizontal)
         slider.setAccessibleName(name)
         slider.setRange(-limit, limit)
+        label = ParameterLabel(slider=slider, parameter=name.lower())
         slider.setToolTip("Draft only: apply white balance to process RAW. Relative sensor balance in stops, not calibrated Kelvin. Positive warmth favors red over blue; positive tint favors magenta over green. Double-click to reset.")
         slider.doubleClicked.connect(lambda idx=index: self._reset_balance_draft(idx))
         self.balance_labels.append(label)
@@ -1195,7 +1260,8 @@ def build_workspace(self) -> None:
     for spin in self.gains:
         spin.valueChanged.connect(self._gain_draft_changed)
     color.addLayout(form)
-    self.wb_hint = QLabel("Choose Camera WB, or adjust Warmth / Tint then Apply. No Kelvin calibration.")
+    self.wb_hint = QLabel()
+    self._set_wb_status("choose")
     self.wb_hint.setWordWrap(True)
     self.wb_hint.setFixedHeight(self.wb_hint.fontMetrics().lineSpacing() * 3)
     self.wb_hint.setAlignment(Qt.AlignmentFlag.AlignTop)
@@ -1222,11 +1288,11 @@ def build_workspace(self) -> None:
                                            ("contrast", "Contrast", -100, 100, 0),
                                            ("vibrance", "Vibrance", -100, 100, 0),
                                            ("saturation", "Saturation", 0, 200, 100)):
-        text = ParameterLabel(f"{label}  {initial / 100:.2f}")
         slider = EditSlider(Qt.Orientation.Horizontal)
         slider.setAccessibleName(label)
         slider.setRange(low, high)
         slider.setValue(initial)
+        text = ParameterLabel(f"{label}  {initial / 100:.2f}", slider=slider, parameter=name, default_tick=initial)
         if name in ("highlights", "shadows"):
             slider.setToolTip("Global luminance-weighted adjustment: positive lifts, negative darkens, zero is neutral. Applied before SDR clipping. Cannot recover information already clipped by the RAW decoder. Double-click to reset.")
         elif name in ("whites", "blacks"):
@@ -1378,7 +1444,22 @@ def build_workspace(self) -> None:
     self.output_status.setWordWrap(True)
     self.output_status.hide()
     layout.addWidget(self.output_status)
-    self.setCentralWidget(body)
+    self.pages = QStackedWidget()
+    self.pages.setObjectName("appBody")
+    self.home = HomePage()
+    self.home.open_raw.clicked.connect(self.choose_raw)
+    self.home.project.clicked.connect(self.choose_project)
+    self.home.batch.clicked.connect(self.open_batch_retouch)
+    self.home.coach.clicked.connect(self._show_coach_selection)
+    self.home.shortcuts.clicked.connect(self._show_shortcuts_help)
+    self.home.language.clicked.connect(self.toggle_language)
+    self.home.recentRequested.connect(self._open_recent)
+    self.home.clear.clicked.connect(self._clear_recent)
+    self.home.resumeRequested.connect(self._show_editor)
+    self.pages.addWidget(self.home)
+    self.pages.addWidget(body)
+    self.setCentralWidget(self.pages)
+    self.home.open_raw.setFocus()
     self._balance_labels()
     self._wb_form_enabled()
     _configure_tab_order(self)
@@ -1387,6 +1468,7 @@ def build_workspace(self) -> None:
 def _configure_tab_order(self) -> None:
     """Enforce visual left-to-right, top-to-bottom keyboard tab order across MainWindow."""
     chain: list[QWidget] = [
+        self.home_button,
         self.open_button,
         self.save_project_button,
         self.batch_button,
@@ -1409,6 +1491,7 @@ def _configure_tab_order(self) -> None:
         self.clipping,
         self.retry_detail_button,
         self.preview,
+        self.focus_button,
         self.tabs,
         self.tabs.tabBar(),
         self.histogram.channel_clip_button,
@@ -1530,6 +1613,8 @@ def _configure_tab_order(self) -> None:
         self.coach_response.apply_button,
         self.coach_response.trial_button,
         self.coach_response.select_actions_button,
+        self.coach_response.diagnostics_button,
+        self.coach_response.budget_settings_button,
         self.coach_response.more_button,
         self.coach_response.panel_select_all,
         self.coach_response.panel_select_none,
@@ -1557,7 +1642,7 @@ def build_coach(self) -> QWidget:
     header.setContentsMargins(0, 0, 0, 0)
     header.setSpacing(6)
     self.coach_title_label = QLabel("Coach")
-    self.coach_title_label.setStyleSheet("font-weight:600; font-size:14px;")
+    self.coach_title_label.setObjectName("coachTitle")
     header.addWidget(self.coach_title_label)
     header.addStretch(1)
     self.coach_menu_button = QToolButton()
@@ -1573,6 +1658,9 @@ def build_coach(self) -> QWidget:
     header.addWidget(self.coach_menu_button)
     self.coach_dock_close_button = QPushButton("Hide")
     self.coach_dock_close_button.setProperty("compact", True)
+    self.coach_dock_close_button.setObjectName("hideCoach")
+    self.coach_dock_close_button.setIcon(icon("close"))
+    self.coach_dock_close_button.setIconSize(QSize(15, 15))
     self.coach_dock_close_button.setAccessibleName("Hide Coach side dock")
     self.coach_dock_close_button.setToolTip("Collapse the Coach side dock to maximize photo space.")
     self.coach_dock_close_button.clicked.connect(lambda: self.coach_collapse.setChecked(True))
@@ -1604,9 +1692,11 @@ def build_coach(self) -> QWidget:
     self.coach_response.applyOverrideRequested.connect(lambda index: self._apply_coach_suggestion(index, allow_previewed_override=True))
     self.coach_response.applySubsetRequested.connect(self._apply_coach_subset_suggestion)
     self.coach_response.trialSubsetPreviewRequested.connect(self._request_trial_subset_preview)
-    self.coach_response.trialSubsetPreviewCancelled.connect(self._cancel_trial_subset_preview)
+    self.coach_response.trialSubsetPreviewCancelled.connect(lambda: self._cancel_trial_previews("trial_subset"))
+    self.coach_response.trialBeforeSourceCancelled.connect(lambda: self._cancel_trial_previews("trial_before_ref"))
     self.coach_response.trialBeforeSourceRequested.connect(self._request_trial_before_reference)
     self.coach_response.refineRequested.connect(self._prepare_candidate_refine)
+    self.coach_response.budgetSettingsRequested.connect(self._open_coach_budget_settings)
     self.coach_text.setPlainText("Open a photo to ask your coach.")
     body.addWidget(self.coach_response, 1)
     self.goal_panel = QWidget()
@@ -1625,11 +1715,13 @@ def build_coach(self) -> QWidget:
     goal_row.addWidget(self.goal)
     self.goal_panel.hide()
     body.addWidget(self.goal_panel)
-    composer = QVBoxLayout()
-    composer.setContentsMargins(0, 0, 0, 0)
-    composer.setSpacing(5)
+    composer_box = QFrame()
+    composer_box.setObjectName("coachComposer")
+    composer = QVBoxLayout(composer_box)
+    composer.setContentsMargins(6, 5, 6, 6)
+    composer.setSpacing(4)
     self.question = QuestionInput()
-    self.question.setPlaceholderText("Ask about this photo, or leave blank for a review. Ctrl+Enter to analyze.")
+    self.question.setPlaceholderText(native_shortcut_text("Ask or leave blank for a review.\nCtrl+Enter to analyze"))
     self.question.submitRequested.connect(self._coach_primary_action)
     self.question.textChanged.connect(self._question_changed)
     composer.addWidget(self.question)
@@ -1637,11 +1729,13 @@ def build_coach(self) -> QWidget:
     self.analyze_button.setObjectName("askCoach")
     self.analyze_button.clicked.connect(self._coach_primary_action)
     composer.addWidget(self.analyze_button)
+    body.addWidget(composer_box)
     roi_row = QHBoxLayout()
     roi_row.setContentsMargins(0, 0, 0, 0)
     roi_row.setSpacing(4)
     self.coach_roi_button = QPushButton("Select region")
     self.coach_roi_button.setObjectName("coachRoiButton")
+    label_icon(self.coach_roi_button, "crop")
     self.coach_roi_button.setProperty("compact", True)
     self.coach_roi_button.setCheckable(True)
     self.coach_roi_button.setEnabled(False)
@@ -1659,7 +1753,7 @@ def build_coach(self) -> QWidget:
     self.coach_roi_clear_button.clicked.connect(self.clear_coach_roi)
     self.coach_roi_clear_button.hide()
     roi_row.addWidget(self.coach_roi_clear_button)
-    composer.addLayout(roi_row)
+    body.addLayout(roi_row)
     secondary_row = QHBoxLayout()
     secondary_row.setContentsMargins(0, 0, 0, 0)
     secondary_row.setSpacing(4)
@@ -1693,9 +1787,9 @@ def build_coach(self) -> QWidget:
         )
         self.coach_question_actions.append(action)
     self.coach_questions_button.setMenu(questions)
+    self.coach_text.promptRequested.connect(lambda index: self.coach_question_actions[index].trigger())
     secondary_row.addWidget(self.coach_questions_button, 1)
-    composer.addLayout(secondary_row)
-    body.addLayout(composer)
+    body.addLayout(secondary_row)
     coach_layout.addWidget(self.coach_body, 1)
 
     self.coach_selection = QDialog(self)
@@ -1704,10 +1798,17 @@ def build_coach(self) -> QWidget:
     sel_avail = self.screen().availableGeometry() if self.screen() is not None else None
     self.coach_selection.resize(
         min(640, max(380, sel_avail.width() - 40)) if sel_avail is not None else 640,
-        min(300, max(240, sel_avail.height() - 60)) if sel_avail is not None else 300,
+        min(370, max(270, sel_avail.height() - 60)) if sel_avail is not None else 370,
     )
     selection = QVBoxLayout(self.coach_selection)
+    selection.setContentsMargins(22, 18, 22, 16)
+    selection.setSpacing(10)
+    self.coach_selection_heading = QLabel("AI Coach settings")
+    self.coach_selection_heading.setObjectName("dialogTitle")
+    selection.addWidget(self.coach_selection_heading)
     selection_form = QFormLayout()
+    selection_form.setVerticalSpacing(8)
+    selection_form.setHorizontalSpacing(18)
     self.coach_mode_label = QLabel("Development mode")
     self.coach_mode = QComboBox()
     self.coach_mode.setAccessibleName("Coach mode")
@@ -1733,6 +1834,7 @@ def build_coach(self) -> QWidget:
     selection_form.addRow(self.coach_model_label, self.coach_model_picker)
     selection.addLayout(selection_form)
     model_buttons = QHBoxLayout()
+    model_buttons.setSpacing(8)
     self.coach_favorite = QToolButton()
     self.coach_favorite.setText("Favorite")
     self.coach_favorite.setAccessibleName("Favorite selected model")
@@ -1740,15 +1842,18 @@ def build_coach(self) -> QWidget:
     self.coach_favorite.clicked.connect(self._toggle_coach_favorite)
     model_buttons.addWidget(self.coach_favorite)
     self.coach_connection_button = QPushButton("Cloud connections")
+    label_icon(self.coach_connection_button, "globe")
     self.coach_connection_button.setAccessibleName("Cloud connections")
     self.coach_connection_button.clicked.connect(self._configure_cloud_coach)
     model_buttons.addWidget(self.coach_connection_button)
     self.local_ai_button = QPushButton("Local models")
+    label_icon(self.local_ai_button, "settings")
     self.local_ai_button.setAccessibleName("Local models")
     self.local_ai_button.clicked.connect(self.open_local_models)
     model_buttons.addWidget(self.local_ai_button)
     selection.addLayout(model_buttons)
     self.coach_connection = QLabel()
+    self.coach_connection.setObjectName("connectionNote")
     self.coach_connection.setTextFormat(Qt.TextFormat.PlainText)
     self.coach_connection.setWordWrap(True)
     selection.addWidget(self.coach_connection)
@@ -1756,6 +1861,7 @@ def build_coach(self) -> QWidget:
     self.coach_catalog_status.setWordWrap(True)
     self.coach_catalog_status.setProperty("secondary", True)
     selection.addWidget(self.coach_catalog_status)
+    selection.addStretch(1)
     selection_buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
     self.coach_selection_close = selection_buttons.button(QDialogButtonBox.StandardButton.Close)
     if self.coach_selection_close is not None:
@@ -1897,6 +2003,7 @@ def build_coach(self) -> QWidget:
     details_layout.addWidget(info)
     details_layout.addStretch()
     usage_scroll.setWidget(details_content)
+    details_content.setAutoFillBackground(False)
     usage_layout.addWidget(usage_scroll, 1)
     close_buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
     close_buttons.rejected.connect(self.coach_details.hide)

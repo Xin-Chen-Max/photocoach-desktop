@@ -54,6 +54,8 @@ def test_missing_read_and_clear_do_not_create_directories(tmp_path):
 
 
 def test_default_location_uses_user_local_app_data_without_writing(monkeypatch, tmp_path):
+    from photocoach import platform_support
+    monkeypatch.setattr(platform_support, "current_platform", lambda platform=None: platform or "windows")
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     store = SettingsStore()
     assert store.path == tmp_path / "PhotoCoach" / "settings.json"
@@ -63,6 +65,8 @@ def test_default_location_uses_user_local_app_data_without_writing(monkeypatch, 
 
 @pytest.mark.parametrize("value", [None, "", "relative-folder"])
 def test_missing_or_relative_local_folder_has_safe_error(monkeypatch, value):
+    from photocoach import platform_support
+    monkeypatch.setattr(platform_support, "current_platform", lambda platform=None: platform or "windows")
     if value is None:
         monkeypatch.delenv("LOCALAPPDATA", raising=False)
     else:
@@ -71,6 +75,28 @@ def test_missing_or_relative_local_folder_has_safe_error(monkeypatch, value):
         SettingsStore()
     assert caught.value.code == "location"
     assert "relative-folder" not in str(caught.value)
+
+
+def test_default_location_darwin_and_posix_without_localappdata(monkeypatch, tmp_path):
+    from pathlib import Path
+    from photocoach import platform_support
+
+    fake_home = tmp_path / "mac-home"
+    monkeypatch.delenv("LOCALAPPDATA", raising=False)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+    monkeypatch.setattr(platform_support, "current_platform", lambda platform=None: platform or "darwin")
+    mac_store = SettingsStore()
+    assert mac_store.path == fake_home / "Library" / "Application Support" / "PhotoCoach" / "settings.json"
+    assert mac_store.load() is None
+    assert not mac_store.path.parent.exists()
+
+    xdg_dir = tmp_path / "xdg"
+    monkeypatch.setattr(platform_support, "current_platform", lambda platform=None: platform or "posix")
+    monkeypatch.setenv("XDG_DATA_HOME", str(xdg_dir))
+    assert SettingsStore().path == xdg_dir / "PhotoCoach" / "settings.json"
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    assert SettingsStore().path == fake_home / ".local" / "share" / "PhotoCoach" / "settings.json"
 
 
 @pytest.mark.parametrize("location, field, value", [

@@ -2,7 +2,59 @@ from decimal import Decimal
 
 import pytest
 
-from photocoach.budget import BudgetExceeded, SessionBudget
+from photocoach.budget import BudgetExceeded, RunAllocation, SessionBudget
+
+
+def test_run_shares_session_attempts_and_keeps_original_reservations_after_reconfigure():
+    session = SessionBudget(call_limit=6, budget_usd="1.00", reserve_usd="0.05")
+    initial = session.reserve()
+    session.configure(reserve_usd="0.10")
+    run = RunAllocation(session, Decimal("0.15"))
+    assert run.reserve(initial) == initial
+    session.settle(initial, success=False)
+    assert run.can_fit(1) and not run.can_fit(2)
+    next_ticket = run.reserve()
+    session.settle(next_ticket, success=False)
+    session.configure(reserve_usd="0.01")
+    with pytest.raises(BudgetExceeded, match="Run dollar"):
+        run.reserve()
+    assert session.attempts == 2 and session.allocated_usd == Decimal("0.15")
+    assert RunAllocation(session, Decimal("0.01")).can_fit(1)
+
+
+def test_concurrent_runs_cannot_share_one_session_reservation_twice():
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+
+    session = SessionBudget(call_limit=4, budget_usd="0.15", reserve_usd="0.05")
+    barrier = threading.Barrier(2)
+
+    def reserve_twice():
+        run = RunAllocation(session, Decimal("0.10"))
+        session.settle(run.reserve())
+        barrier.wait(timeout=5)
+        try:
+            session.settle(run.reserve())
+        except BudgetExceeded:
+            return False
+        return True
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        jobs = [pool.submit(reserve_twice) for _ in range(2)]
+        assert sorted(job.result(timeout=8) for job in jobs) == [False, True]
+    assert session.attempts == 3 and session.allocated_usd == Decimal("0.15") and not session.in_flight
+
+
+def test_pre_reserved_ticket_cannot_dispatch_twice_before_settlement():
+    session = SessionBudget(call_limit=2, reserve_usd="0.05")
+    ticket = session.reserve()
+    assert RunAllocation(session, None).reserve(ticket) == ticket
+    with pytest.raises(ValueError, match="ticket"):
+        RunAllocation(session, Decimal("0.10")).reserve(ticket)
+    session.settle_unclaimed(ticket)
+    assert not session.is_settled(ticket)
+    session.settle(ticket)
+    assert session.attempts == 1 and not session.in_flight
 
 
 def test_failed_and_inflight_attempts_count_toward_hard_limit():

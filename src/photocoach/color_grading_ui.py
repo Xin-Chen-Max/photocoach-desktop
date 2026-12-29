@@ -3,10 +3,12 @@ from __future__ import annotations
 
 from dataclasses import replace
 from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QButtonGroup,
     QFrame,
     QHBoxLayout,
+    QLabel,
     QPushButton,
     QSizePolicy,
     QToolButton,
@@ -100,6 +102,9 @@ class ColorGradingEditor(QWidget):
         self.zone_buttons[self.current_zone].blockSignals(blocked)
         body.addLayout(zone_row)
 
+        self.hint = QLabel()
+        self.hint.setProperty("secondary", True)
+        body.addWidget(self.hint)
         self.sliders: dict[str, EditSlider] = {}
         self.labels: dict[str, ParameterLabel] = {}
 
@@ -146,9 +151,11 @@ class ColorGradingEditor(QWidget):
         self.set_values(self.values)
 
     def _add_slider(self, parent_layout: QVBoxLayout, key: str, low: int, high: int, tooltip: str) -> None:
-        label = ParameterLabel()
         slider = EditSlider(Qt.Orientation.Horizontal)
         slider.setRange(low, high)
+        label = ParameterLabel(slider=slider, parameter=f"grading.{key}", decimals=0,
+                               default_tick=50 if key == "blend" else 0,
+                               unit={"hue": "°", "saturation": "%", "blend": "%"}.get(key, ""))
         slider.setAccessibleName(f"Color Grading {key.title()}")
         slider.setToolTip(f"{tooltip} Double-click to reset.")
         slider.sliderPressed.connect(self.gestureStarted)
@@ -244,6 +251,20 @@ class ColorGradingEditor(QWidget):
         lum_i = round(wheel.luminance * 100)
         blend_i = round(values.blend * 100)
         bal_i = round(values.balance * 100)
+
+        from .i18n import tr
+        # An isolated hue, blend or balance edit can be saved yet leave pixels
+        # identical. Tell the photographer which control will reveal the effect.
+        if values.is_identity and (values.blend != 0.5 or values.balance):
+            message = tr("Add color or luminance to a zone first.", "先调节某个分区的饱和度或明度。")
+        elif not wheel.saturation:
+            message = tr("Raise Saturation to see the hue.", "调高本区饱和度，即可看到所选色相。")
+        else:
+            message = tr("Blend and Balance affect all zones.", "混合与平衡会影响全部三个分区。")
+        self.hint.setText(message)
+        saturation = self.sliders["saturation"]
+        saturation.track_colors = ("#939aa4", QColor.fromHsl(hue_i, 220, 154))
+        saturation.update()
 
         mapped = {
             "hue": (hue_i, f"Hue  {hue_i:d}°"),

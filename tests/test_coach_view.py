@@ -168,6 +168,8 @@ def test_bottom_coach_navigation_does_not_change_edits_or_send(application, tmp_
 
 def test_collapse_restores_dragged_height_and_keeps_editing_visible(application, tmp_path):
     window = MainWindow(settings_store=SettingsStore(tmp_path / "settings.json"), credentials=NoVault())
+    window.store.activate(tmp_path / "synthetic.ARW", "dock-resize")
+    window._set_controls(True)
     window.show()
     application.processEvents()
     assert window.coach_body.isHidden()
@@ -592,14 +594,21 @@ def test_agent_trace_tree_collapses_and_expands_on_click_in_en_and_zh(applicatio
     panel.output.show_feedback(feedback(agent_trace=spans))
     assert not panel.output.trace_expanded
     collapsed_en = panel.output.toPlainText()
-    assert "▸" in collapsed_en and "Worked for" in collapsed_en
+    collapsed_html = panel.output.toHtml()
+    assert "►" in collapsed_en and "Worked for" in collapsed_en
+    assert "▸" not in collapsed_en and "▾" not in collapsed_en
+    assert "Segoe UI Symbol" not in collapsed_html
     assert "Inspected 100% native RAW crop" not in collapsed_en
 
     # Click disclosure link to expand hierarchical timeline
     panel.output.anchorClicked.emit(QUrl("photocoach:trace"))
     assert panel.output.trace_expanded
     expanded_en = panel.output.toPlainText()
-    assert "▾" in expanded_en
+    expanded_html = panel.output.toHtml()
+    assert "▼" in expanded_en
+    for legacy in ("▸", "▾", "✓", "↻"):
+        assert legacy not in expanded_en and legacy not in expanded_html
+    assert "Segoe UI Symbol" not in expanded_html
     assert "Prepared photo previews & editing context" in expanded_en
     assert "Inspected 100% native RAW crop at (0.48, 0.52)" in expanded_en
     assert "Rendered sandbox trial preview (Exposure, Shadows)" in expanded_en
@@ -620,6 +629,119 @@ def test_agent_trace_tree_collapses_and_expands_on_click_in_en_and_zh(applicatio
     assert not panel.output.trace_expanded
     assert "查验 100% 原生局部细节" not in panel.output.toPlainText()
     panel.deleteLater()
+
+
+def test_agent_trace_glyphs_are_supported_in_darkroom_fonts_and_no_symbol_font_fallback(application):
+    from PySide6.QtGui import QFont, QFontDatabase, QFontMetrics
+    from photocoach.agent_runtime import TraceSpan
+    from photocoach.coach_view import (
+        _TRACE_DISCLOSURE_COLLAPSED,
+        _TRACE_DISCLOSURE_EXPANDED,
+        _TRACE_ICON_BLOCKED,
+        _TRACE_ICON_ERROR,
+        _TRACE_ICON_OK,
+        _render_trace_tree_html,
+        _span_icon_and_color,
+    )
+
+    glyphs = (
+        _TRACE_DISCLOSURE_COLLAPSED,
+        _TRACE_DISCLOSURE_EXPANDED,
+        _TRACE_ICON_OK,
+        _TRACE_ICON_BLOCKED,
+        _TRACE_ICON_ERROR,
+    )
+    assert glyphs == ("►", "▼", "●", "◆", "!")
+    assert _span_icon_and_color("ok") == (_TRACE_ICON_OK, "#8fd19e")
+    assert _span_icon_and_color("blocked") == (_TRACE_ICON_BLOCKED, "#f1c58c")
+    assert _span_icon_and_color("error") == (_TRACE_ICON_ERROR, "#f08b8b")
+
+    loaded_families = set(QFontDatabase.families())
+    checked_families = [fam for fam in ("Segoe UI", "Microsoft YaHei") if fam in loaded_families]
+    for fam in checked_families:
+        fm = QFontMetrics(QFont(fam, 10))
+        for ch in glyphs:
+            assert fm.inFontUcs4(ord(ch)), f"Missing U+{ord(ch):04X} in {fam}"
+
+    spans = (
+        TraceSpan(0, "observe", "context_ready", 0.0, 2.0, "ok", detail={"tools": 6}),
+        TraceSpan(1, "reflect", "trial_1_check", 2.0, 12.0, "blocked", detail={"failed_checks": ["highlight_clip"]}),
+        TraceSpan(2, "abort", "budget_exhausted", 14.0, 1.0, "error"),
+    )
+    legacy_missing = ("▸", "▾", "✓", "↻")
+    tree_html = _render_trace_tree_html(spans, zh=False, active_step_line="Checking highlights…", stage_hint="Turn 2/3")
+    assert "Segoe UI Symbol" not in tree_html
+    for legacy in legacy_missing:
+        assert legacy not in tree_html
+    for sym in (_TRACE_ICON_OK, _TRACE_ICON_BLOCKED, _TRACE_ICON_ERROR, _TRACE_DISCLOSURE_COLLAPSED):
+        assert sym in tree_html
+
+    panel = CoachResponsePanel()
+    fb = feedback(agent_trace=spans)
+    for lang in ("en", "zh"):
+        panel.set_language(lang)
+        panel.output.show_feedback(fb)
+        collapsed_txt = panel.output.toPlainText()
+        collapsed_html = panel.output.toHtml()
+        assert _TRACE_DISCLOSURE_COLLAPSED in collapsed_txt
+        assert "Segoe UI Symbol" not in collapsed_html
+        for legacy in legacy_missing:
+            assert legacy not in collapsed_txt and legacy not in collapsed_html
+
+        panel.output.anchorClicked.emit(QUrl("photocoach:trace"))
+        expanded_txt = panel.output.toPlainText()
+        expanded_html = panel.output.toHtml()
+        for sym in (_TRACE_DISCLOSURE_EXPANDED, _TRACE_ICON_OK, _TRACE_ICON_BLOCKED, _TRACE_ICON_ERROR):
+            assert sym in expanded_txt
+        assert "Segoe UI Symbol" not in expanded_html
+        for legacy in legacy_missing:
+            assert legacy not in expanded_txt and legacy not in expanded_html
+
+        panel.open_reader()
+        reader_html = panel.reader_output.toHtml()
+        reader_txt = panel.reader_output.toPlainText()
+        assert "Segoe UI Symbol" not in reader_html
+        for legacy in legacy_missing:
+            assert legacy not in reader_txt and legacy not in reader_html
+        if lang == "en":
+            assert _TRACE_DISCLOSURE_COLLAPSED in reader_txt
+            panel.reader_output.anchorClicked.emit(QUrl("photocoach:trace"))
+            reader_exp_html = panel.reader_output.toHtml()
+            reader_exp_txt = panel.reader_output.toPlainText()
+            for sym in (_TRACE_DISCLOSURE_EXPANDED, _TRACE_ICON_OK, _TRACE_ICON_BLOCKED, _TRACE_ICON_ERROR):
+                assert sym in reader_exp_txt
+            assert "Segoe UI Symbol" not in reader_exp_html
+            for legacy in legacy_missing:
+                assert legacy not in reader_exp_txt and legacy not in reader_exp_html
+        else:
+            # Same feedback keeps reader_output expanded across language switch; verify collapse too.
+            for sym in (_TRACE_DISCLOSURE_EXPANDED, _TRACE_ICON_OK, _TRACE_ICON_BLOCKED, _TRACE_ICON_ERROR):
+                assert sym in reader_txt
+            panel.reader_output.anchorClicked.emit(QUrl("photocoach:trace"))
+            assert _TRACE_DISCLOSURE_COLLAPSED in panel.reader_output.toPlainText()
+            assert "Segoe UI Symbol" not in panel.reader_output.toHtml()
+        panel.reader.hide()
+
+    panel.output.show_live_progress("Running checks", spans=spans, active_step="Checking highlights…", stage_hint="Turn 2/3", zh=True)
+    live_txt = panel.output.toPlainText()
+    live_html = panel.output.toHtml()
+    for sym in (_TRACE_ICON_OK, _TRACE_ICON_BLOCKED, _TRACE_ICON_ERROR, _TRACE_DISCLOSURE_COLLAPSED):
+        assert sym in live_txt
+    assert "Segoe UI Symbol" not in live_html
+    for legacy in legacy_missing:
+        assert legacy not in live_txt and legacy not in live_html
+    panel.deleteLater()
+
+
+@pytest.mark.parametrize("zh", [False, True])
+def test_retry_progress_is_not_rendered_as_a_tool_or_an_active_transfer(zh):
+    step, hint = format_live_agent_step(
+        2, 3, "Waiting to retry after a rate limit", "", "receiving", zh=zh,
+    )
+    assert ("等待重试" if zh else "Waiting to retry") in step
+    assert ("正在执行" if zh else "Running") not in step
+    assert hint == ""
+    assert ("rate limit" in step) == (not zh)
 
 
 def test_live_progress_renders_completed_spans_and_active_step_in_main_window(application, tmp_path):
@@ -657,6 +779,23 @@ def test_live_progress_renders_completed_spans_and_active_step_in_main_window(ap
     assert "Analyzing selected previews" in live_text
     assert "Inspected 100% native RAW crop at (0.45, 0.55)" in live_text
     assert "Turn 2/3 · Running sandbox trial (Exposure, Shadows)" in live_text
+    assert live_text.count("Turn 2/3") == 1
+    assert "total connection limit" not in window.coach_hint.text()
+    window.set_language("zh")
+    progress.advance("receiving")
+    progress.set_attempt_timeout(11.217348)
+    progress.set_agent_step(2, 3, "Waiting to retry after a rate limit")
+    window._update_network_progress()
+    assert "等待重试" in window.coach_hint.text()
+    assert "11.2" not in window.coach_text.toPlainText()
+    progress.set_agent_step(2, 3, "Finalizing structured guidance")
+    window._update_network_progress()
+    assert "读取响应体" in window.coach_hint.text() and "11.2s" in window.coach_hint.text()
+    assert "状态 v" in window.coach_hint.text() and "11.2s" in window.coach_text.toPlainText()
+    from photocoach.coach_ui import format_ui_error
+    error = api_coach.ApiError("timeout", transport_stage="receiving")
+    assert "读取响应体" in format_ui_error(error, zh=True)
+    window.set_language("en")
 
     window._network_active = window._network_progress = None
     window._close_approved = True
@@ -742,6 +881,66 @@ def test_trial_compare_widget_and_apply_anyway_override_with_single_undo(applica
     window._close_approved = True
     window.close()
     window.deleteLater()
+
+
+@pytest.mark.parametrize("lang", ["en", "zh"])
+def test_send_review_matches_the_selected_mode_turns_and_retry_policy(application, tmp_path, lang):
+    import numpy as np
+    from PySide6.QtWidgets import QLabel
+    from photocoach.coach import build_request
+    from photocoach.coach_ui import SendReviewDialog, format_ui_error
+    from photocoach.i18n import set_global_language
+    from photocoach.state import StateStore
+
+    state = StateStore().activate(Path("review.ARW"), "review")
+    px = np.full((48, 64, 3), 90, np.uint8)
+    request = build_request(state, state, [], px, px, question="Preserve skin tones")
+    config = ApiConfig(GEMINI_ENDPOINT, "gemini-3.5-flash", "gemini")
+    budget = SessionBudget(call_limit=3)
+    set_global_language(lang)
+    dialog = SendReviewDialog(None, request, config, budget)
+    settings = ApiSettingsDialog(None, None, budget, settings_store=SettingsStore(tmp_path / "empty.json"),
+                                 credentials=NoVault())
+    retry = "重试" if lang == "zh" else "retry"
+    try:
+        dialog.resize(493, 473)
+        dialog.show()
+        dialog.details_button.setChecked(True)
+        application.processEvents()
+        assert dialog.context.toPlainText().endswith(api_coach.RETOUCH_AGENT_INSTRUCTIONS)
+        dialog.retouch_mode.setCurrentIndex(dialog.retouch_mode.findData("coach"))
+        assert dialog.context.toPlainText().endswith(api_coach.AGENT_INSTRUCTIONS)
+        assert retry in dialog._summary_label.text()
+        if lang == "zh":
+            assert "Session request limit" not in dialog._summary_label.text()
+        assert dialog._summary_label.heightForWidth(dialog._summary_label.width()) <= dialog._summary_label.height()
+        dialog.turn_policy_combo.setCurrentIndex(dialog.turn_policy_combo.findData("custom"))
+        dialog.agent_max_turns.setValue(1)
+        assert dialog.context.toPlainText().endswith(api_coach.COACH_INSTRUCTIONS)
+        assert retry not in dialog._summary_label.text()
+        assert not dialog.retouch_mode.isEnabled()
+        assert not dialog.agent_max_trials.isEnabled() and dialog.selected_max_trials() == 0
+        dialog.agent_max_turns.setValue(3)
+        assert dialog.retouch_mode.isEnabled() and dialog.agent_max_trials.isEnabled()
+        assert dialog.context.toPlainText().endswith(api_coach.AGENT_INSTRUCTIONS)
+        dialog.retouch_mode.setCurrentIndex(dialog.retouch_mode.findData("full_retouch"))
+        dialog.agent_loop_enabled.setChecked(False)
+        assert dialog.context.toPlainText().endswith(api_coach.COACH_INSTRUCTIONS)
+        dialog.restore_auto_button.click()
+        assert dialog.context.toPlainText().endswith(api_coach.RETOUCH_AGENT_INSTRUCTIONS)
+        assert retry in dialog._summary_label.text()
+        labels = " ".join(label.text() for label in settings.findChildren(QLabel))
+        assert ("最多重试" if lang == "zh" else "retry once") in labels
+        assert "绝不自动重试" not in labels and "No automatic retries" not in labels
+        for code in ("rate_limit", "invalid_response", "timeout", "unavailable"):
+            message = format_ui_error(api_coach.ApiError(code), zh=lang == "zh")
+            assert "未自动重试" not in message and "No retry was made" not in message
+    finally:
+        dialog.reject()
+        settings.reject()
+        set_global_language("en")
+        dialog.deleteLater()
+        settings.deleteLater()
 
 
 def test_send_review_dialog_zero_jitter_on_turns_and_details(application):
@@ -1641,6 +1840,13 @@ def test_selective_coach_action_checklist_bidirectional_sync_and_accessibility(a
         assert win.coach_response.select_actions_button.isVisible()
         assert not win.coach_response.action_selector_panel.isVisible()
         assert win.coach_response.select_actions_button.text() == "Select (6/6)"
+        sidebar = win.coach_response
+        sidebar.set_action_item_selected(sidebar.selected_action_item_ids()[-1], False)
+        for language in ("zh", "en"):
+            win.set_language(language)
+            application.processEvents()
+            for button in (sidebar.apply_button, sidebar.trial_button, sidebar.select_actions_button, sidebar.more_button):
+                assert button.width() >= button.sizeHint().width(), (language, button.text(), button.size())
     finally:
         win._close_approved = True
         win.close()
@@ -1743,6 +1949,8 @@ def test_selective_coach_action_checklist_bidirectional_sync_and_accessibility(a
         assert preview_requests == [tuple(item_ids[:-1])]
 
         panel.set_trial_subset_preview(fb, tuple(item_ids[:-1]), subset_px)
+        assert not panel.apply_button.isEnabled() and not panel.trial_apply.isEnabled()
+        panel.set_trial_subset_preview(fb, tuple(item_ids[:-1]), replace(report, trial_preview=subset_px))
         application.processEvents()
         assert panel.trial_compare._zoom_factor == pytest.approx(2.0)
         assert panel.trial_compare._split_ratio == pytest.approx(0.32)
@@ -1774,6 +1982,8 @@ def test_selective_coach_action_checklist_bidirectional_sync_and_accessibility(a
         # Subset preview error state updates trial_subset_status without altering canvas comparison.
         panel.set_trial_subset_preview_error(tuple(item_ids[:-1]), "Worker aborted")
         assert "Worker aborted" in panel.trial_subset_status.text()
+        assert panel.trial_compare._trial.pixelColor(4, 4).red() == 118
+        assert panel.trial_apply.isEnabled()
 
         # Clear all ("None") shows Before image with 0 render requests and disables all Apply CTAs.
         panel.trial_select_none.click()
@@ -1868,6 +2078,17 @@ def test_trial_dialog_multi_candidate_switcher_compact_layout_bilingual_tab_chai
         application.processEvents()
         assert not panel.trial_candidate_bar.isVisible()
 
+        # Same edits can be checked twice against different expectations. A
+        # stale blocked report must not override the final verified report.
+        repeated = replace(single_fb, trial_candidates=(
+            replace(c2, actions=(a1,), trial_index=1), replace(c1, trial_index=2),
+        ))
+        panel.output.show_feedback(repeated)
+        application.processEvents()
+        assert panel.active_trial_index == 2
+        assert panel.selected_trial_action()[1] is rep1
+        assert panel.apply_button.isEnabled()
+
         # 2) Two candidates (Trial 1 ★ vs blocked Trial 2): compact size, preserve zoom/split, checklist/cache isolation, amber CTA.
         two_fb = replace(single_fb, trial_candidates=(c1, c2))
         panel.output.show_feedback(two_fb)
@@ -1887,7 +2108,7 @@ def test_trial_dialog_multi_candidate_switcher_compact_layout_bilingual_tab_chai
         first_id = panel._action_items[0].id
         panel.set_action_item_selected(first_id, False)
         c1_subset = np.full((32, 48, 3), 140, dtype=np.uint8)
-        panel.set_trial_subset_preview(two_fb, panel.selected_action_item_ids(), c1_subset, trial_index=1)
+        panel.set_trial_subset_preview(two_fb, panel.selected_action_item_ids(), replace(rep1, trial_preview=c1_subset), trial_index=1)
         assert (id(two_fb), 1, panel.selected_action_item_ids()) in panel._subset_preview_cache
 
         # Switch to blocked Trial 2 -> zoom/split stay intact, apply_button disables, trial_apply switches to amber override CTA.
@@ -2321,6 +2542,212 @@ def test_round41_run_diagnostics_surfaces_steering_and_backtrack_in_reader(appli
         copied_zh = QApplication.clipboard().text()
         assert "候选微调：" in copied_zh and "试调回退：" in copied_zh
         assert panel.reader_diagnostics_copy.text() == "已复制"
+    finally:
+        set_global_language("en")
+        panel.trial.close()
+        panel.reader.close()
+        panel.close()
+        panel.deleteLater()
+        application.processEvents()
+
+
+def test_coach_response_diagnostic_notice_and_partial_abort_banner_bilingual(application, monkeypatch):
+    from photocoach.agent_runtime import TraceSpan
+    from photocoach.api_coach import ApiError
+    from photocoach.budget import BudgetExceeded
+    from photocoach.coach_view import (
+        agent_trace_summary,
+        build_budget_shortfall_notice,
+        build_single_photo_error_notice,
+        format_agent_step_line,
+    )
+    from photocoach.i18n import localize_budget_reason, set_global_language
+
+    # All 5 SessionBudget messages localize cleanly in ZH without altering EN
+    budget_samples = [
+        "Session request limit reached (failed and in-flight calls count).",
+        "Earlier session costs are unknown; a dollar cap cannot authorize another request.",
+        "Session dollar allocation limit reached. Actual provider charges may differ.",
+        "Session request limit allows 1 more calls, fewer than the selected 3 agent turns.",
+        "Session dollar allocation limit cannot cover up to 4 agent turns. Reduce max turns or raise the budget.",
+    ]
+    for msg in budget_samples:
+        assert localize_budget_reason(msg, zh=False) == msg
+        zh_msg = localize_budget_reason(msg, zh=True)
+        assert zh_msg != msg and any("\u4e00" <= ch <= "\u9fff" for ch in zh_msg)
+
+    # Hostile HTML/path/secret sanitization inside error notice & never exposing arbitrary exceptions
+    hostile_exc = BudgetExceeded(r"Session request limit reached <img src=x> C:\Private\7C204108.ARW key=sk-secret9876543210")
+    h_notice = build_single_photo_error_notice(hostile_exc, protocol="gemini")
+    assert h_notice["kind"] == "budget"
+    assert h_notice["show_diagnostics_link"] and h_notice["show_budget_link"]
+    assert "7C204108.ARW" not in h_notice["detail_en"] and "sk-secret9876543210" not in h_notice["detail_en"]
+
+    secret_err = OSError("never-display-secret-key")
+    s_notice = build_single_photo_error_notice(secret_err, protocol="gemini")
+    assert "never-display-secret-key" not in s_notice["detail_en"]
+    assert "never-display-secret-key" not in s_notice["detail_zh"]
+    assert s_notice["show_diagnostics_link"] and not s_notice["show_budget_link"]
+
+    wrapped_budget = ApiError("rate_limit")
+    wrapped_budget.__cause__ = BudgetExceeded("Session request limit reached (failed and in-flight calls count).")
+    w_notice = build_single_photo_error_notice(wrapped_budget, protocol="gemini")
+    assert w_notice["kind"] == "budget" and w_notice["show_budget_link"]
+
+    provider_429 = ApiError("rate_limit")
+    p_notice = build_single_photo_error_notice(provider_429, protocol="gemini")
+    assert p_notice["kind"] == "error" and not p_notice["show_budget_link"]
+    assert "Rate limit reached" in p_notice["detail_en"]
+
+    # Aborted span labels & trace summary formatting
+    abort_span = TraceSpan(1, "abort", "budget_exhausted", 0.0, 0.0, "blocked", detail={"reason": "Session request limit reached (failed and in-flight calls count)."})
+    assert "session budget limit reached" in format_agent_step_line(abort_span, zh=False)
+    assert "已达会话预算上限" in format_agent_step_line(abort_span, zh=True)
+    assert "budget limit" in agent_trace_summary((abort_span,), zh=False)
+    assert "预算已满提前结束" in agent_trace_summary((abort_span,), zh=True)
+
+    # Non-budget partial abort localizes cleanly in ZH banner instead of leaking raw English ApiError text
+    timeout_span = TraceSpan(2, "abort", "turn_2_timeout", 50.0, 0.0, "blocked", detail={"reason": "Analysis timed out. No retry was made."})
+    assert "第 2 轮请求超时" in format_agent_step_line(timeout_span, zh=True)
+    from photocoach.coach_view import format_abort_reason_text
+    assert "第 2 轮请求超时" in format_abort_reason_text("turn_2_timeout", "Analysis timed out. No retry was made.", zh=True)
+
+    diag_calls = []
+    budget_calls = []
+    panel = CoachResponsePanel(diagnostics_provider=lambda: [])
+    panel.budgetSettingsRequested.connect(lambda: budget_calls.append(True))
+    orig_open_diag = panel.open_diagnostics
+    panel.open_diagnostics = lambda: (diag_calls.append(True), orig_open_diag())
+    try:
+        panel.resize(360, 540)
+        panel.show()
+        panel.output.show_diagnostic_notice(**h_notice)
+        application.processEvents()
+        assert panel.diagnostics_button.isVisible() and panel.budget_settings_button.isVisible()
+        assert panel.output.horizontalScrollBar().maximum() == 0
+        assert "<img src=x>" not in panel.output.toHtml()
+        assert "&lt;img src=x&gt;" in panel.output.toHtml()
+        assert "7C204108.ARW" not in panel.output.toPlainText()
+
+        panel.output.anchorClicked.emit(QUrl("photocoach:diagnostics"))
+        panel.output.anchorClicked.emit(QUrl("photocoach:budget"))
+        assert len(diag_calls) == 1 and len(budget_calls) == 1
+
+        set_global_language("zh")
+        panel.set_language("zh")
+        application.processEvents()
+        assert panel.diagnostics_button.text() == "运行诊断…"
+        assert panel.budget_settings_button.text() == "调整预算…"
+        assert "提前中止" in panel.output.toPlainText()
+
+        # Partial aborted run keeps feedback + action buttons + shows amber callout banner (and local AI wording)
+        fb_abort = feedback(answer="Partial verified trial.")
+        fb_abort = replace(fb_abort, agent_trace=(abort_span,))
+        panel.output.show_feedback(fb_abort)
+        application.processEvents()
+        assert not panel.diagnostics_button.isVisible()
+        assert not panel.budget_settings_button.isVisible()
+        assert "提前中止" in panel.output.toPlainText()
+        assert "会话预算已满" in panel.output.toPlainText()
+        assert "调整会话预算…" in panel.output.toPlainText()
+        assert "提前中止：" in panel.output.response_text()
+        assert "photocoach:diagnostics" in panel.output.toHtml()
+        assert "photocoach:budget" in panel.output.toHtml()
+        panel.output.set_budget_action_kind("local_ai")
+        application.processEvents()
+        assert "打开本地模型设置…" in panel.output.toPlainText()
+        panel.open_reader()
+        application.processEvents()
+        panel.reader_output.anchorClicked.emit(QUrl("photocoach:budget"))
+        application.processEvents()
+        assert not panel.reader.isVisible() and len(budget_calls) == 2
+
+        # Pre-send shortfall notice cleanly renders cancelled amber style & local AI button wording
+        panel.output.show_diagnostic_notice(
+            **build_budget_shortfall_notice(
+                "Session request limit allows 1 more calls, fewer than the selected 3 agent turns.",
+                cancelled=True,
+                is_local=True,
+            )
+        )
+        application.processEvents()
+        assert panel.budget_settings_button.text() == "本地模型…"
+    finally:
+        set_global_language("en")
+        panel.reader.close()
+        panel.close()
+        panel.deleteLater()
+        application.processEvents()
+
+
+def test_format_agent_step_line_round50_conflict_and_convergence():
+    from photocoach.agent_runtime import TraceSpan
+
+    conflict_span = TraceSpan(
+        step_index=1, node="tool_call", name="propose_and_preview_trial",
+        started_ms=0.0, duration_ms=2.0, status="blocked",
+        detail={"error": "action_conflict", "conflict_codes": ["exposure_curve_conflict"]},
+    )
+    conv_span = TraceSpan(
+        step_index=4, node="reflect", name="reedit_converged",
+        started_ms=0.0, duration_ms=1.0, status="ok",
+        detail={"best_trial_index": 3, "convergence_state": "converged"},
+    )
+    assert "conflicting actions" in format_agent_step_line(conflict_span, zh=False).lower()
+    assert "参数冲突" in format_agent_step_line(conflict_span, zh=True)
+    assert "Trial #3" in format_agent_step_line(conv_span, zh=False) and "converged" in format_agent_step_line(conv_span, zh=False).lower()
+    assert "已收敛" in format_agent_step_line(conv_span, zh=True) and "第 3 次试调" in format_agent_step_line(conv_span, zh=True)
+
+
+def test_trial_candidate_panel_multi_factor_star_and_near_duplicate_meta(application):
+    import numpy as np
+    from photocoach.coach import CoachFeedback
+    from photocoach.coach_actions import resolve_actions
+    from photocoach.coach_agent import AgentPlan, AgentReport, CheckResult, TrialCandidate, TrialScore, VerificationCheck
+    from photocoach.coach_view import CoachResponsePanel
+    from photocoach.i18n import set_global_language
+    from photocoach.state import EditValues
+    from photocoach.theme import STYLE
+
+    assets_dir = (Path(__file__).resolve().parents[1] / "src/photocoach/assets").as_posix()
+    set_global_language("en")
+    panel = CoachResponsePanel()
+    panel.setStyleSheet(STYLE.replace("@assets@", assets_dir))
+    try:
+        vals = EditValues(base_rendering="natural_v1")
+        px_before = np.full((32, 48, 3), 90, dtype=np.uint8)
+        px_after = np.full((32, 48, 3), 120, dtype=np.uint8)
+        plan = AgentPlan("recommend", "Lift exposure", (), (), "Check highlights")
+        obs = CheckResult(VerificationCheck("center", "mean_luminance", "increase", "Brighter"), 0.1, 0.2, "observed")
+        rep = AgentReport("review", True, checks=(obs,), current_preview=px_before, trial_preview=px_after)
+
+        a1 = resolve_actions([{"operation": "set", "parameter": "exposure_ev", "value": 0.30}], vals, (80, 60))
+        a2 = resolve_actions([{"operation": "set", "parameter": "exposure_ev", "value": 0.32}], vals, (80, 60))
+        # Same score (84.0), but Trial 1 has 0 warnings while newer Trial 2 has 1 warning -> Trial 1 wins ★
+        c1 = TrialCandidate(1, a1, plan, rep, {}, TrialScore(84.0, 80.0, 0.0, 0.0, 4.0, 1, 1, 0, 0), action_label="Exp +0.30", rendered=True)
+        c2 = TrialCandidate(2, a2, plan, rep, {}, TrialScore(84.0, 80.0, 0.0, 0.0, 4.0, 1, 1, 1, 0), action_label="Exp +0.32", rendered=True)
+        fb = CoachFeedback(
+            photo_id="p", session_id="s", state_version=1,
+            main_change="Lift", reason="Dark", next_step_or_stop="Apply", observe_and_stop_when="Check",
+            evidence=("Dim",), actions=a1, agent_plan=plan, agent_report=rep, trial_candidates=(c1, c2),
+        )
+        panel.output.set_edit_values(vals)
+        panel.output.show_feedback(fb)
+        panel.open_trial()
+        application.processEvents()
+        assert panel._trial_candidate_buttons[1].text() == "Trial 1 ★"
+        assert panel._trial_candidate_buttons[2].text() == "Trial 2"
+
+        panel.select_trial_candidate(2)
+        application.processEvents()
+        assert "similar to Trial 1" in panel.trial_candidate_meta.text()
+        assert panel.trial.minimumSizeHint().width() <= 460
+        assert panel.trial.minimumSizeHint().height() <= 326
+
+        set_global_language("zh")
+        panel.set_language("zh")
+        application.processEvents()
+        assert "与试调 1 相近" in panel.trial_candidate_meta.text()
     finally:
         set_global_language("en")
         panel.trial.close()

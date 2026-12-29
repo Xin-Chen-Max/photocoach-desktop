@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "photocoach"
-version = "0.12.1"
+version = "0.12.2"
 description = "PhotoCoach: single-photo RAW editor with optional manual AI coaching"
 readme = "README.md"
 requires-python = ">=3.11,<3.14"
@@ -32,7 +32,7 @@ photocoach-eval = "photocoach.agent_eval:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-photocoach = ["assets/PhotoCoach.ico", "assets/PhotoCoach.png", "assets/chevron-down.svg", "assets/chevron-up.svg", "assets/check.svg"]
+photocoach = ["assets/PhotoCoach.ico", "assets/PhotoCoach.png", "assets/chevron-down.svg", "assets/chevron-up.svg", "assets/check.svg", "assets/denali.jpg"]
 
 [tool.setuptools.exclude-package-data]
 photocoach = ["assets/PhotoCoach-source.png"]

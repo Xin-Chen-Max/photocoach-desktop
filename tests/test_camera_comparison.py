@@ -283,9 +283,20 @@ def test_mainwindow_compare_modes_uncropped_and_trial_before_switcher(tmp_path: 
         # Switch to Camera as-shot -> emits request -> delivers embedded JPEG.
         panel.trial_before_source.setCurrentIndex(panel.trial_before_source.findData("camera_as_shot"))
         assert requested == ["camera_as_shot"]
+        panel.set_trial_before_reference(fb, "camera_as_shot", np.zeros((1, 1, 4), dtype=np.uint8))
+        assert not panel._trial_before_ref_pending and not panel._trial_before_ref_cache
+        assert "Invalid preview" in panel.trial_before_note.toolTip()
+        assert "Current edit" in panel.trial_titles[0].text()
+        assert panel.trial_compare._before.pixelColor(1, 1).red() == 80
+        panel.set_language("zh")
+        panel.set_language("en")
+        assert requested == ["camera_as_shot"] and "Invalid preview" in panel.trial_before_note.toolTip()
         panel.set_trial_before_reference(fb, "camera_as_shot", cam_px, {"compare_source": "embedded_jpeg"})
         assert "Camera as-shot" in panel.trial_titles[0].text()
         assert panel.trial_before_note.isHidden()
+        cam_px[1, 1, :] = 0
+        assert panel._trial_before_ref_cache["camera_as_shot"][0][1, 1, 0] == 200
+        assert not panel._trial_before_ref_cache["camera_as_shot"][0].flags.writeable
 
         # Fallback delivers explicit note.
         panel.set_trial_before_reference(

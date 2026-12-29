@@ -418,10 +418,67 @@ class PhotoCoachMCPServer:
             if not isinstance(arguments, dict):
                 return {"jsonrpc": "2.0", "id": req_id,
                         "error": {"code": -32602, "message": "Tool arguments must be an object."}}
+            # Tools share inspection flags, the trial budget and the preview engine.
+            # Keep the binding stable from validation through the session update.
+            with self._lock:
+                return self._call_tool_locked(req_id, name, arguments)
+        safe_method = re.sub(r"[\x00-\x1f\x7f\ud800-\udfff]+", " ", method)[:64]
+        return {"jsonrpc": "2.0", "id": req_id,
+                "error": {"code": -32601, "message": f"Method not found: {safe_method}"}}
+
+    def _call_tool_locked(self, req_id: Any, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        try:
+            ctx = self._get_context()
+        except ValueError:
+            err_payload = self._sanitize_payload({"error": "Session state binding mismatch."})
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps(err_payload, ensure_ascii=False, allow_nan=False)}],
+                    "isError": True,
+                },
+            }
+        ctx_state = ctx.state
+        ctx_request = ctx.request
+        assert ctx_state is not None
+        if name == self._evidence_spec.name:
             try:
-                ctx = self._get_context()
-            except ValueError:
-                err_payload = self._sanitize_payload({"error": "Session state binding mismatch."})
+                validate_tool_arguments(self._evidence_spec, arguments)
+                payload = evidence_context(ctx_request, include_before=False)
+                payload["state_version"] = int(ctx_state.revision)
+                payload["pipeline_version"] = str(ctx_request.pipeline_version)
+                if ctx_request.source_size is not None:
+                    payload["source_size"] = [int(ctx_request.source_size[0]), int(ctx_request.source_size[1])]
+                payload["parameters"] = EditValues.from_dict(ctx_request.parameters).to_dict()
+                if getattr(ctx_request, "roi", None) is not None:
+                    payload["selected_region"] = selected_region_context(ctx_request.roi)
+                payload["session"] = {
+                    "inspected_100pct": bool(ctx.inspected_100pct),
+                    "inspected_corner_100pct": bool(ctx.inspected_corner_100pct),
+                    "trial_count": int(ctx.trial_count),
+                    "max_trials": int(ctx.max_trials),
+                }
+                payload["inventory"] = {
+                    "builtin_presets_count": len(builtin_presets()),
+                    "user_presets_count": len(ctx.user_presets),
+                    "snapshots_count": len(ctx.snapshots),
+                    "compare_snapshot_active": bool(
+                        ctx_state.compare_snapshot_id
+                        and any(s.id == ctx_state.compare_snapshot_id for s in ctx.snapshots)
+                    ),
+                }
+                sanitized_payload = self._sanitize_payload(payload, state=ctx_state, request=ctx_request)
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": json.dumps(sanitized_payload, ensure_ascii=False, allow_nan=False)}],
+                        "isError": False,
+                    },
+                }
+            except ValueError as exc:
+                err_payload = self._sanitize_payload({"error": str(exc)}, state=ctx_state, request=ctx_request)
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -430,73 +487,22 @@ class PhotoCoachMCPServer:
                         "isError": True,
                     },
                 }
-            ctx_state = ctx.state
-            ctx_request = ctx.request
-            assert ctx_state is not None
-            if name == self._evidence_spec.name:
-                try:
-                    validate_tool_arguments(self._evidence_spec, arguments)
-                    payload = evidence_context(ctx_request, include_before=False)
-                    payload["state_version"] = int(ctx_state.revision)
-                    payload["pipeline_version"] = str(ctx_request.pipeline_version)
-                    if ctx_request.source_size is not None:
-                        payload["source_size"] = [int(ctx_request.source_size[0]), int(ctx_request.source_size[1])]
-                    payload["parameters"] = EditValues.from_dict(ctx_request.parameters).to_dict()
-                    if getattr(ctx_request, "roi", None) is not None:
-                        payload["selected_region"] = selected_region_context(ctx_request.roi)
-                    payload["session"] = {
-                        "inspected_100pct": bool(ctx.inspected_100pct),
-                        "inspected_corner_100pct": bool(ctx.inspected_corner_100pct),
-                        "trial_count": int(ctx.trial_count),
-                        "max_trials": int(ctx.max_trials),
-                    }
-                    payload["inventory"] = {
-                        "builtin_presets_count": len(builtin_presets()),
-                        "user_presets_count": len(ctx.user_presets),
-                        "snapshots_count": len(ctx.snapshots),
-                        "compare_snapshot_active": bool(
-                            ctx_state.compare_snapshot_id
-                            and any(s.id == ctx_state.compare_snapshot_id for s in ctx.snapshots)
-                        ),
-                    }
-                    sanitized_payload = self._sanitize_payload(payload, state=ctx_state, request=ctx_request)
-                    return {
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "result": {
-                            "content": [{"type": "text", "text": json.dumps(sanitized_payload, ensure_ascii=False, allow_nan=False)}],
-                            "isError": False,
-                        },
-                    }
-                except ValueError as exc:
-                    err_payload = self._sanitize_payload({"error": str(exc)}, state=ctx_state, request=ctx_request)
-                    return {
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "result": {
-                            "content": [{"type": "text", "text": json.dumps(err_payload, ensure_ascii=False, allow_nan=False)}],
-                            "isError": True,
-                        },
-                    }
-            result = self.registry.execute(ToolCall(str(req_id), name, arguments), ctx)
-            sanitized_payload = self._sanitize_payload(result.payload, state=ctx_state, request=ctx_request)
-            content: list[dict[str, Any]] = [
-                {"type": "text", "text": json.dumps(sanitized_payload, ensure_ascii=False, allow_nan=False)}
-            ]
-            for img in result.images:
-                content.append({
-                    "type": "image",
-                    "data": _png_base64(img.pixels),
-                    "mimeType": "image/png",
-                })
-            return {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {"content": content, "isError": not result.ok},
-            }
-        safe_method = re.sub(r"[\x00-\x1f\x7f\ud800-\udfff]+", " ", method)[:64]
-        return {"jsonrpc": "2.0", "id": req_id,
-                "error": {"code": -32601, "message": f"Method not found: {safe_method}"}}
+        result = self.registry.execute(ToolCall(str(req_id), name, arguments), ctx)
+        sanitized_payload = self._sanitize_payload(result.payload, state=ctx_state, request=ctx_request)
+        content: list[dict[str, Any]] = [
+            {"type": "text", "text": json.dumps(sanitized_payload, ensure_ascii=False, allow_nan=False)}
+        ]
+        for img in result.images:
+            content.append({
+                "type": "image",
+                "data": _png_base64(img.pixels),
+                "mimeType": "image/png",
+            })
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"content": content, "isError": not result.ok},
+        }
 
     def serve_stdio(self, instream: TextIO = sys.stdin, outstream: TextIO = sys.stdout) -> None:
         while True:

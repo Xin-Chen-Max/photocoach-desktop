@@ -12,7 +12,8 @@ from PIL import Image, ImageDraw
 
 from .coach import CoachRequest, nearest_grid_region, validate_coach_roi
 from .coach_actions import (ACTION_SCHEMA, CoachActionValueError, MaskCapacityError, analyze_scene_lighting,
-                            build_overhead_spotlight_actions, resolve_actions)
+                            build_overhead_spotlight_actions, detect_action_conflicts,
+                            format_action_conflict_guidance, resolve_actions, values_after_action)
 from .coach_agent import (PLAN_SCHEMA, REGIONS, AgentPlan,
                           AgentReport, TrialCandidate, TrialLedger,
                           _aligned, _pixels, _region, _roi_pixel_bounds,
@@ -52,6 +53,7 @@ class ToolCall:
     call_id: str
     name: str
     arguments: dict[str, Any]
+    malformed_arguments: bool = False
 
 
 @dataclass(frozen=True)
@@ -816,6 +818,7 @@ def _render_som_lighting_overlay(preview: np.ndarray, anchors: dict[str, Any]) -
     sx = float(anchors.get("source_x", 0.5)) * (w - 1)
     sy = float(anchors.get("source_y", 0.15)) * (h - 1)
     candidates = anchors.get("subject_candidates") or ()
+    target = anchors.get("lighting_target", {})
     palette = ((80, 225, 255), (255, 210, 90), (140, 240, 145), (255, 155, 200), (200, 175, 255))
     for idx, cand in enumerate(candidates):
         bbox = cand.get("bbox")
@@ -833,13 +836,18 @@ def _render_som_lighting_overlay(preview: np.ndarray, anchors: dict[str, Any]) -
             cx = int(round(float(crest[0]) * (w - 1)))
             cy = int(round(float(crest[1]) * (h - 1)))
             draw.ellipse([cx - 4, cy - 4, cx + 4, cy + 4], fill=(255, 225, 95), outline=(0, 0, 0))
-            if idx == 0:
+            if idx == 0 and target.get("source", "contrast") == "contrast":
                 draw.line([(int(round(sx)), int(round(sy))), (cx, cy)], fill=(255, 225, 95), width=2)
         tag = f"[{cand.get('id', idx + 1)}]"
         tx = x0
         ty = max(2, y0 - 13)
         draw.rectangle([tx, ty, min(w - 2, tx + 24), min(h - 2, ty + 12)], fill=(18, 22, 28))
         draw.text((tx + 2, ty + 1), tag, fill=color)
+    if target.get("source") == "selected_region":
+        x0, y0, x1, y1 = _roi_pixel_bounds(preview.shape, target["bbox"])
+        draw.rectangle((x0, y0, x1 - 1, y1 - 1), outline=(0, 0, 0), width=3)
+        draw.rectangle((x0, y0, x1 - 1, y1 - 1), outline=(255, 255, 255), width=1)
+        draw.text((x0 + 2, max(0, y0 - 13)), "ROI", fill="white", stroke_width=1, stroke_fill="black")
 
     out = np.asarray(img, dtype=np.uint8)
     out.setflags(write=False)
@@ -958,7 +966,8 @@ def _render_trial_comparison_image(
 
 
 def _handle_detect_lighting(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
-    anchors = analyze_scene_lighting(ctx.request.current_preview, ctx.request.question, ctx.request.goal)
+    anchors = analyze_scene_lighting(ctx.request.current_preview, ctx.request.question, ctx.request.goal,
+                                     roi=validate_coach_roi(ctx.request.roi))
     if not anchors:
         return ToolResult("", "detect_scene_lighting_anchors", False,
                           {"error": "Preview has too little contrast or resolution for lighting anchors."},
@@ -978,7 +987,8 @@ def _handle_build_lighting_rig(args: dict[str, Any], ctx: ToolContext) -> ToolRe
         return ToolResult("", "build_lighting_rig", False,
                           {"error": "All 4 local adjustment mask slots are already used."},
                           error="mask_capacity")
-    anchors = analyze_scene_lighting(ctx.request.current_preview, ctx.request.question, ctx.request.goal) or {}
+    roi = validate_coach_roi(ctx.request.roi)
+    anchors = analyze_scene_lighting(ctx.request.current_preview, ctx.request.question, ctx.request.goal, roi=roi)
     candidates = anchors.get("subject_candidates") or []
     src = (float(anchors.get("source_x", 0.35)), float(anchors.get("source_y", 0.14)))
     is_dark = True
@@ -986,8 +996,10 @@ def _handle_build_lighting_rig(args: dict[str, Any], ctx: ToolContext) -> ToolRe
     sky_backed = False
     subj_luma_p85 = None
     bg_luma_p25 = None
+    suppress_falloff = False
     target_box = args.get("target_box")
     if target_box is not None:
+        target_source = "target_box"
         bbox = [float(v) for v in target_box]
         if not (len(bbox) == 4 and 0.0 <= bbox[0] < bbox[2] <= 1.0 and 0.0 <= bbox[1] < bbox[3] <= 1.0):
             return ToolResult("", "build_lighting_rig", False,
@@ -995,22 +1007,33 @@ def _handle_build_lighting_rig(args: dict[str, Any], ctx: ToolContext) -> ToolRe
                               error="invalid_box")
     else:
         req_id = args.get("subject_id")
-        cand = None
         if req_id is not None:
+            target_source = "subject_id"
             cand = next((c for c in candidates if c.get("id") == int(req_id)), None)
-            if cand is None and candidates:
+            if cand is None:
                 return ToolResult("", "build_lighting_rig", False,
                                   {"error": f"subject_id={req_id} not found; valid IDs: {[c['id'] for c in candidates]}."},
                                   error="invalid_subject")
-        elif candidates:
-            cand = candidates[0]
+            chosen_id = int(req_id)
+        else:
+            cand = anchors.get("lighting_target")
+            target_source = cand["source"] if cand else ("selected_region" if roi else "scene")
+            if target_source == "contrast":
+                chosen_id = int(candidates[0]["id"])
         if cand is not None:
             bbox = cand["bbox"]
             is_dark = bool(cand.get("is_dark_subject", True))
-            chosen_id = int(cand["id"])
             sky_backed = bool(cand.get("sky_backed_silhouette", False))
             subj_luma_p85 = cand.get("subject_luma_p85")
             bg_luma_p25 = cand.get("backdrop_luma_p25")
+            sp_override = cand.get("spotlight_override") if (target_source == "selected_region" and recipe == "spotlight") else None
+            if isinstance(sp_override, dict):
+                sky_backed = True
+                subj_luma_p85 = sp_override.get("foreground_luma_p90", subj_luma_p85)
+                bg_luma_p25 = sp_override.get("backdrop_luma_p25", bg_luma_p25)
+                suppress_falloff = bool(sp_override.get("suppress_falloff", False))
+        elif roi is not None:
+            bbox = list(roi)
         else:
             tx = float(anchors.get("target_x", 0.5))
             ty = float(anchors.get("target_y", 0.5))
@@ -1024,6 +1047,7 @@ def _handle_build_lighting_rig(args: dict[str, Any], ctx: ToolContext) -> ToolRe
             sky_backed_silhouette=sky_backed,
             subject_luma_p85=subj_luma_p85,
             backdrop_luma_p25=bg_luma_p25,
+            suppress_falloff=suppress_falloff,
         )
     except (ValueError, MaskCapacityError) as exc:
         return ToolResult("", "build_lighting_rig", False, {"error": str(exc)}, error="invalid_rig")
@@ -1031,6 +1055,7 @@ def _handle_build_lighting_rig(args: dict[str, Any], ctx: ToolContext) -> ToolRe
     return ToolResult("", "build_lighting_rig", True, {
         "recipe": recipe,
         "subject_id": chosen_id,
+        "target_source": target_source,
         "subject_box": bbox,
         "sky_backed_silhouette": sky_backed,
         "light_direction": direction,
@@ -1511,6 +1536,29 @@ def _handle_propose_trial(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         return ToolResult("", "propose_and_preview_trial", False,
                           {"error": "Proposed actions produced no parameter change against current state."},
                           error="no_op")
+    candidate_ev = values_after_action(baseline, actions[0]) if actions else baseline
+    advisory_conflicts: list[dict[str, Any]] = []
+    if candidate_ev is not None:
+        detected_conflicts = detect_action_conflicts(coerced_actions, baseline, candidate_ev)
+        blocking_conflicts = [c for c in detected_conflicts if c.severity == "block"]
+        advisory_conflicts = [c.to_dict() for c in detected_conflicts if c.severity == "warn"]
+        if blocking_conflicts:
+            repair_txt = format_action_conflict_guidance(blocking_conflicts)
+            return ToolResult(
+                "",
+                "propose_and_preview_trial",
+                False,
+                {
+                    "error": blocking_conflicts[0].message,
+                    "code": "action_conflict",
+                    "validation_field": "actions",
+                    "validation_reason": blocking_conflicts[0].code,
+                    "conflict_codes": list(dict.fromkeys(c.code for c in blocking_conflicts)),
+                    "conflicts": [c.to_dict() for c in blocking_conflicts],
+                    "repair_guidance": repair_txt,
+                },
+                error="action_conflict",
+            )
     report, metrics_delta = evaluate_trial_candidate(
         ctx.request, plan, actions, ctx.render_trial,
         cancel=ctx.cancel, allow_detail=ctx.inspected_100pct, allow_ca=ctx.inspected_corner_100pct,
@@ -1573,6 +1621,8 @@ def _handle_propose_trial(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     if mask_coercions:
         record["mask_coercions"] = list(mask_coercions)
         record["coerced_actions"] = coerced_actions
+    if advisory_conflicts:
+        record["action_conflict_warnings"] = advisory_conflicts
     ctx.trial_history.append(record)
     images: tuple[ToolImage, ...] = ()
     if report.trial_preview is not None:
@@ -1623,6 +1673,12 @@ class ToolRegistry:
     def execute(self, call: ToolCall, ctx: ToolContext) -> ToolResult:
         if ctx.cancel.is_set():
             raise CancelledError()
+        if call.malformed_arguments:
+            return ToolResult(call.call_id, call.name, False, {
+                "error": "Malformed tool arguments. Resend one valid JSON object with double-quoted keys.",
+                "validation_field": "arguments",
+                "validation_reason": "malformed_json",
+            }, error="invalid_arguments")
         entry = self._entries.get(call.name)
         if entry is None:
             return ToolResult(call.call_id, call.name, False,
@@ -1760,7 +1816,8 @@ def build_default_tool_registry(*, include_trial: bool = True) -> ToolRegistry:
         description=(
             "Construct a geometry-accurate, multi-mask 3D lighting rig (e.g., an overhead key beam anchored "
             "to the subject's upper crest plus an inverted ambient falloff mask) that returns ready-to-use "
-            "ACTION_SCHEMA create_mask items for propose_and_preview_trial."
+            "ACTION_SCHEMA create_mask items for propose_and_preview_trial. Omit subject_id and target_box "
+            "to use the user's selected region. Numbered subjects are contrast candidates, not identities."
         ),
         parameters={
             "type": "object",

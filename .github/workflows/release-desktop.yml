@@ -142,13 +142,14 @@ jobs:
           ## Downloads
           - **Windows 64-bit**: \`${WIN_ARCHIVE}\` — extract the full ZIP and run \`PhotoCoach/PhotoCoach.exe\` (keep \`_internal\` beside it).
           - **macOS (Apple Silicon)**: \`${MAC_ARCHIVE}\` — open the DMG and drag \`PhotoCoach.app\` to \`Applications\`.
-            - *Unsigned / ad-hoc signed build*: if Gatekeeper blocks the first launch, right-click the app -> Open, or run \`xattr -cr /Applications/PhotoCoach.app\`.
+            - *Unsigned / ad-hoc signed build*: if Gatekeeper blocks the first launch, go to **System Settings → Privacy & Security → Open Anyway**, or run \`xattr -dr com.apple.quarantine /Applications/PhotoCoach.app\`.
           - **Checksums**: \`SHA256SUMS.txt\`
 
           ## Notes
           - Source RAW files (\`.ARW\` / \`.NEF\`) stay strictly read-only.
           - Python and image/UI libraries are bundled; Ollama and model weights are separate.
-          - On macOS, API keys remain session-only in memory (Windows uses Credential Manager).
+          - App data lives in \`%LOCALAPPDATA%\\PhotoCoach\` (Windows), \`~/Library/Application Support/PhotoCoach\` (macOS), or \`\$XDG_DATA_HOME/PhotoCoach\` (Linux).
+          - Saved cloud API keys use Windows Credential Manager on Windows and macOS Keychain on macOS (or remain session-only in memory).
           - Commit: \`${GITHUB_SHA}\`
           EOF
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then

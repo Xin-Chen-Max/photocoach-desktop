@@ -220,7 +220,9 @@ def test_preset_store_atomic_persistence_isolation_and_error_handling(tmp_path: 
     missing_store.clear()
     assert not missing_store.path.parent.exists()
 
-    # Default location uses %LOCALAPPDATA%/PhotoCoach/presets.json.
+    # Default location uses platform app_data_dir() (Windows: %LOCALAPPDATA%/PhotoCoach/presets.json).
+    from photocoach import platform_support
+    monkeypatch.setattr(platform_support, "current_platform", lambda platform=None: platform or "windows")
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     default_store = PresetStore()
     assert default_store.path == tmp_path / "PhotoCoach" / "presets.json"
@@ -235,6 +237,18 @@ def test_preset_store_atomic_persistence_isolation_and_error_handling(tmp_path: 
             PresetStore()
         assert caught.value.code == "location"
         assert "relative-dir" not in str(caught.value)
+
+    # macOS and POSIX resolve without LOCALAPPDATA.
+    fake_home = tmp_path / "posix-home"
+    monkeypatch.delenv("LOCALAPPDATA", raising=False)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.setattr(platform_support, "current_platform", lambda platform=None: platform or "darwin")
+    assert PresetStore().path == fake_home / "Library" / "Application Support" / "PhotoCoach" / "presets.json"
+    monkeypatch.setattr(platform_support, "current_platform", lambda platform=None: platform or "posix")
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg"))
+    assert PresetStore().path == tmp_path / "xdg" / "PhotoCoach" / "presets.json"
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    assert PresetStore().path == fake_home / ".local" / "share" / "PhotoCoach" / "presets.json"
 
     # Round-trip isolated from settings.json and ui_preferences.json.
     app_dir = tmp_path / "AppDir"

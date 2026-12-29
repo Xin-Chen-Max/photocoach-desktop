@@ -12,9 +12,23 @@ import shutil
 import socket
 import subprocess
 import tempfile
+import signal
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
+import weakref
+import atexit
+
+from .platform_support import (
+    AppDataLocationError,
+    app_data_dir,
+    is_macos,
+    is_windows,
+    macos_ollama_app_installed,
+    ollama_candidate_paths,
+    ollama_download_hint,
+    subprocess_no_window_flags,
+)
 
 from .ollama_client import (
     CATALOG_BY_ID,
@@ -46,7 +60,10 @@ from .ollama_client import (
 
 
 def default_models_dir() -> Path:
-    return Path(os.environ.get("LOCALAPPDATA", str(Path.home() / ".local/share"))) / "PhotoCoach" / "models"
+    try:
+        return app_data_dir() / "models"
+    except AppDataLocationError:
+        return Path.home() / ".local" / "share" / "PhotoCoach" / "models"
 
 
 def parse_ollama_version(version_str: Any) -> tuple[int, int, int] | None:
@@ -80,6 +97,8 @@ class LocalHardwareInfo:
     vram_bytes: int = 0
     gpu_name: str = ""
     free_disk_bytes: int = 0
+    # Apple Silicon: ``vram_bytes`` is the Metal GPU budget carved out of unified memory.
+    unified_memory: bool = False
 
     @property
     def system_ram_gb(self) -> float:
@@ -141,7 +160,7 @@ def _probe_nvidia_smi_vram() -> tuple[int, str]:
             errors="replace",
             timeout=1.5,
             stdin=subprocess.DEVNULL,
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            creationflags=subprocess_no_window_flags(),
         )
         if proc.returncode != 0 or not proc.stdout:
             return 0, ""
@@ -237,9 +256,16 @@ def _probe_system_ram() -> int:
         except Exception:
             pass
     try:
-        return int(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES"))
+        ram = int(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES"))
+        if ram > 0:
+            return ram
     except Exception:
-        return 0
+        pass
+    if is_macos():
+        ram_text = _run_sysctl("hw.memsize")
+        if ram_text.isdigit():
+            return int(ram_text)
+    return 0
 
 
 def _probe_free_disk_bytes(model_dir: str | Path | None) -> int:
@@ -252,8 +278,72 @@ def _probe_free_disk_bytes(model_dir: str | Path | None) -> int:
         return 0
 
 
+_SYSCTL = "/usr/sbin/sysctl"
+
+
+def _run_sysctl(name: str) -> str:
+    """Read one fixed sysctl key (absolute binary path, no shell, short timeout)."""
+    if not re.fullmatch(r"[a-z0-9_.]+", name):
+        return ""
+    try:
+        proc = subprocess.run(
+            [_SYSCTL, "-n", name],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=1.5,
+            stdin=subprocess.DEVNULL,
+        )
+    except Exception:
+        return ""
+    return proc.stdout.strip() if proc.returncode == 0 and proc.stdout else ""
+
+
+def apple_gpu_budget_bytes(system_ram_bytes: int, wired_limit_mb: int = 0) -> int:
+    """Approximate Metal ``recommendedMaxWorkingSetSize`` on Apple Silicon unified memory.
+
+    An explicit ``iogpu.wired_limit_mb`` override wins; otherwise macOS lets the GPU wire
+    about two thirds of RAM on machines up to 36 GB and about three quarters above that.
+    """
+    if system_ram_bytes <= 0:
+        return 0
+    if wired_limit_mb > 0:
+        return min(int(wired_limit_mb) * 1024 * 1024, int(system_ram_bytes))
+    ratio = 0.75 if system_ram_bytes > 36 * 1024 ** 3 else 2 / 3
+    return int(system_ram_bytes * ratio)
+
+
+def _probe_apple_silicon(run: Callable[[str], str] | None = None) -> tuple[int, int, str]:
+    """Return (system_ram_bytes, gpu_budget_bytes, chip_name) on Apple Silicon, else zeros."""
+    reader = run or _run_sysctl
+    try:
+        brand = (reader("machdep.cpu.brand_string") or "").strip()
+        arm64 = (reader("hw.optional.arm64") or "").strip() == "1"
+        if not brand.startswith("Apple") and not arm64:
+            return 0, 0, ""
+        ram_text = (reader("hw.memsize") or "").strip()
+        ram = int(ram_text) if ram_text.isdigit() else 0
+        wired_text = (reader("iogpu.wired_limit_mb") or "").strip()
+        wired = int(wired_text) if wired_text.isdigit() else 0
+        name = (brand or "Apple Silicon")[:80]
+        return ram, apple_gpu_budget_bytes(ram, wired), name
+    except Exception:
+        return 0, 0, ""
+
+
 def detect_local_hardware(model_dir: str | Path | None = None) -> LocalHardwareInfo:
-    """Detect dedicated VRAM (nvidia-smi -> winreg qwMemorySize max), system RAM, and free disk space."""
+    """Detect GPU memory (Apple unified budget | nvidia-smi -> winreg), system RAM, and free disk."""
+    if is_macos():
+        ram, budget, chip = _probe_apple_silicon()
+        if budget > 0:
+            return LocalHardwareInfo(
+                system_ram_bytes=ram or _probe_system_ram(),
+                vram_bytes=budget,
+                gpu_name=chip,
+                free_disk_bytes=_probe_free_disk_bytes(model_dir),
+                unified_memory=True,
+            )
     nv_vram, nv_name = _probe_nvidia_smi_vram()
     reg_vram, reg_name = _probe_winreg_vram() if nv_vram <= 0 else (0, "")
     if nv_vram >= reg_vram and nv_vram > 0:
@@ -503,9 +593,160 @@ class LocalSettingsStore:
 
 
 def find_ollama() -> str | None:
+    """PATH first, then platform install locations (Windows per-user, Ollama.app, Homebrew, /usr/local)."""
     binary = shutil.which("ollama")
-    candidate = Path(os.environ.get("LOCALAPPDATA", "")) / "Programs/Ollama/ollama.exe"
-    return binary or (str(candidate) if candidate.is_file() else None)
+    if binary:
+        return binary
+    for candidate in ollama_candidate_paths():
+        try:
+            if candidate.is_file() and (is_windows() or os.access(candidate, os.X_OK)):
+                return str(candidate)
+        except OSError:
+            continue
+    return None
+
+
+def probe_existing_ollama(port: int = EXISTING_DEFAULT_PORT, *, timeout: float = 0.6) -> str:
+    """Return the version of an Ollama already serving 127.0.0.1:port, or "" (loopback only)."""
+    if not valid_loopback_port(port):
+        return ""
+    try:
+        with socket.create_connection(("127.0.0.1", int(port)), timeout=timeout):
+            pass
+    except OSError:
+        return ""
+    try:
+        resp = _call_exchange("/api/version", cancel=threading.Event(), timeout=max(1, int(timeout * 2)), port=port)
+    except Exception:
+        return ""
+    ver = resp.get("version") if isinstance(resp, dict) else None
+    return ver.strip()[:40] if isinstance(ver, str) and ver.strip() else ""
+
+
+def suggest_initial_service(
+    config: LocalConfig,
+    *,
+    settings_saved: bool,
+    probe: Callable[[int], str] | None = None,
+    ollama_app_installed: Callable[[], bool] | None = None,
+) -> LocalConfig:
+    """First-run default: prefer an Ollama already on 127.0.0.1:11434 over a managed engine.
+
+    A running service (any OS), or Ollama.app on macOS (which owns 11434 and restarts its own
+    server), means a managed engine would duplicate or collide with it. Saved choices win.
+    """
+    if settings_saved or config.service_mode != "managed" or config.engine_path or config.verified_digest:
+        return config
+    running = bool((probe or probe_existing_ollama)(EXISTING_DEFAULT_PORT))
+    if not running and not (ollama_app_installed or macos_ollama_app_installed)():
+        return config
+    return replace(
+        config,
+        service_mode="existing",
+        port=EXISTING_DEFAULT_PORT,
+        verified_digest="",
+        engine_version="",
+    )
+
+
+def _lock_exclusive(lock) -> None:
+    """Non-blocking exclusive lock: msvcrt on Windows, fcntl.flock on POSIX (raises OSError if held)."""
+    if os.name == "nt":
+        import msvcrt
+
+        lock.seek(0)
+        lock.write(b"0")
+        lock.flush()
+        lock.seek(0)
+        msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        return
+    import fcntl
+
+    fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+_PID_FILE_NAME = "local-ai.pid"
+
+
+def _process_command_name(pid: int) -> str:
+    try:
+        proc = subprocess.run(
+            ["/bin/ps", "-p", str(int(pid)), "-o", "comm="],
+            capture_output=True, text=True, timeout=1.5, stdin=subprocess.DEVNULL,
+        )
+    except Exception:
+        return ""
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def _reap_orphaned_engine(pid_file: Path, *, command_name: Callable[[int], str] | None = None,
+                          killpg: Callable[[int, int], None] | None = None) -> bool:
+    """POSIX only: terminate a managed ``ollama serve`` group left behind by a crashed session.
+
+    Called while holding ``local-ai.lock`` (so no live PhotoCoach owns it). The recorded
+    process group is signalled only if its leader still runs an ``ollama`` executable.
+    """
+    if os.name == "nt":
+        return False
+    try:
+        raw = pid_file.read_text(encoding="ascii")[:64].strip()
+    except (OSError, UnicodeError):
+        return False
+    reaped = False
+    try:
+        pid = int(raw)
+        name_fn = command_name or _process_command_name
+        if pid > 1 and Path(name_fn(pid)).name.startswith("ollama"):
+            send = killpg or os.killpg
+            send(pid, signal.SIGTERM)
+            reaped = True
+            if killpg is None:
+                deadline = time.monotonic() + 0.5
+                while time.monotonic() < deadline:
+                    time.sleep(0.05)
+                    if not Path(name_fn(pid)).name.startswith("ollama"):
+                        break
+                else:
+                    try:
+                        send(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+                    except OSError:
+                        pass
+    except (ValueError, OSError):
+        pass
+    try:
+        pid_file.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return reaped
+
+
+def _terminate_process_group(process, *, timeout: float = 5.0,
+                             killpg: Callable[[int, int], None] | None = None) -> None:
+    """POSIX: SIGTERM the engine's process group, then SIGKILL it if it outlives ``timeout``."""
+    send = killpg or os.killpg
+    pgid = int(process.pid)
+
+    def _signal(sig) -> None:
+        try:
+            send(pgid, sig)
+        except (ProcessLookupError, PermissionError, OSError):
+            if process.poll() is None:
+                try:
+                    process.send_signal(sig)
+                except Exception:
+                    pass
+
+    if process.poll() is None:
+        _signal(signal.SIGTERM)
+    try:
+        process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        # Leader still alive, so the group id is still owned by this engine tree.
+        _signal(getattr(signal, "SIGKILL", signal.SIGTERM))
+        try:
+            process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 class _WindowsJob:
@@ -563,6 +804,15 @@ class _WindowsJob:
             self.handle = None
 
 
+def _atexit_stop(ref) -> None:
+    runtime = ref()
+    if runtime is not None:
+        try:
+            runtime.stop()
+        except Exception:
+            pass
+
+
 class LocalRuntime:
     def __init__(self, store: LocalSettingsStore):
         self.store = store
@@ -572,8 +822,12 @@ class LocalRuntime:
         self.port = DEFAULT_PORT
         self.version = ""
         self._lock_file = None
+        self._pid_file: Path | None = None
         self._guard = threading.Lock()
         self.inference_lock = threading.Lock()
+        # Interpreter exit (normal quit, unhandled exception) stops an owned engine; a weakref
+        # keeps the hook from pinning the runtime. Windows also relies on the kill-on-close job.
+        atexit.register(_atexit_stop, weakref.ref(self))
 
     def start(self, config: LocalConfig, cancel: threading.Event) -> None:
         with self._guard:
@@ -596,7 +850,14 @@ class LocalRuntime:
                 self._stop()
             binary = config.engine_path or find_ollama()
             if not binary:
-                raise RuntimeError("Ollama is not installed. Install it from ollama.com/download/windows, then detect again.")
+                if probe_existing_ollama(EXISTING_DEFAULT_PORT, timeout=0.25):
+                    raise RuntimeError(
+                        f"An Ollama service is already running on port {EXISTING_DEFAULT_PORT}. "
+                        "Choose 'Existing local Ollama service' instead of a managed engine."
+                    )
+                raise RuntimeError(
+                    f"Ollama is not installed. Install it from {ollama_download_hint()}, then detect again."
+                )
             if not Path(binary).is_file():
                 raise RuntimeError("The selected Ollama executable no longer exists. Choose or install it again.")
             folder = Path(config.model_dir)
@@ -607,19 +868,20 @@ class LocalRuntime:
                 pass
             self.store.path.parent.mkdir(parents=True, exist_ok=True)
             lock = (self.store.path.parent / "local-ai.lock").open("a+b")
+            pid_file = self.store.path.parent / _PID_FILE_NAME
             try:
-                if os.name == "nt":
-                    import msvcrt
-
-                    lock.seek(0)
-                    lock.write(b"0")
-                    lock.flush()
-                    lock.seek(0)
-                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                _lock_exclusive(lock)
+                if os.name != "nt":
+                    _reap_orphaned_engine(pid_file)
                 with socket.socket() as probe:
                     probe.bind(("127.0.0.1", config.port))
             except OSError:
                 lock.close()
+                if config.port == EXISTING_DEFAULT_PORT and probe_existing_ollama(config.port):
+                    raise RuntimeError(
+                        f"An Ollama service is already running on port {config.port}. "
+                        "Choose 'Existing local Ollama service' instead of a managed engine."
+                    ) from None
                 raise RuntimeError(
                     f"PhotoCoach's local engine is already in use, or port {config.port} is occupied."
                 ) from None
@@ -639,10 +901,18 @@ class LocalRuntime:
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
-                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                    creationflags=subprocess_no_window_flags(),
+                    # POSIX: own process group so _stop()/atexit can signal the whole tree.
+                    start_new_session=os.name != "nt",
                 )
                 if os.name == "nt":
                     self.job = _WindowsJob(self.process)
+                else:
+                    try:
+                        pid_file.write_text(str(int(self.process.pid)), encoding="ascii")
+                        self._pid_file = pid_file
+                    except OSError:
+                        self._pid_file = None
                 self.model_dir = str(folder)
                 self.port = config.port
                 deadline = time.monotonic() + 30
@@ -668,10 +938,26 @@ class LocalRuntime:
             self.job.close()
             self.job = None
         if self.process:
-            if self.process.poll() is None:
-                self.process.terminate()
-            self.process.wait(timeout=5)
+            if os.name == "nt":
+                if self.process.poll() is None:
+                    self.process.terminate()
+                try:
+                    self.process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    self.process.kill()
+                    try:
+                        self.process.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        pass
+            else:
+                _terminate_process_group(self.process)
             self.process = None
+        if self._pid_file is not None:
+            try:
+                self._pid_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self._pid_file = None
         if self._lock_file:
             self._lock_file.close()
             self._lock_file = None

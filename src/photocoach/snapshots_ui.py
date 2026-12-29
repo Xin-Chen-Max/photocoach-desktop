@@ -66,12 +66,15 @@ class SnapshotsPanel(QWidget):
         self.list_widget.setMinimumHeight(92)
         self.list_widget.setMaximumHeight(150)
         self.list_widget.setAccessibleName("Saved snapshots")
-        self.list_widget.setStyleSheet(
-            "QListWidget { background:#222222; border:1px solid #3c3c3c; border-radius:4px; }"
-            "QListWidget:focus { border-color:#79afff; }"
-            "QListWidget::item { padding:5px 7px; border-radius:2px; }"
-            "QListWidget::item:selected { background:#315c91; color:#ffffff; }"
-        )
+        self.list_widget.setObjectName("snapshotList")
+        empty_layout = QVBoxLayout(self.list_widget.viewport())
+        empty_layout.setContentsMargins(14, 0, 14, 0)
+        self.empty_hint = QLabel()
+        self.empty_hint.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.empty_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_hint.setProperty("secondary", True)
+        self.empty_hint.setWordWrap(True)
+        empty_layout.addWidget(self.empty_hint)
         self.list_widget.currentItemChanged.connect(self._selection_changed)
         layout.addWidget(self.list_widget)
 
@@ -121,6 +124,7 @@ class SnapshotsPanel(QWidget):
     ) -> None:
         previous_selected = selected_id if selected_id is not None else self.selected_snapshot_id()
         self._snapshots = tuple(snapshots)
+        self.empty_hint.setVisible(not self._snapshots)
         self._compare_snapshot_id = compare_snapshot_id
 
         self._syncing = True
@@ -171,6 +175,8 @@ class SnapshotsPanel(QWidget):
         self._lang = "zh" if str(lang).lower().startswith("zh") else "en"
         zh = self._lang == "zh"
         self.header_label.setText("命名快照" if zh else "Snapshots")
+        self.empty_hint.setText("保存当前效果，稍后可以对比或恢复。" if zh
+                                else "Save a look here to compare or restore it later.")
         self.name_input.setPlaceholderText(
             "输入快照名称（如：暖调基础）" if zh else "Snapshot name (e.g. Warm look)"
         )

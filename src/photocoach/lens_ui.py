@@ -33,10 +33,12 @@ class LensEditor(QWidget):
         layout.addWidget(self.note)
         self.sliders, self.labels = {}, {}
         for name, title, limit in _SLIDER_SPECS:
-            label = ParameterLabel()
             slider = EditSlider(Qt.Orientation.Horizontal)
             slider.setAccessibleName(title)
             slider.setRange(-limit, limit)
+            ev = name == "vignetting_ev"
+            label = ParameterLabel(slider=slider, parameter=f"lens.{name}",
+                                   decimals=2 if ev else 0, unit=" EV" if ev else "")
             slider.sliderPressed.connect(self.gestureStarted)
             slider.sliderReleased.connect(self.gestureEnded)
             slider.valueChanged.connect(lambda value, name=name: self._change(name, value))

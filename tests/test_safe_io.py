@@ -90,6 +90,18 @@ def test_broken_symlink_is_not_replaced(tmp_path) -> None:
     assert not target.exists()
 
 
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_dangling_entry_blocks_writer_even_without_symlink_privileges(tmp_path, monkeypatch, overwrite):
+    destination = tmp_path / "result.jpg"
+    # Simulate an existing directory entry with no reachable target on restricted Windows hosts.
+    lexists = os.path.lexists
+    monkeypatch.setattr(os.path, "lexists", lambda p: Path(p) == destination or lexists(p))
+    assert not destination.exists()
+    with pytest.raises(ValueError if overwrite else FileExistsError):
+        atomic_write(destination, lambda _: pytest.fail("writer must not start"), overwrite=overwrite)
+    assert not list(tmp_path.iterdir())
+
+
 def test_successful_atomic_write_publishes_only_completed_bytes(tmp_path) -> None:
     destination = tmp_path / "result.tiff"
     observations = []

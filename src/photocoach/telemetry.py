@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 from html import escape
 import json
 import math
@@ -12,6 +13,8 @@ import tempfile
 from typing import Any, Callable, Iterable, Literal
 
 import numpy as np
+
+from .i18n import localize_budget_reason
 
 
 _FORBIDDEN_TRACE_KEYS = frozenset({
@@ -760,7 +763,18 @@ _FAULT_RECOVERY_INT_KEYS = (
     "mask_bounds_rejected",
     "mask_coercions",
     "oscillations_detected",
+    "action_conflicts_blocked",
+    "partial_reedit_drops",
+    "reedit_convergences",
 )
+_VALID_ACTION_CONFLICT_CODES = frozenset((
+    "exposure_curve_conflict", "contrast_curve_conflict", "monochrome_color_conflict",
+    "dead_color_wheel_hue", "tone_slider_opposition", "wb_grading_conflict",
+    "local_mask_self_cancel", "no_op_mask",
+))
+_VALID_CONVERGENCE_STATES = frozenset((
+    "initial", "progressing", "repaired", "dropped_prior_edits", "converged", "regressed", "oscillating",
+))
 _VALID_STEER_IDS = frozenset(("subtler", "stronger", "protect_highlights", "tighter_mask", "keep_colors"))
 _STEER_LABELS_EN_ZH: dict[str, tuple[str, str]] = {
     "subtler": ("Make it subtler", "更含蓄一些"),
@@ -790,18 +804,16 @@ _STEER_ROOT_NAMES_EN_ZH: dict[str, tuple[str, str]] = {
     "spots": ("Spot removal", "污点修复"),
     "erased_to_baseline": ("erased look to baseline", "效果回退清零"),
 }
-_VALID_BACKTRACK_REASONS = frozenset((
-    "fallback_best_candidate",
-    "omitted_actions_recovered_best",
-    "final_blocked",
-    "final_score_regressed",
-))
 _BACKTRACK_REASON_LABELS: dict[str, tuple[str, str]] = {
     "fallback_best_candidate": ("fallback to best trial", "回退至最优试调"),
     "omitted_actions_recovered_best": ("recovered omitted actions", "恢复遗漏建议"),
     "final_blocked": ("final trial blocked", "终版试调未通过校验"),
     "final_score_regressed": ("final score regressed", "终版评分回落"),
+    "final_steering_drift": ("outside requested refinement", "终版偏离微调要求"),
+    "final_trajectory_drift": ("edit or style drift", "终版过度调整或风格偏移"),
 }
+VALID_BACKTRACK_REASONS = frozenset(_BACKTRACK_REASON_LABELS)
+_VALID_BACKTRACK_REASONS = VALID_BACKTRACK_REASONS  # Compatibility with older trace readers.
 
 
 def _friendly_steer_token(token: str, zh: bool) -> str:
@@ -992,6 +1004,9 @@ def _sanitize_per_turn_diagnostics(raw_turns: Any) -> list[dict[str, Any]]:
             "retries": _safe_nonneg_int(item.get("retries")),
             "tool_calls": tools_clean,
         }
+        cached_in = _safe_opt_nonneg_int(item.get("cached_input_tokens"))
+        if cached_in is not None and cached_in > 0:
+            entry["cached_input_tokens"] = cached_in
         payload_bytes = _safe_opt_nonneg_int(item.get("payload_bytes"))
         if payload_bytes is not None:
             entry["payload_bytes"] = payload_bytes
@@ -1025,6 +1040,12 @@ def _sanitize_per_turn_diagnostics(raw_turns: Any) -> list[dict[str, Any]]:
             entry["ollama"] = ol
         cleaned.append(entry)
     return cleaned
+
+
+def _unique_conflict_codes(codes: list | tuple) -> list[str]:
+    return list(dict.fromkeys(
+        code for code in codes if isinstance(code, str) and code in _VALID_ACTION_CONFLICT_CODES
+    ))[:8]
 
 
 def summarize_trace_diagnostics(record: dict[str, Any]) -> dict[str, Any]:
@@ -1080,6 +1101,9 @@ def summarize_trace_diagnostics(record: dict[str, Any]) -> dict[str, Any]:
                 for k in raw_kinds[:8]
                 if isinstance(k, str) and k.strip()
             ]
+        raw_conflicts = raw_fault.get("action_conflict_kinds")
+        if isinstance(raw_conflicts, (list, tuple)):
+            fault_recovery["action_conflict_kinds"] = _unique_conflict_codes(raw_conflicts)
     trajectory_guard = _allowlist_dict(
         raw_tg,
         int_keys=("snapshots_analyzed", "style_profile_samples", "guard_triggers", "style_drift_triggers"),
@@ -1206,6 +1230,17 @@ class TraceStore:
         self.max_files = max(1, int(max_files))
         self.max_total_bytes = max(1024, int(max_total_bytes))
 
+    def _target_path(self, idx: int, safe_id: str) -> Path:
+        target = self.directory / f"trace-{idx:05d}-{safe_id}.json"
+        if os.name != "nt" or len(str(target).encode("utf-16-le")) // 2 < 260:
+            return target
+        tag = hashlib.sha256(safe_id.encode("utf-8")).hexdigest()[:8]
+        for name in (f"trace-{idx:05d}-{tag}.json", f"t-{idx:05d}-{tag}.json", f"t-{idx:05d}.json", f"t-{idx}.json"):
+            cand = self.directory / name
+            if len(str(cand).encode("utf-16-le")) // 2 < 260:
+                return cand
+        return self.directory / f"t-{idx}.json"
+
     def record_run(
         self,
         run_id: str,
@@ -1225,11 +1260,14 @@ class TraceStore:
         self.directory.mkdir(parents=True, exist_ok=True)
         existing = sorted(self.directory.glob("*.json"), key=lambda p: p.stat().st_mtime)
         idx = len(existing) + 1
-        target = self.directory / f"trace-{idx:05d}-{safe_id}.json"
+        target = self._target_path(idx, safe_id)
         while target.exists():
             idx += 1
-            target = self.directory / f"trace-{idx:05d}-{safe_id}.json"
-        fd, name = tempfile.mkstemp(prefix=".photocoach-trace-", suffix=".tmp", dir=self.directory)
+            target = self._target_path(idx, safe_id)
+        tmp_prefix = ".photocoach-trace-"
+        if os.name == "nt" and len(str(self.directory / f"{tmp_prefix}12345678.tmp").encode("utf-16-le")) // 2 >= 260:
+            tmp_prefix = ".t-" if len(str(self.directory / ".t-12345678.tmp").encode("utf-16-le")) // 2 < 260 else ""
+        fd, name = tempfile.mkstemp(prefix=tmp_prefix, suffix=".tmp", dir=self.directory)
         tmp = Path(name)
         try:
             with os.fdopen(fd, "wb") as stream:
@@ -1320,6 +1358,7 @@ def _decision_label(decision: str, zh: bool) -> str:
         "stop": ("Stop", "停止调整"),
         "inspect": ("Inspect", "先检查"),
         "clarify": ("Clarify", "澄清目标"),
+        "aborted": ("Stopped early", "提前中止"),
         "legacy": ("Legacy", "旧版"),
     }
     pair = labels.get(decision)
@@ -1356,6 +1395,8 @@ def _format_run_lines(summary: dict[str, Any], index: int, *, zh: bool) -> tuple
         verify_label = "可应用" if zh else "Apply ready"
     elif summary.get("decision") == "recommend":
         verify_label = "未通过校验" if zh else "Held"
+    elif summary.get("decision") == "aborted":
+        verify_label = "未完成" if zh else "Not completed"
     else:
         verify_label = "仅建议" if zh else "Advisory"
 
@@ -1397,7 +1438,8 @@ def _format_run_lines(summary: dict[str, Any], index: int, *, zh: bool) -> tuple
     lines: list[str] = [overview]
     aborted = str(summary.get("aborted_reason") or "").strip()
     if aborted:
-        lines.append((f"中止原因：{aborted}" if zh else f"Aborted: {aborted}"))
+        aborted_txt = localize_budget_reason(aborted, zh=zh)
+        lines.append((f"中止原因：{aborted_txt}" if zh else f"Aborted: {aborted_txt}"))
 
     comp = summary.get("compaction")
     if isinstance(comp, dict) and comp:
@@ -1504,11 +1546,19 @@ def _format_run_lines(summary: dict[str, Any], index: int, *, zh: bool) -> tuple
             fr_parts.append(f"{'蒙版修正' if zh else 'mask coerced'}={fr['mask_coercions']}")
         if fr.get("oscillations_detected", 0) > 0:
             fr_parts.append(f"{'振荡收敛' if zh else 'oscillations'}={fr['oscillations_detected']}")
+        if fr.get("action_conflicts_blocked", 0) > 0:
+            fr_parts.append(f"{'参数冲突拦截' if zh else 'action conflicts'}={fr['action_conflicts_blocked']}")
+        if fr.get("partial_reedit_drops", 0) > 0:
+            fr_parts.append(f"{'重编遗漏提示' if zh else 're-edit drops'}={fr['partial_reedit_drops']}")
+        if fr.get("reedit_convergences", 0) > 0:
+            fr_parts.append(f"{'重编收敛' if zh else 're-edit converged'}={fr['reedit_convergences']}")
         if fr.get("forced_final_reason"):
             reason_raw = str(fr["forced_final_reason"])
             reason_map = {
                 "parameter_oscillation": ("parameter oscillation", "参数振荡"),
                 "stall_recovery": ("stall recovery", "停滞收敛"),
+                "reedit_converged": ("re-edit converged", "重编已收敛"),
+                "trial_budget_exhausted": ("trial budget exhausted", "试调次数已用尽"),
             }
             pair = reason_map.get(reason_raw)
             reason_disp = (pair[1] if zh else pair[0]) if pair else reason_raw
@@ -1714,7 +1764,8 @@ def _format_run_lines(summary: dict[str, Any], index: int, *, zh: bool) -> tuple
                 t_parts.append("ollama(" + ", ".join(ol_bits) + ")")
 
         if t.get("error"):
-            t_parts.append(f"{'错误' if zh else 'err'}: {t['error']}")
+            err_txt = localize_budget_reason(str(t["error"]), zh=zh)
+            t_parts.append(f"{'错误' if zh else 'err'}: {err_txt}")
 
         lines.append("  • " + " · ".join(t_parts))
 
@@ -1771,7 +1822,11 @@ def format_run_diagnostics_html(records: Iterable[dict[str, Any]], *, zh: bool =
     ]
     for idx, run in enumerate(runs, 1):
         header, _, lines = _format_run_lines(run, idx, zh=zh)
-        accent = "#8fd19e" if run.get("can_apply") else ("#f1c58c" if run.get("aborted_reason") else "#435266")
+        accent = (
+            "#f08b8b"
+            if run.get("decision") == "aborted"
+            else ("#f1c58c" if run.get("aborted_reason") else ("#8fd19e" if run.get("can_apply") else "#435266"))
+        )
         row_html = [f'<p style="color:#ffffff; margin:2px 0 3px;"><b>{escape(header, quote=True)}</b></p>']
         for line in lines:
             is_turn = line.startswith("  • ")
@@ -1827,7 +1882,7 @@ def export_otel_spans(
         return False
     tracer = otel_trace.get_tracer("photocoach.agent")
     safe_run_id = str(sanitize_trace_value(str(run_id), forbidden_literals=forbidden_literals))[:64]
-    root_attrs: dict[str, Any] = {"photocoach.run_id": safe_run_id}
+    root_attrs: dict[str, Any] = {"photocoach.run_id": safe_run_id, "openinference.span.kind": "AGENT"}
     if attributes:
         clean_attrs = sanitize_trace_value(attributes, forbidden_literals=forbidden_literals)
         if isinstance(clean_attrs, dict):
@@ -1839,20 +1894,29 @@ def export_otel_spans(
             safe_node = str(sanitize_trace_value(str(getattr(span, "node", "") or ""), forbidden_literals=forbidden_literals))
             safe_name = str(sanitize_trace_value(str(getattr(span, "name", "") or ""), forbidden_literals=forbidden_literals))
             safe_status = str(sanitize_trace_value(str(getattr(span, "status", "") or ""), forbidden_literals=forbidden_literals))
+            span_kind = ("LLM" if safe_node in ("reason", "plan") else
+                         "TOOL" if safe_node in ("tool", "trial_render") else
+                         "GUARDRAIL" if safe_node in ("verify", "reflect", "abort") else "CHAIN")
             span_attrs: dict[str, Any] = {
+                "openinference.span.kind": span_kind,
                 "agent.node": safe_node,
                 "agent.status": safe_status,
                 "agent.duration_ms": _safe_opt_float(getattr(span, "duration_ms", 0.0)) or 0.0,
             }
             if getattr(span, "input_tokens", None) is not None:
                 span_attrs["llm.input_tokens"] = int(span.input_tokens)
+                span_attrs["llm.token_count.prompt"] = int(span.input_tokens)
             if getattr(span, "output_tokens", None) is not None:
                 span_attrs["llm.output_tokens"] = int(span.output_tokens)
+                span_attrs["llm.token_count.completion"] = int(span.output_tokens)
             detail = sanitize_trace_value(getattr(span, "detail", None) or {}, forbidden_literals=forbidden_literals)
             if isinstance(detail, dict):
                 proto = detail.get("protocol")
                 if isinstance(proto, str) and proto:
                     span_attrs["llm.protocol"] = proto
+                cached_in = detail.get("cached_input_tokens")
+                if type(cached_in) is int and cached_in > 0:
+                    span_attrs["llm.token_count.prompt_details.cache_read"] = cached_in
                 ollama = detail.get("ollama")
                 if isinstance(ollama, dict):
                     for key in ("num_ctx", "done_reason", "thinking_present", "eval_duration_ms"):
@@ -1917,6 +1981,14 @@ def export_otel_spans(
                     b_reason = detail.get("backtrack_reason")
                     if isinstance(b_reason, str) and b_reason in _VALID_BACKTRACK_REASONS:
                         span_attrs["backtrack.reason"] = b_reason
+                c_codes = detail.get("conflict_codes")
+                if safe_node == "trial_render" and isinstance(c_codes, (list, tuple)):
+                    valid_c = _unique_conflict_codes(c_codes)
+                    if valid_c:
+                        span_attrs["conflict.codes_count"] = len(valid_c)
+                conv_state = detail.get("convergence_state")
+                if safe_node == "reflect" and isinstance(conv_state, str) and conv_state in _VALID_CONVERGENCE_STATES:
+                    span_attrs["convergence.state"] = conv_state
             with tracer.start_as_current_span(
                 f"photocoach.agent.{safe_node or 'step'}.{safe_name or 'op'}",
                 attributes=span_attrs,

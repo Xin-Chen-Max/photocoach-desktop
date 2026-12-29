@@ -3,9 +3,11 @@ from __future__ import annotations
 
 from dataclasses import replace
 from decimal import Decimal, InvalidOperation
+from functools import lru_cache, partial
 import json
 import threading
 from types import SimpleNamespace
+from typing import Callable
 from urllib.parse import urlsplit
 
 from PySide6.QtCore import Qt, QObject, QRectF, QRunnable, QThreadPool, QTimer, Signal
@@ -15,15 +17,16 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QSizePolicy, QSpinBox, QTextEdit, QVBoxLayout, QWidget, QPushButton)
 
 from .api_coach import (ApiConfig, ApiCoach, ApiError, request_context, request_endpoint,
-                        COACH_INSTRUCTIONS, RETOUCH_AGENT_INSTRUCTIONS, TRANSPORT_STAGES,
+                        COACH_INSTRUCTIONS, TRANSPORT_STAGES,
                         GEMINI_ENDPOINT, check_gemini_model, ModelCheckError, ModelCheckResult,
                         GeminiModelsConfig, ProviderModelsConfig, GeminiModelsPage, list_gemini_models)
-from .budget import SessionBudget
-from .i18n import get_language, tr
+from .budget import BudgetExceeded, SessionBudget
+from .i18n import agent_retry_notice, get_language, localize_budget_reason, tr
 from .text_probe import build_text_probe_payload
 from .settings import (ApiSettings, SettingsStore, SettingsError, credential_target,
                        resolve_api_key, resolve_key_source)
-from .credentials import WindowsCredentialStore, CredentialError
+from .credentials import CredentialError, default_credential_store
+from .platform_support import credential_store_name, device_label
 from .model_catalog import CatalogError
 from .connections import (Connection, ConnectionBook, ConnectionStore, infer_provider,
                           connection_from_settings, settings_for)
@@ -33,8 +36,17 @@ _TRANSPORT_STAGES_ZH = {
     "connecting": "连接接口服务器",
     "sending": "发送请求数据",
     "waiting": "等待响应头",
-    "reading": "读取响应体",
+    "receiving": "读取响应体",
+    "local_preparing": "准备本地引擎和模型",
+    "local_running": "加载本地模型并分析照片",
 }
+
+
+def transport_stage_label(stage: str, *, zh: bool) -> str:
+    if zh:
+        return _TRANSPORT_STAGES_ZH.get(stage, stage)
+    label = TRANSPORT_STAGES.get(stage, stage)
+    return label[:1].upper() + label[1:]
 
 
 def format_model_check_result(result: ModelCheckResult) -> str:
@@ -53,9 +65,12 @@ def format_model_check_result(result: ModelCheckResult) -> str:
     )
 
 
-def format_ui_error(error: BaseException) -> str:
+def format_ui_error(error: BaseException, *, zh: bool | None = None) -> str:
     """Format sanitized backend/validation exceptions cleanly in EN or ZH."""
-    if get_language() != "zh":
+    use_zh = (get_language() == "zh") if zh is None else bool(zh)
+    if isinstance(error, BudgetExceeded):
+        return localize_budget_reason(str(error), zh=use_zh)
+    if not use_zh:
         return str(error)
     if isinstance(error, ModelCheckError):
         zh_msgs = {
@@ -83,21 +98,21 @@ def format_ui_error(error: BaseException) -> str:
             "model": "请输入服务商提供的准确模型 ID，不要填写密钥名称或带空格的显示名。",
             "input": "所选预览图或编辑上下文无效，请重新渲染后再试。",
             "cancelled": "已取消分析；若请求已发出，服务商仍可能计费。",
-            "timeout": "分析请求超时；程序未自动重试，服务商仍可能计费。",
+            "timeout": "分析请求超时，服务商仍可能计费。",
             "authentication": "服务商拒绝了身份验证，请检查 API 密钥与账户权限。",
-            "rate_limit": "请求触发了服务商使用量或速率限制，程序未自动重试。",
-            "unavailable": "服务商暂不可用，程序未自动重试。",
+            "rate_limit": "请求触发了服务商使用量或速率限制。",
+            "unavailable": "服务商暂不可用。",
             "http_error": "服务商拒绝了请求，请检查接口地址与模型兼容性。",
-            "connection": "安全连接失败，请检查网络与接口地址；程序未自动重试。",
-            "local_connection": "无法连接本机 127.0.0.1 上的 Ollama 服务，请检查本地引擎及端口；程序未自动重试。",
+            "connection": "安全连接失败，请检查网络与接口地址。",
+            "local_connection": "无法连接本机 127.0.0.1 上的 Ollama 服务，请检查本地引擎及端口。",
             "busy": "上一次连接仍在关闭中，请稍候再发起分析。",
-            "invalid_response": "服务商返回了不完整或无效的结构化反馈，程序未自动重试。",
-            "output_limit": "在输出完整反馈前已达到输出 Token 上限；请调高上限或更换模型后手动重试，程序未自动重试。",
+            "invalid_response": "服务商返回了不完整或无效的结构化反馈。",
+            "output_limit": "在输出完整反馈前已达到输出 Token 上限；请调高上限或更换模型后手动重试。",
         }
         msg = zh_msgs.get(error.code, zh_msgs["connection"])
         if error.transport_stage and error.code in ("timeout", "connection", "cancelled"):
             action = {"timeout": "分析超时", "connection": "连接失败", "cancelled": "已取消分析"}[error.code]
-            stage = _TRANSPORT_STAGES_ZH.get(error.transport_stage, error.transport_stage)
+            stage = transport_stage_label(error.transport_stage, zh=True)
             msg = f"{action}（阶段：{stage}）。"
             if error.elapsed_seconds is not None and error.timeout_seconds is not None:
                 msg += f" 已用时 {error.elapsed_seconds:.1f}s（总超时上限 {error.timeout_seconds:g}s）。"
@@ -109,9 +124,8 @@ def format_ui_error(error: BaseException) -> str:
                 msg += " 本地已上传完成，但未收到 HTTP 响应头，服务商处理与计费状态未知。"
             else:
                 msg += " 已收到 HTTP 响应头，但未接收完完整反馈，仍可能产生费用。"
-            msg += " 程序未自动重试。"
         if error.http_status == 400:
-            msg = "服务商拒绝了请求参数，请检查所选接口协议与模型选项；程序未自动重试。"
+            msg = "服务商拒绝了请求参数，请检查所选接口协议与模型选项。"
         elif error.http_status == 404:
             msg = "未找到该模型或接口地址（或当前账户无权限），请核对模型 ID 与地址。"
         if error.http_status is not None:
@@ -128,16 +142,17 @@ def format_ui_error(error: BaseException) -> str:
             "clear": "无法移除已保存的连接设置。",
         }.get(error.code, "保存的连接设置无效或版本不受支持，请重新配置连接。")
     if isinstance(error, CredentialError):
+        store_zh = credential_store_name()[1]
         return {
-            "unavailable": "Windows 凭据管理器不可用，请仅在当前会话中使用密钥。",
+            "unavailable": f"{store_zh}不可用，请仅在当前会话中使用密钥。",
             "target": "保存密钥的目标地址无效。",
             "key": "请输入不含空格且为可打印 ASCII 字符的非空 API 密钥。",
-            "too_long": "此 API 密钥过长，无法存入 Windows 凭据管理器，请仅在当前会话中使用。",
-            "read": "无法从 Windows 凭据管理器读取已保存的 API 密钥。",
-            "write": "无法将 API 密钥保存至 Windows 凭据管理器。",
-            "delete": "无法从 Windows 凭据管理器删除已保存的 API 密钥。",
+            "too_long": f"此 API 密钥过长，无法存入{store_zh}，请仅在当前会话中使用。",
+            "read": f"无法从{store_zh}读取已保存的 API 密钥。",
+            "write": f"无法将 API 密钥保存至{store_zh}。",
+            "delete": f"无法从{store_zh}删除已保存的 API 密钥。",
             "invalid": "已保存的 API 密钥无效，请更换或删除它。",
-        }.get(error.code, "Windows 凭据管理器不可用，请仅在当前会话中使用密钥。")
+        }.get(error.code, f"{store_zh}不可用，请仅在当前会话中使用密钥。")
     if isinstance(error, CatalogError):
         return "模型缓存保存失败；原有缓存已保留，已加载的模型在当前会话中仍可使用。"
     raw = str(error)
@@ -202,7 +217,7 @@ class ApiSettingsDialog(QDialog):
     def __init__(self, parent, previous: ApiSettings | None, budget: SessionBudget,
                  *, settings_store=None, credentials=None, connection_book=None, session_only_ids=()):
         super().__init__(parent)
-        self.credentials = credentials if credentials is not None else WindowsCredentialStore()
+        self.credentials = credentials if credentials is not None else default_credential_store()
         self.settings_store = settings_store
         self._storage_unavailable = False
         self.connection_store = None
@@ -251,20 +266,29 @@ class ApiSettingsDialog(QDialog):
         else:
             self.resize(700, 660)
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(10)
+        store_en, store_zh = credential_store_name()
+        device_en, _device_zh = device_label()
+        self._store_names = (store_en, store_zh)
         note = QLabel(tr(
-            "Save your connection for next time. API keys can be kept in Windows Credential Manager on this PC. Saving or restoring settings sends no network requests.",
-            "保存本次连接配置以便下次使用；API 密钥可安全存入本机 Windows 凭据管理器。保存或恢复设置均不会发送任何网络请求。",
+            f"Save your connection for next time. API keys can be kept in {store_en} on {device_en}. Saving or restoring settings sends no network requests.",
+            f"保存本次连接配置以便下次使用；API 密钥可安全存入本机{store_zh}。保存或恢复设置均不会发送任何网络请求。",
         ))
         note.setWordWrap(True)
+        note.setObjectName("connectionNote")
         layout.addWidget(note)
         scroll = QScrollArea()
         self.settings_scroll = scroll
         scroll.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         scroll.setWidgetResizable(True)
-        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         content = QWidget()
         form = QFormLayout(content)
+        form.setContentsMargins(0, 2, 8, 2)
+        form.setVerticalSpacing(8)
+        form.setHorizontalSpacing(12)
         form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         self.settings_form = form
         config = previous.config if previous else SimpleNamespace(**{
@@ -317,6 +341,7 @@ class ApiSettingsDialog(QDialog):
             "使用所选密钥拉取模型元数据（不发送照片或生成请求，最长等待 15 秒）；也可以直接在上方手动输入模型 ID。",
         ))
         self.models_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.models_status.setProperty("secondary", True)
         self.models_status.setWordWrap(True)
         catalog_layout.addWidget(self.models_status)
         form.addRow(self.catalog_controls)
@@ -331,7 +356,7 @@ class ApiSettingsDialog(QDialog):
         self.key_source.setMinimumContentsLength(12)
         self.key_source.setAccessibleName(tr("Key source", "密钥来源"))
         self.key_source.addItem(tr("Enter a key", "输入会话密钥"), "session")
-        self.key_source.addItem(tr("Use saved key on this PC", "使用本机已保存的密钥"), "saved")
+        self.key_source.addItem(tr(f"Use saved key on {device_en}", "使用本机已保存的密钥"), "saved")
         self.key_source.addItem(tr("Use environment variable", "使用环境变量"), "environment")
         self.key_source.setCurrentIndex(max(0, self.key_source.findData(previous.key_source if previous else "session")))
         form.addRow(tr("Key source", "密钥来源"), self.key_source)
@@ -343,14 +368,14 @@ class ApiSettingsDialog(QDialog):
         self.environment = QLineEdit(previous.key_environment if previous else "PHOTOCOACH_API_KEY")
         self.environment.setAccessibleName(tr("Key environment variable", "密钥环境变量名"))
         form.addRow(tr("Key environment variable", "密钥环境变量名"), self.environment)
-        self.remember_settings = QCheckBox(tr("Remember connection settings on this PC", "在本机记住连接设置"))
-        self.remember_settings.setAccessibleName(tr("Remember connection settings on this PC", "在本机记住连接设置"))
+        self.remember_settings = QCheckBox(tr(f"Remember connection settings on {device_en}", "在本机记住连接设置"))
+        self.remember_settings.setAccessibleName(tr(f"Remember connection settings on {device_en}", "在本机记住连接设置"))
         self.remember_settings.setChecked(previous.remember_settings if previous else True)
-        self.remember_key = QCheckBox(tr("Remember API key on this PC", "在本机记住 API 密钥"))
-        self.remember_key.setAccessibleName(tr("Remember API key on this PC", "在本机记住 API 密钥"))
+        self.remember_key = QCheckBox(tr(f"Remember API key on {device_en}", "在本机记住 API 密钥"))
+        self.remember_key.setAccessibleName(tr(f"Remember API key on {device_en}", "在本机记住 API 密钥"))
         self.remember_key.setToolTip(tr(
-            "Stores this key in Windows Credential Manager for this Windows account and API destination. It is never saved in settings.json or photo projects.",
-            "将密钥存入当前 Windows 账户的凭据管理器并绑定接口地址，绝不写入 settings.json 或照片工程文件。",
+            f"Stores this key in {store_en} for this user account and API destination. It is never saved in settings.json or photo projects.",
+            f"将密钥存入当前用户账户的{store_zh}并绑定接口地址，绝不写入 settings.json 或照片工程文件。",
         ))
         form.addRow(self.remember_settings)
         form.addRow(self.remember_key)
@@ -363,6 +388,7 @@ class ApiSettingsDialog(QDialog):
         key_actions.addWidget(self.delete_key_button)
         form.addRow(key_actions)
         self.storage_status = QLabel()
+        self.storage_status.setProperty("secondary", True)
         self.storage_status.setWordWrap(True)
         self.storage_status.setTextFormat(Qt.TextFormat.PlainText)
         form.addRow(self.storage_status)
@@ -403,8 +429,8 @@ class ApiSettingsDialog(QDialog):
         self.timeout.setRange(5, 120)
         self.timeout.setValue(int(config.timeout_seconds))
         self.timeout.setToolTip(tr(
-            "Total connection, upload and response deadline. Increasing it only affects future manually sent requests; it never retries a failed request.",
-            "连接、上传与等待响应的总超时时间；调高后仅对后续手动请求生效，绝不自动重试失败请求。",
+            "Time allowed for connection, upload and response on each attempt. Changes apply to future requests.",
+            "每次请求的连接、上传与等待响应总时限。修改后仅对后续请求生效。",
         ))
         connection_form.addRow(tr("Timeout · seconds", "超时时间（秒）"), self.timeout)
         self.output_tokens = QSpinBox()
@@ -446,17 +472,20 @@ class ApiSettingsDialog(QDialog):
         self.advanced_costs.hide()
         self.advanced_button.toggled.connect(self._toggle_advanced)
         scroll.setWidget(content)
+        content.setAutoFillBackground(False)
         layout.addWidget(scroll, 1)
         warning = QLabel(tr(
-            "Limits apply to this app session. Editing settings keeps its attempts and allocations; restarting starts a new local count, not a new provider bill. Failed requests may still be charged. No automatic retries.",
-            "限额仅作用于当前应用会话。修改设置会保留已用次数与预留；重启应用会重置本地计数，但不会重置服务商账单。失败请求仍可能计费，程序绝不自动重试。",
-        ))
+            "Session limits include retries. Changing settings keeps prior usage. Restarting resets local counts only. Failed requests may incur charges.",
+            "重试计入会话限额。修改设置会保留已用次数与预留，重启仅重置本地计数。失败请求也可能计费。",
+        ) + " " + agent_retry_notice())
         warning.setWordWrap(True)
+        warning.setObjectName("requestNotice")
         layout.addWidget(warning)
         self.result_settings = None
         self.result_notice = ""
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         self.save_button = buttons.button(QDialogButtonBox.StandardButton.Save)
+        self.save_button.setObjectName("primaryAction")
         self.save_button.setText(tr("Use settings · no request", "应用设置（不发请求）"))
         self.save_button.setAccessibleName(tr("Use connection settings without request", "应用连接设置"))
         cancel_btn = self.cancel_button = buttons.button(QDialogButtonBox.StandardButton.Cancel)
@@ -569,7 +598,7 @@ class ApiSettingsDialog(QDialog):
         elif source == "environment":
             message = tr("Only the named environment variable supplies the key. PhotoCoach does not change it.", "仅从指定环境变量读取密钥，PhotoCoach 不会修改它。")
         elif self.remember_key.isChecked():
-            message = tr("This key will be saved in Windows Credential Manager when you apply settings.", "应用设置后将把此密钥保存至 Windows 凭据管理器。")
+            message = tr(f"This key will be saved in {self._store_names[0]} when you apply settings.", f"应用设置后将把此密钥保存至{self._store_names[1]}。")
         else:
             message = tr("This key stays in memory for this session unless you choose Remember API key.", "除非勾选“记住 API 密钥”，否则此密钥仅在当前会话内存中保留。")
         self.storage_status.setText(message)
@@ -1056,7 +1085,8 @@ class TextProbeReviewDialog(QDialog):
 
 
 class SendReviewDialog(QDialog):
-    def __init__(self, parent, request, config, budget, *, agent_preferences: dict | None = None):
+    def __init__(self, parent, request, config, budget, *, agent_preferences: dict | None = None,
+                 agent_context_builder: Callable[..., dict] | None = None):
         super().__init__(parent)
         self.setObjectName("sendReviewDialog")
         self._config = config
@@ -1084,6 +1114,7 @@ class SendReviewDialog(QDialog):
         layout.setSpacing(5)
         layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         self.body_scroll.setWidget(content)
+        content.setAutoFillBackground(False)
         outer.addWidget(self.body_scroll, 1)
         overview = QHBoxLayout()
         text_column = QVBoxLayout()
@@ -1210,7 +1241,12 @@ class SendReviewDialog(QDialog):
             else:
                 tools_supported = model_supports_tools(config.model, port=port)
         self._tools_supported = tools_supported
-        from .agent_runtime import MAX_HARD_TURN_LIMIT, auto_turn_limit_for_protocol
+        from .agent_runtime import MAX_HARD_TURN_LIMIT, agent_request_context, auto_turn_limit_for_protocol
+
+        # Only opening Details performs optional image analysis. Cache the two preview choices.
+        self._agent_context = lru_cache(maxsize=2)(
+            agent_context_builder or partial(agent_request_context, request)
+        )
 
         prefs = dict(agent_preferences or {})
         self._auto_max_turns = auto_turn_limit_for_protocol(config.protocol) if tools_supported else 1
@@ -1311,7 +1347,8 @@ class SendReviewDialog(QDialog):
 
         self._summary_label = QLabel()
         self._summary_label.setTextFormat(Qt.TextFormat.PlainText)
-        self._summary_label.setWordWrap(True)
+        self._summary_label.setWordWrap(False)
+        self._summary_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self._summary_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         self._summary_label.setFixedHeight(self._summary_label.fontMetrics().lineSpacing() * 4 + 6)
         outer.addWidget(self._summary_label)
@@ -1335,10 +1372,9 @@ class SendReviewDialog(QDialog):
             is_custom = policy == "custom"
             loop_active = self._tools_supported and self.agent_loop_enabled.isChecked()
             self.agent_max_turns.setEnabled(loop_active and is_custom)
-            self.agent_max_trials.setEnabled(loop_active and is_custom)
+            self.agent_max_trials.setEnabled(is_custom and turns > 1)
             self.restore_auto_button.setEnabled(self._tools_supported and (is_custom or not self.agent_loop_enabled.isChecked()))
-            if self.retouch_mode.isEnabled() != loop_active:
-                self.retouch_mode.setEnabled(loop_active)
+            self.retouch_mode.setEnabled(turns > 1)
             if turns <= 1:
                 turn_note = tr("Single-shot", "单轮分析")
             elif policy == "auto":
@@ -1348,6 +1384,7 @@ class SendReviewDialog(QDialog):
                     f"Custom (up to {turns} turns · {self.agent_max_trials.value()} trials)",
                     f"自定义（最多 {turns} 轮 · {self.agent_max_trials.value()} 次试调）",
                 )
+            budget_warn = ""
             if config.protocol == "ollama":
                 out_note = (
                     tr("Unlimited output", "不限输出")
@@ -1365,9 +1402,15 @@ class SendReviewDialog(QDialog):
                     f"May incur charges · Attempts: {budget.attempts}/{cap_str}",
                     f"可能产生费用 · 已请求 {budget.attempts}/{cap_str} 次",
                 )
-                budget_warn = budget.can_authorize_turns(turns)
-                line3 = turn_note + (f" · {budget_warn}" if budget_warn else "")
-            self._summary_label.setText(f"{config.model} · {urlsplit(config.endpoint).hostname}\n{line2}\n{line3}")
+                budget_warn = localize_budget_reason(budget.can_authorize_turns(turns) or "", zh=get_language() == "zh")
+                line3 = turn_note + (tr(" · Budget too low", " · 预算不足") if budget_warn else "")
+            self._summary_lines = [f"{config.model} · {urlsplit(config.endpoint).hostname}", line2, line3]
+            if turns > 1:
+                self._summary_lines.append(agent_retry_notice())
+            tooltip = "\n".join(self._summary_lines + ([budget_warn] if budget_warn else []))
+            self._summary_label.setToolTip(tooltip)
+            self._summary_label.setAccessibleDescription(tooltip)
+            self._fit_summary()
 
         self._refresh_summary = _refresh_summary
         self.turn_policy_combo.currentIndexChanged.connect(lambda *_: _on_policy_changed())
@@ -1377,12 +1420,10 @@ class SendReviewDialog(QDialog):
         self.agent_max_turns.valueChanged.connect(lambda *_: _refresh_summary())
         self.agent_max_trials.valueChanged.connect(lambda *_: _refresh_summary())
         _refresh_summary()
-        disclosure = QLabel(
-            tr(
-                "Sends selected small previews, editing parameters, recent edits, goal and question. No RAW, source path or EXIF/GPS.",
-                "仅发送所选缩小预览图、调色参数、近期编辑记录、编辑目标与提问，不包含 RAW 原片、源文件路径或 EXIF/GPS 信息。",
-            )
-        )
+        disclosure = QLabel(tr(
+            "Sends previews, edits and text. Multi-turn mode can also send 100% crops, trials and tool results. No RAW, path or EXIF/GPS.",
+            "发送预览、编辑信息和文字。多轮模式还可能发送 100% 局部裁剪、试调图及工具结果。不附带 RAW、源路径或 EXIF/GPS。",
+        ))
         disclosure.setWordWrap(True)
         layout.addWidget(disclosure)
         self.skip_session = QCheckBox(tr("Don't ask again for this session", "本次会话不再提示确认"))
@@ -1452,11 +1493,13 @@ class SendReviewDialog(QDialog):
         self.include_before.toggled.connect(self.update_context)
         self.retouch_mode.currentIndexChanged.connect(lambda *_: self.update_context())
         self.agent_loop_enabled.toggled.connect(lambda *_: self.update_context())
+        self.turn_policy_combo.currentIndexChanged.connect(lambda *_: self.update_context())
+        self.agent_max_turns.valueChanged.connect(lambda *_: self.update_context())
         self.update_context()
         detail_disclosure = QLabel(
             tr(
-                "Only selected reduced sRGB previews and the editing information shown above are sent, with photography-coach instructions. No RAW file (.ARW / .NEF), source path or source EXIF/GPS is attached. Review your own goal/question text for private details. Small previews cannot establish noise, sharpness or RAW highlight recoverability. Provider retention rules still apply; store=false is requested where supported.",
-                "仅发送所选缩小 sRGB 预览图、上方显示的编辑上下文与修图教练系统指令，不附带 RAW 文件（.ARW / .NEF）、源路径或 EXIF/GPS 信息。请自行检查编辑目标与提问中是否包含敏感文本。缩略图不能用于判断噪点、锐度或 RAW 高光恢复余量；服务商保留策略仍适用，支持时将请求 store=false。",
+                "Above are the initial context and instructions. Later turns can include tool results, 100% crops, trial previews and preset or snapshot summaries. No RAW file, source path or EXIF/GPS is attached. Check your text for private details. Provider retention rules apply. PhotoCoach requests store=false where supported.",
+                "上方显示首轮上下文和指令。后续轮次可能发送工具结果、100% 局部裁剪、试调预览和预设或快照摘要。不附带 RAW 原片、源路径或 EXIF/GPS。请检查输入文字中的隐私信息。服务商保留策略仍适用，支持时请求 store=false。",
             )
         )
         detail_disclosure.setWordWrap(True)
@@ -1471,6 +1514,7 @@ class SendReviewDialog(QDialog):
         self.details_button.toggled.connect(self._toggle_details)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         send_button = self.send_button = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        send_button.setObjectName("primaryAction")
         send_button.setText(tr("Send", "发送"))
         send_button.setAccessibleName(tr("Send analysis request", "发送分析请求"))
         send_button.setDefault(True)
@@ -1503,6 +1547,18 @@ class SendReviewDialog(QDialog):
             )
         )
 
+    def _fit_summary(self) -> None:
+        width = self._summary_label.contentsRect().width()
+        metrics = self._summary_label.fontMetrics()
+        self._summary_label.setText("\n".join(
+            metrics.elidedText(line, Qt.TextElideMode.ElideMiddle, width) for line in self._summary_lines
+        ))
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if hasattr(self, "_summary_lines"):
+            self._fit_summary()
+
     def _reveal_details(self) -> None:
         if self.details.isVisible():
             self.body_scroll.ensureWidgetVisible(self.details, 0, 12)
@@ -1511,6 +1567,7 @@ class SendReviewDialog(QDialog):
         self.details.setVisible(expanded)
         self.details_button.setText(tr("Hide details", "收起发送详情") if expanded else tr("Details", "查看发送详情"))
         if expanded:
+            self.update_context()
             QTimer.singleShot(0, self, self._reveal_details)
         else:
             self.body_scroll.verticalScrollBar().setValue(0)
@@ -1530,7 +1587,7 @@ class SendReviewDialog(QDialog):
         return int(self._auto_max_turns)
 
     def selected_max_trials(self) -> int | None:
-        if not getattr(self, "_tools_supported", True) or not self.agent_loop_enabled.isChecked():
+        if self.selected_max_turns() <= 1:
             return 0
         if self.selected_turn_policy() == "custom":
             return int(self.agent_max_trials.value())
@@ -1554,7 +1611,14 @@ class SendReviewDialog(QDialog):
         self.before_label.setVisible(include)
         if self._before_title_label is not None:
             self._before_title_label.setVisible(include)
-        instructions = RETOUCH_AGENT_INSTRUCTIONS if self.selected_retouch_mode() == "full_retouch" else COACH_INSTRUCTIONS
+        multi = self.selected_max_turns() > 1
+        if multi:
+            from .agent_runtime import agent_instructions
+            instructions = agent_instructions(self.selected_retouch_mode())
+        else:
+            instructions = COACH_INSTRUCTIONS
+        context = (self._agent_context(include_before=include) if multi and self.details_button.isChecked()
+                   else request_context(self.request, include_before=include))
         header = tr("\n\nPhotography coach instructions:\n", "\n\n修图教练系统指令（实际发送原文）：\n")
-        self.context.setPlainText(json.dumps(request_context(self.request, include_before=include), indent=2, ensure_ascii=False)
+        self.context.setPlainText(json.dumps(context, indent=2, ensure_ascii=False)
                                   + header + instructions)

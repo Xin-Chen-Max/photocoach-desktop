@@ -5,6 +5,7 @@ import argparse
 from collections import OrderedDict
 import copy
 from dataclasses import dataclass, field, replace
+from functools import partial
 import json
 import math
 import os
@@ -18,41 +19,50 @@ from concurrent.futures import CancelledError
 import numpy as np
 from typing import Callable
 
-from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal, QEvent
-from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal, QSignalBlocker
 from PySide6.QtWidgets import (
-    QApplication, QFileDialog, QMainWindow, QMessageBox, QSlider, QWidget, QDialog,
+    QApplication, QFileDialog, QMainWindow, QMessageBox, QWidget, QDialog,
 )
 
 from . import __version__
 from .imaging import (CameraPreviewResult, DecodedCache, ExportOptions, RawOptions,
                       align_preview_to_composition, decode_raw, export_image,
-                      export_target_size, extract_camera_preview, quantize_srgb, render_srgb)
+                      export_target_size, extract_camera_preview, probe_raw_oriented_size,
+                      quantize_srgb, render_srgb)
 from .models import ProbeState, ProbeStore
 from .state import EditValues
 from .lens import LensCorrections
 from .detail import DetailControls
+from .edit_controls import EditSlider
 from .adjustments import render_edit, render_photo, required_halo
 from .composition import Composition, output_size, sample_composition
 from .composition_ui import CompositionDialog
 from .histogram import histogram_from_pixels, sampled_histogram
-from .project import snapshot_project, write_project, read_project, SourceMissing
+from .project import capture_project, write_project, read_project, SourceMissing
+from .snapshots import EditSnapshot
 from .coach import MockCoach, CoachFeedback, build_request
-from .coach_agent import check_trial
+from .coach_agent import check_trial, evaluate_trial_candidate
 from .agent_memory import (PlaybookRAG, SessionWorkingMemory, StyleMemoryStore,
-                           TurnSummary, compact_conversation)
+                           TurnSummary, classify_scene_tag, compact_conversation)
 from .agent_runtime import (
     AgentProgress, AgentRunResult, AgentRuntime, RunBudget,
-    auto_turn_limit_for_protocol, resolve_run_budget,
+    agent_request_context, auto_turn_limit_for_protocol, resolve_run_budget,
 )
 from .agent_tools import build_default_tool_registry
-from .telemetry import TraceStore, export_otel_spans, forbidden_trace_literals
+from .telemetry import TraceStore, export_otel_spans, forbidden_trace_literals, sanitize_trace_value
 from .devmode import dev_mode_enabled
 from .auto_coach import AutoCoachSchedule
 from .api_coach import ApiCoach, ApiError, ApiResult, TransportProgress, TRANSPORT_STAGES
-from .budget import SessionBudget
-from .coach_ui import ApiSettingsDialog, SendReviewDialog, TextProbeReviewDialog, budget_text
-from .coach_view import format_live_agent_step, usage_summary
+from .budget import BudgetExceeded, SessionBudget
+from .coach_ui import ApiSettingsDialog, SendReviewDialog, TextProbeReviewDialog, budget_text, transport_stage_label
+from .coach_view import (
+    _extract_abort_info,
+    build_budget_shortfall_notice,
+    build_single_photo_error_notice,
+    format_live_agent_step,
+    usage_summary,
+)
+from .i18n import localize_budget_reason
 from .settings import (SettingsStore, SettingsError, DEFAULT_PANEL_STATES, DEFAULT_AGENT_PREFERENCES,
                        resolve_api_key, credential_target)
 from .presets import (EditPreset, PresetError, PresetImportResult, PresetStore, apply_preset_values,
@@ -62,7 +72,10 @@ from .presets import (EditPreset, PresetError, PresetImportResult, PresetStore, 
 from .connections import ConnectionStore, settings_for, ConnectionBook, infer_provider, connection_from_settings
 from .model_catalog import (ModelCatalogStore, classify_model, capability_evidence, CatalogError,
                             DEFAULT_CURATED, KNOWN_VISION_MODELS, is_ui_selectable_model)
-from .credentials import WindowsCredentialStore
+from .credentials import default_credential_store
+from .local_ai_controller import LocalAIController, local_status_texts
+from .platform_support import native_shortcut_text
+from .shortcuts import register_window_shortcuts, show_shortcuts_help
 from .text_probe import run_text_probe, TextProbeResult
 from .white_balance import balance_coordinates, balance_gains, sample_white_balance, inspect_sensor_headroom
 from .preview import (reduce_linear, oriented_size, DetailRequest, render_region,
@@ -111,7 +124,11 @@ class Job:
     overlay_generation: int = 0
     coach_request: object | None = None
     compare_key: tuple | None = None
-    trial_subset_key: tuple | None = None
+    trial_feedback: weakref.ReferenceType | None = None
+    trial_subset_ids: tuple[str, ...] = ()
+    trial_index: int | None = None
+    trial_source: str = ""
+    project_snapshots: tuple[EditSnapshot, ...] | None = None
 
 
 TIMED_JOB_KINDS = ("preview", "detail", "adjusting")
@@ -119,6 +136,7 @@ ADJUSTING_MAX_EDGE = 960
 PREVIEW_CACHE_MAX_ENTRIES = 3
 PREVIEW_CACHE_MAX_BYTES = 16 * 1024 * 1024
 HISTOGRAM_CACHE_MAX_ENTRIES = 4
+HISTORY_ROW_LIMIT = 100
 _DEFAULT_SAMPLED_HISTOGRAM = sampled_histogram
 
 
@@ -245,7 +263,7 @@ class PreviewEngine:
                    expected_bytes: int = 0, before_decode=None):
         self._check_cancel()
         kwargs: dict = {"half_size": half_size, "before_decode": before_decode}
-        if expected_bytes:
+        if expected_bytes or isinstance(expected_bytes, bool):
             kwargs["expected_bytes"] = expected_bytes
         if (
             self.cancel is not None
@@ -354,8 +372,11 @@ class PreviewEngine:
                 self._small = self._small.copy()
                 self._small.setflags(write=False)
             self._small_key = key
-        self.cache.trim_to(LINEAR_CACHE_BYTES - self._small.nbytes -
-                          (0 if self._adjusting_pixels is None else self._adjusting_pixels.nbytes))
+        if self.retained_bytes > LINEAR_CACHE_BYTES and self._adjusting_pixels is not None:
+            self._adjusting_pixels = None
+            self._adjusting_key = None
+        self.cache.trim_to(max(0, LINEAR_CACHE_BYTES - self._small.nbytes -
+                          (0 if self._adjusting_pixels is None else self._adjusting_pixels.nbytes)))
         return photo, self._small
 
     def load(self, path: Path):
@@ -475,7 +496,7 @@ class PreviewEngine:
         if values.detail.active:
             # A half-size decode changes the radius/noise represented by detail
             # controls. Restored projects must use the same native filters too.
-            size = self._source_size(state)
+            size = self._source_size(state, for_detail=True)
             full = output_size(size, values.composition)
             request = DetailRequest(0, full, (0, 0, *full),
                                     max(1, int(np.ceil(max(full) / 1600))), size)
@@ -578,7 +599,7 @@ class PreviewEngine:
                 return pixels, elapsed, fallback_info
             options, values = comparison_reference_spec(state, ref_snapshot, uncropped=uncropped)
             if values.detail.active:
-                size = self._source_size(ref_state)
+                size = self._source_size(ref_state, for_detail=True)
                 full = output_size(size, values.composition)
                 req = DetailRequest(
                     0,
@@ -605,13 +626,11 @@ class PreviewEngine:
                 raise RuntimeError("The source file has changed. Reopen the photo.")
             if self.retained_bytes > LINEAR_CACHE_BYTES:
                 self._geometry.clear()
-                small_bytes = 0 if self._small is None else self._small.nbytes
-                temp_bytes = 0 if self._adjusting_pixels is None else self._adjusting_pixels.nbytes
-                self.cache.trim_to(max(0, LINEAR_CACHE_BYTES - small_bytes - temp_bytes))
-                if self.retained_bytes > LINEAR_CACHE_BYTES and self._adjusting_pixels is not None:
+                if self._adjusting_pixels is not None:
                     self._adjusting_pixels = None
                     self._adjusting_key = None
-                    self.cache.trim_to(max(0, LINEAR_CACHE_BYTES - small_bytes))
+                small_bytes = 0 if self._small is None else self._small.nbytes
+                self.cache.trim_to(max(0, LINEAR_CACHE_BYTES - small_bytes))
             small = (
                 self._small
                 if self._small is not None and self._small_key == (photo.metadata["sha256"], options)
@@ -663,11 +682,35 @@ class PreviewEngine:
         finally:
             self.cancel = prev_cancel
 
-    def _source_size(self, state):
+    def _source_size(self, state, *, for_detail: bool = False):
         self._check_cancel()
         options, _ = display_render_spec(state)
+        peek = getattr(self.cache, "peek_loaded", None)
+        if peek is not None:
+            cached = peek(state.photo_id, options)
+            if cached is None:
+                cached = peek(state.photo_id, None)
+            if cached is not None:
+                meta = cached.metadata
+                if (
+                    (meta.get("half_size") is False and "output_size" in meta)
+                    or (meta.get("half_size") is not False and "visible_size" in meta)
+                ):
+                    return oriented_size(meta)
+        if for_detail:
+            probed = probe_raw_oriented_size(state.source_path, cancel=self.cancel)
+            if probed is not None:
+                return probed
+            photo = self._cache_get(
+                state.source_path, options, half_size=False, before_decode=self._clear_derived
+            )
+            if photo.metadata["sha256"] != state.photo_id:
+                raise RuntimeError("The source file has changed. Reopen the photo.")
+            return oriented_size(photo.metadata)
         warm = self.cache.full_identity == (state.photo_id, options)
         photo = self._cache_get(state.source_path, options, half_size=not warm, before_decode=self._clear_derived)
+        if photo.metadata["sha256"] != state.photo_id:
+            raise RuntimeError("The source file has changed. Reopen the photo.")
         return oriented_size(photo.metadata)
 
     def detail(
@@ -709,9 +752,18 @@ class PreviewEngine:
             }
         started = time.perf_counter()
         size = request.source_size or request.full_size
-        photo = self._cache_get(state.source_path, options, half_size=False,
-                                expected_bytes=size[0] * size[1] * 12,
-                                before_decode=self._clear_derived)
+        try:
+            photo = self._cache_get(state.source_path, options, half_size=False,
+                                    expected_bytes=size[0] * size[1] * 12,
+                                    before_decode=self._clear_derived)
+        except MemoryError:
+            try:
+                changed = sha256_file(state.source_path) != state.photo_id
+            except OSError:
+                changed = False
+            if changed:
+                raise RuntimeError("The source file has changed. Reopen the photo.") from None
+            raise
         if photo.metadata["sha256"] != state.photo_id:
             raise RuntimeError("The source file has changed. Reopen the photo.")
         small_bytes = 0 if self._small is None else self._small.nbytes
@@ -726,31 +778,46 @@ class PreviewEngine:
             )
         else:
             geom_rect = request.rect
-        if (self._adjusting_key is not None and self._adjusting_key[:6] != (
-                state.photo_id, options, photo.half_size, id(photo.linear_rgb),
-                values.composition, request.full_size)):
+        if (
+            self._adjusting_key is not None
+            and (
+                self._adjusting_key[:6] != (
+                    state.photo_id, options, photo.half_size, id(photo.linear_rgb),
+                    values.composition, request.full_size,
+                )
+                or len(self._adjusting_key) < 9
+                or self._adjusting_key[8] != values.lens_corrections.distortion
+            )
+        ):
             self._adjusting_pixels = None
             self._adjusting_key = None
         temporary_bytes = 0 if self._adjusting_pixels is None else self._adjusting_pixels.nbytes
         geom_needed = (geom_rect[2] - geom_rect[0]) * (geom_rect[3] - geom_rect[1]) * 12
+        existing_geom = self._geometry.retained_bytes
         avail_with_temp = LINEAR_CACHE_BYTES - small_bytes - photo.linear_rgb.nbytes - temporary_bytes
-        if temporary_bytes and geom_needed > avail_with_temp:
+        if temporary_bytes and max(geom_needed, existing_geom) > avail_with_temp:
             self._adjusting_pixels = None
             self._adjusting_key = None
             temporary_bytes = 0
+        cache_retained = getattr(self.cache, "retained_bytes", None)
+        transient_headroom = (
+            max(0, LINEAR_CACHE_BYTES - cache_retained - small_bytes - temporary_bytes)
+            if isinstance(cache_retained, int) and not isinstance(cache_retained, bool)
+            else None
+        )
         with timed(self.timer, "geometry"):
             region = self._geometry.region(
                 photo.linear_rgb, (state.photo_id, photo.options, photo.half_size),
                 values.composition, geom_rect, distortion=values.lens_corrections.distortion,
                 max_bytes=max(0, LINEAR_CACHE_BYTES - small_bytes - photo.linear_rgb.nbytes - temporary_bytes),
                 reserve=lambda needed: self.cache.trim_to(max(0, LINEAR_CACHE_BYTES - small_bytes - needed - temporary_bytes)),
-                cancel=self.cancel)
+                cancel=self.cancel,
+                max_transient_bytes=transient_headroom)
         if self.retained_bytes > LINEAR_CACHE_BYTES:
-            self.cache.trim_to(max(0, LINEAR_CACHE_BYTES - small_bytes - self._geometry.retained_bytes - temporary_bytes))
-            if self.retained_bytes > LINEAR_CACHE_BYTES and self._adjusting_pixels is not None:
+            if self._adjusting_pixels is not None:
                 self._adjusting_pixels = None
                 self._adjusting_key = None
-                self.cache.trim_to(max(0, LINEAR_CACHE_BYTES - small_bytes - self._geometry.retained_bytes))
+            self.cache.trim_to(max(0, LINEAR_CACHE_BYTES - small_bytes - self._geometry.retained_bytes))
         pixels = render_region(
             photo.linear_rgb, values, request,
             composed_region=region,
@@ -917,7 +984,7 @@ class PreviewEngine:
         if cancel is not None:
             self.cancel = cancel
         try:
-            size = source_size or self._source_size(snapshot)
+            size = source_size or self._source_size(snapshot, for_detail=True)
             full = output_size(size, values.composition)
             detail = DetailRequest(0, full, (0, 0, *full), max(1, int(np.ceil(max(full) / 768))), size)
             pixels = self.detail(snapshot, detail, include_metadata=False)[0]
@@ -959,7 +1026,7 @@ class PreviewEngine:
         if cancel is not None:
             self.cancel = cancel
         try:
-            size = self._source_size(snapshot)
+            size = self._source_size(snapshot, for_detail=True)
             full = output_size(size, snapshot.composition)
             edge = max(128, min(512, int(size_px)))
             cw, ch = min(full[0], edge), min(full[1], edge)
@@ -1039,6 +1106,8 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(f"PhotoCoach {__version__} · Single-photo editor")
         self.resize(1320, 900)
         self.store = ProbeStore()
+        self._history_tail: dict | None = None
+        self._history_zh = False
         self.engine = PreviewEngine()
         self.pool = QThreadPool(self)
         self.pool.setMaxThreadCount(1)
@@ -1048,7 +1117,7 @@ class MainWindow(QMainWindow):
         self._pending_backdrop: Job | None = None
         self._pending_compare: Job | None = None
         self._pending_trial_subset: Job | None = None
-        self._trial_subset_token = 0
+        self._pending_trial_reference: Job | None = None
         self._protected_jobs: list[Job] = []
         self._generation = 0
         self._exporting = False
@@ -1101,7 +1170,7 @@ class MainWindow(QMainWindow):
         self._local_dialog = None
         self._composition_dialog = None
         self._batch_dialog = None
-        self.credentials = credentials if credentials is not None else WindowsCredentialStore()
+        self.credentials = credentials if credentials is not None else default_credential_store()
         self.connection_store = None
         self.settings_store = settings_store
         self.ui_settings_store = None
@@ -1130,7 +1199,7 @@ class MainWindow(QMainWindow):
                                   else "Connection restored. Ask coach when you want feedback. ") + "Nothing is sent until you review and confirm. This is a new local session count; provider charges do not reset.")
         except SettingsError as error:
             startup_notice = str(error) + " Editing remains available; configure a connection when needed."
-        from .local_runtime import LocalRuntime, LocalSettingsStore, LocalConfig, default_models_dir
+        from .local_runtime import default_models_dir
         local_path = (self.connection_store.path.with_name("local_ai.json") if self.connection_store else
                       default_models_dir().parent / "local_ai.json")
         agent_base_dir = local_path.parent
@@ -1138,23 +1207,8 @@ class MainWindow(QMainWindow):
         self.style_memory = StyleMemoryStore(agent_base_dir / "agent_style_memory.json")
         self.playbook = PlaybookRAG()
         self.trace_store = TraceStore(agent_base_dir / "traces")
-        self.local_runtime = LocalRuntime(LocalSettingsStore(local_path))
-        try:
-            self.local_config = self.local_runtime.store.load()
-        except ValueError:
-            self.local_config = LocalConfig()
-            startup_notice += " Local AI settings need to be configured again."
-        self.local_budget.configure(call_limit=self.local_config.call_limit)
-        if self.api_settings is not None and self.api_settings.config.protocol == "ollama":
-            try:
-                synced_cfg = replace(
-                    self.api_settings.config,
-                    endpoint=self.local_config.endpoint,
-                    model=self.local_config.model,
-                )
-                self.api_settings = replace(self.api_settings, config=synced_cfg)
-            except Exception:
-                pass
+        self._local_ai = LocalAIController(self)
+        startup_notice += self._local_ai.initialize(local_path)
         self.network_pool = QThreadPool(self)
         self.network_pool.setMaxThreadCount(1)
         self._network_active = None
@@ -1168,6 +1222,9 @@ class MainWindow(QMainWindow):
         self._pending_candidate_refinement = None
         self._prefilling_refine = False
         self._expanded_coach_width = 330
+        self._compact_editor = False
+        self._hidden_tools_width = 344
+        self._focus_coach_width = None
         self._coach_cancel_requested = False
         self._highlighted_label = None
         self._highlight_timer = QTimer(self)
@@ -1202,8 +1259,12 @@ class MainWindow(QMainWindow):
         self._roi_status_pair: tuple[str, str] | None = None
         self.setAcceptDrops(True)
         self._build_ui()
-        self.preview.openRawRequested.connect(self.choose_raw)
-        self.preview.openProjectRequested.connect(self.choose_project)
+        if self.ui_settings_store is not None:
+            try:
+                self.home.set_recent(self.ui_settings_store.load_recent_projects())
+            except SettingsError:
+                self.home.set_notice("Recent projects are unavailable. You can still open a file.",
+                                     "无法读取最近工程，仍可手动打开文件。")
         self.preview.fileDropped.connect(self._open_dropped_path)
         self.coach_response.set_diagnostics_provider(lambda: self.trace_store.load_recent_diagnostics(limit=8))
         self._load_presets()
@@ -1219,13 +1280,10 @@ class MainWindow(QMainWindow):
         self._notice_timer.timeout.connect(self._refresh_view_notice)
         self.coach_collapse.setChecked(True)
         self.coach_text.set_question_draft(self.question.text())
-        for slider in (self.exposure_slider, *self.adjustment_sliders.values(), *self.color_mixer.sliders,
-                       *self.color_grading.sliders.values(),
-                       *self.local_gradients.sliders.values(), self.local_gradients.feather, self.local_gradients.angle,
-                       self.local_gradients.luma_min, self.local_gradients.luma_max, self.local_gradients.luma_feather,
-                       *self.spots_editor.sliders.values(),
-                       *self.lens_editor.sliders.values(), *self.detail_editor.sliders.values()):
-            slider.installEventFilter(self)
+        for slider in self.findChildren(EditSlider):
+            slider.dragCancelled.connect(partial(self._cancel_slider_drag, slider))
+        for slider in self.balance_sliders:
+            slider.sliderPressed.connect(self._remember_balance_draft)
         if not self.dev_mode:
             # Normal launches always use the real AI coach; the mock selector is hidden.
             for selector in (self.coach_mode,):
@@ -1235,11 +1293,7 @@ class MainWindow(QMainWindow):
         self._set_controls(False)
         if startup_notice:
             self.coach_text.setPlainText(startup_notice)
-        for keys, callback in (("Ctrl+Z", self.undo), ("Ctrl+Shift+Z", self.redo),
-                               ("Ctrl+Y", self.redo), ("Ctrl+S", self.save_project),
-                               ("Ctrl+O", self.choose_raw), ("F1", self._show_shortcuts_help)):
-            shortcut = QShortcut(QKeySequence(keys), self)
-            shortcut.activated.connect(callback)
+        self._shortcuts = register_window_shortcuts(self)
 
     def _panel_state_controls(self) -> dict[str, object]:
         return {
@@ -1296,11 +1350,7 @@ class MainWindow(QMainWindow):
             pass
 
     def _show_shortcuts_help(self) -> None:
-        from .i18n import get_language
-        self.shortcuts_dialog.set_language(get_language())
-        self.shortcuts_dialog.show()
-        self.shortcuts_dialog.raise_()
-        self.shortcuts_dialog.activateWindow()
+        show_shortcuts_help(self)
 
     def _presets_load_error_text(self, zh: bool) -> str:
         return (
@@ -1382,6 +1432,8 @@ class MainWindow(QMainWindow):
             self._presets,
             selected_id=item.id if select_item else None,
         )
+        if self._batch_dialog is not None and not self._batch_dialog._running:
+            self._batch_dialog.set_user_presets(self._presets)
         self._set_preset_status(en_status_fn(item), zh_status_fn(item))
         return item
 
@@ -1434,7 +1486,7 @@ class MainWindow(QMainWindow):
         self._ensure_edited_view()
         changed = self.store.apply_preset(preset.name, merged, starter=preset.is_builtin)
         self._set_preset_feedback("", "")
-        self._sync_controls()
+        self._sync_controls(preserve_wb=True)
         self._sync_compare_labels()
         if not was_comparing and not self._notice_timer.isActive():
             self._refresh_view_notice()
@@ -1444,13 +1496,13 @@ class MainWindow(QMainWindow):
                 self._request_compare_reference()
         if preset.is_builtin:
             self._set_preset_status(
-                f"Applied starter preset: {en_name} · Undo (Ctrl+Z) reverts",
-                f"已应用内置预设：{zh_name}（Ctrl+Z 可撤销）",
+                native_shortcut_text(f"Applied starter preset: {en_name} · Undo (Ctrl+Z) reverts"),
+                native_shortcut_text(f"已应用内置预设：{zh_name}（Ctrl+Z 可撤销）"),
             )
         else:
             self._set_preset_status(
-                f"Applied preset: {preset.name} · Undo (Ctrl+Z) reverts",
-                f"已应用预设：{preset.name}（Ctrl+Z 可撤销）",
+                native_shortcut_text(f"Applied preset: {preset.name} · Undo (Ctrl+Z) reverts"),
+                native_shortcut_text(f"已应用预设：{preset.name}（Ctrl+Z 可撤销）"),
             )
         return changed
 
@@ -1610,6 +1662,8 @@ class MainWindow(QMainWindow):
         if parent.is_dir():
             self._last_preset_dir = parent
         self.presets_panel.set_presets(self._presets, selected_id=result.imported[-1].id)
+        if self._batch_dialog is not None and not self._batch_dialog._running:
+            self._batch_dialog.set_user_presets(self._presets)
         count = len(result.imported)
         renamed_count = len(result.renamed)
         if renamed_count:
@@ -1655,7 +1709,63 @@ class MainWindow(QMainWindow):
         from .workspace_ui import build_coach
         return build_coach(self)
 
-    def _set_controls(self, enabled: bool) -> None:
+    def show_home(self) -> None:
+        """Keep the current session intact. Only opening a different file can discard it."""
+        if self._closing or self._exporting or not self.open_button.isEnabled():
+            return
+        self._finish_gesture()
+        self._set_hold_before(False)
+        self.home.set_session(self.store.current is not None, self.store.dirty)
+        self._refresh_resume_photo()
+        self.home.set_notice()
+        self.pages.setCurrentWidget(self.home)
+        (self.home.resume if self.store.current else self.home.open_raw).setFocus()
+
+    def _refresh_resume_photo(self) -> None:
+        state = self.store.current
+        if state is None:
+            return
+        image = None
+        if (self.store.preview_revision == state.revision and not state.compare_baseline
+                and state.compare_snapshot is None):
+            image = self.preview.session_thumbnail()
+        self.home.set_resume_photo(state.source_path.name, image)
+
+    def _show_editor(self) -> None:
+        if self.store.current is None or not self.exposure_slider.isEnabled() or self._closing:
+            return
+        if self.pages.currentWidget() is self.home:
+            self.pages.setCurrentWidget(self.editor_page)
+            self.home.set_session(False, False)
+            self.photo_toolbar.refresh_layout()
+            self.preview.setFocus()
+
+    def _open_recent(self, path: Path) -> None:
+        if (self._closing or self._exporting or not self.open_project_button.isEnabled()
+                or not self._allow_discard()):
+            return
+        self.open_project(path)
+
+    def _clear_recent(self) -> None:
+        self._update_recent(None)
+
+    def _update_recent(self, path: Path | None) -> None:
+        if self.ui_settings_store is None:
+            return
+        try:
+            self.home.set_recent(self.ui_settings_store.remember_project(path))
+        except SettingsError:
+            if path is None:
+                self.home.set_notice("Could not clear the list. Check folder permissions.",
+                                     "无法清空列表，请检查目录权限。")
+        else:
+            if path is None:
+                self.home.set_notice()
+                self.home.open_raw.setFocus()
+
+    def _set_controls(self, enabled: bool, *, reveal_editor: bool = True) -> None:
+        self.home_button.setEnabled(enabled)
+        self.focus_button.setEnabled(enabled)
         if not enabled:
             self.pick_wb.setChecked(False)
             if hasattr(self, "coach_roi_button"):
@@ -1675,6 +1785,8 @@ class MainWindow(QMainWindow):
         self.advanced_wb.setEnabled(enabled)
         for slider in self.balance_sliders:
             slider.setEnabled(enabled)
+        for label in (self.exposure_label, *self.balance_labels, *self.adjustment_labels.values()):
+            label.value.setEnabled(enabled)
         self.apply_wb.setEnabled(enabled and not self._wb_draft_error)
         for spin in self.gains:
             spin.setEnabled(enabled and self.wb_mode.currentIndex() == 1)
@@ -1687,6 +1799,8 @@ class MainWindow(QMainWindow):
         self._sync_snapshots()
         self._update_crop_summary()
         self._update_coach_status()
+        if enabled and reveal_editor:
+            self._show_editor()
 
     def _wb_form_enabled(self) -> None:
         for spin in self.gains:
@@ -1696,18 +1810,22 @@ class MainWindow(QMainWindow):
             self._wb_draft_error = False
             self.apply_wb.setEnabled(self.wb_mode.isEnabled())
 
+    def _set_wb_status(self, status):
+        from .i18n import WB_HINTS, tr
+        self._wb_status = status
+        self.wb_hint.setText(tr(*WB_HINTS[status]))
+        color = {"invalid": "#ffb5a4", "camera": "#aacfff", "custom": "#aacfff"}.get(status, "#c8d0dc")
+        self.wb_hint.setStyleSheet(f"color:{color};")
+
     def _wb_mode_changed(self):
-        from .i18n import tr
         if self.wb_mode.currentIndex() == 0:
             for spin in self.gains:
                 spin.blockSignals(True)
                 spin.setValue(1.)
                 spin.blockSignals(False)
             self._gain_draft_changed()
-            self.wb_hint.setText(tr(
-                "Camera WB draft · Apply to restore the camera balance.",
-                "相机白平衡草稿 · 点击“应用白平衡”即可恢复相机白平衡。",
-            ))
+        else:
+            self._set_wb_status("custom")
         self._wb_form_enabled()
 
     def _balance_labels(self):
@@ -1715,16 +1833,44 @@ class MainWindow(QMainWindow):
         self.balance_labels[0].setText(f"Warmth {warmth:+.2f}")
         self.balance_labels[1].setText(f"Tint {tint:+.2f}")
 
+    def _remember_balance_draft(self):
+        self._wb_before_drag = (
+            self.wb_mode.currentIndex(), tuple(widget.value() for widget in (*self.gains, *self.balance_sliders)),
+            self._wb_status, self._wb_draft_error,
+        )
+
+    def _cancel_slider_drag(self, slider, initial):
+        if slider in self.balance_sliders:
+            mode, values, status, self._wb_draft_error = self._wb_before_drag
+            with QSignalBlocker(self.wb_mode):
+                self.wb_mode.setCurrentIndex(mode)
+            for widget, value in zip((*self.gains, *self.balance_sliders), values):
+                with QSignalBlocker(widget):
+                    widget.setValue(value)
+            self._balance_labels()
+            self._wb_form_enabled()
+            self.apply_wb.setEnabled(self.wb_mode.isEnabled() and not self._wb_draft_error)
+            self._set_wb_status(status)
+        elif slider in (self.local_gradients.brush_size, self.local_gradients.brush_feather) or (
+            slider in self.spots_editor.sliders.values() and self.spots_editor.selected is None
+        ):
+            slider.setValue(initial)
+        elif self.store.gesture_active:
+            # Restore the whole edit: a luma boundary can move its partner, and
+            # an applied preset may carry more precision than a visible tick.
+            self.store.end_drag(cancel=True)
+            self._sync_controls(preserve_wb=True)
+            self._after_edit()
+
     def _balance_draft_changed(self):
-        from .i18n import tr
         self._balance_labels()
         self.wb_mode.setCurrentIndex(1)
         try:
             gains = balance_gains(*(slider.value()/100 for slider in self.balance_sliders))
-        except ValueError as error:
+        except ValueError:
             self._wb_draft_error = True
             self.apply_wb.setEnabled(False)
-            self.wb_hint.setText(str(error))
+            self._set_wb_status("invalid")
             return
         for spin, value in zip(self.gains, gains):
             spin.blockSignals(True)
@@ -1732,12 +1878,9 @@ class MainWindow(QMainWindow):
             spin.blockSignals(False)
         self._wb_draft_error = False
         self.apply_wb.setEnabled(self.wb_mode.isEnabled())
-        self.wb_hint.setText(tr(
-            "Draft · Apply to process RAW. Warmer (+) / cooler (−); magenta (+) / green (−). Relative balance, not Kelvin.",
-            "草稿 · 点击“应用白平衡”重解 RAW。色温正值偏暖/负值偏冷；色调正值偏品红/负值偏绿。仅为相对传感平衡，非开尔文色温。",
-        ))
+        self._set_wb_status("custom")
 
-    def _gain_draft_changed(self):
+    def _gain_draft_changed(self, *, applied=False):
         warmth, tint = balance_coordinates(tuple(spin.value() for spin in self.gains))
         for slider, value in zip(self.balance_sliders, (warmth, tint)):
             slider.blockSignals(True)
@@ -1746,6 +1889,7 @@ class MainWindow(QMainWindow):
         self._balance_labels()
         self._wb_draft_error = False
         self.apply_wb.setEnabled(self.wb_mode.isEnabled())
+        self._set_wb_status("applied" if applied else ("custom" if self.wb_mode.currentIndex() else "camera"))
 
     def _pick_wb_toggled(self, enabled):
         from .i18n import tr
@@ -1804,21 +1948,23 @@ class MainWindow(QMainWindow):
             if zh
             else f"Unsupported file: {candidate.name}. Drop a Sony .ARW, Nikon .NEF, or .photocoach project."
         )
+        self.home.set_notice("Unsupported file. Drop a Sony .ARW, Nikon .NEF or .photocoach project.",
+                             "不支持该文件。请拖入 Sony .ARW、Nikon .NEF 或 .photocoach 工程。")
 
     def dragEnterEvent(self, event) -> None:
         path = self.preview._first_dropped_path(event)
-        if path is not None:
-            self.preview._set_drag_active(True)
+        if path is not None and self.open_button.isEnabled() and not self._exporting:
+            self.home.set_drag_active(True)
             event.acceptProposedAction()
             return
         super().dragEnterEvent(event)
 
     def dragLeaveEvent(self, event) -> None:
-        self.preview._set_drag_active(False)
+        self.home.set_drag_active(False)
         super().dragLeaveEvent(event)
 
     def dropEvent(self, event) -> None:
-        self.preview._set_drag_active(False)
+        self.home.set_drag_active(False)
         path = self.preview._first_dropped_path(event)
         if path is not None:
             event.acceptProposedAction()
@@ -1827,13 +1973,18 @@ class MainWindow(QMainWindow):
         super().dropEvent(event)
 
     def choose_raw(self) -> None:
+        from .i18n import tr
         if not self.open_button.isEnabled() or not self._allow_discard():
             return
-        path, _ = QFileDialog.getOpenFileName(self, "Open RAW photo (read-only)", "", "RAW photos (*.ARW *.arw *.NEF *.nef);;Sony ARW (*.ARW *.arw);;Nikon NEF (*.NEF *.nef)")
+        path, _ = QFileDialog.getOpenFileName(
+            self, tr("Open RAW photo (read-only)", "打开 RAW 照片（只读）"), "",
+            tr("RAW photos", "RAW 照片") + " (*.ARW *.arw *.NEF *.nef);;Sony ARW (*.ARW *.arw);;Nikon NEF (*.NEF *.nef)",
+        )
         if path:
             self.open_raw(Path(path))
 
     def open_raw(self, path: Path) -> None:
+        self.home.set_busy(True)
         self._formal_preview_session = None
         self.local_controller.layer.finish()
         self.local_gradients.edit_on_photo.setChecked(False)
@@ -1877,7 +2028,8 @@ class MainWindow(QMainWindow):
         self.output_status.hide()
         self.filename.setText(path.name)
         self.metadata_label.setText(tr("Reading and verifying the source file…", "正在读取并校验原始照片文件…"))
-        self.status.setText("Decoding RAW and reading camera white balance in the background…")
+        self.status.setText(tr("Decoding RAW and reading camera white balance in the background…",
+                               "正在解码 RAW 并读取相机白平衡…"))
         self._queue(Job("load", self._generation, lambda: self.engine.load(path)))
 
     def _prune_stale_protected_jobs(self) -> None:
@@ -1907,13 +2059,7 @@ class MainWindow(QMainWindow):
         elif job.kind in ("trial_subset", "trial_before_ref"):
             if job.cancel is None:
                 job.cancel = threading.Event()
-            if (
-                self._active is not None
-                and self._active[1].kind in ("trial_subset", "trial_before_ref")
-                and self._active[1].trial_subset_key != job.trial_subset_key
-                and self._active[1].cancel is not None
-            ):
-                self._active[1].cancel.set()
+            self._cancel_trial_previews(job.kind)
         elif job.kind == "compare_ref":
             if job.cancel is None:
                 job.cancel = threading.Event()
@@ -1935,10 +2081,10 @@ class MainWindow(QMainWindow):
                 self._pending = job
             elif job.kind == "compare_ref":
                 self._pending_compare = job
-            elif job.kind in ("trial_subset", "trial_before_ref"):
-                if self._pending_trial_subset is not None and self._pending_trial_subset.cancel is not None:
-                    self._pending_trial_subset.cancel.set()
+            elif job.kind == "trial_subset":
                 self._pending_trial_subset = job
+            elif job.kind == "trial_before_ref":
+                self._pending_trial_reference = job
             elif job.kind == "backdrop":
                 self._pending_backdrop = job
             else:
@@ -1968,10 +2114,12 @@ class MainWindow(QMainWindow):
         self._update_coach_status()
 
     def _done(self, result, error) -> None:
+        from .i18n import tr
         assert self._active is not None
         _, job = self._active
         self._active = None
         valid = job.generation == self._generation and not isinstance(error, CancelledError)
+        frame_applied = True
         if job.kind in TIMED_JOB_KINDS:
             valid=valid and job.overlay_generation==self.preview.overlay_generation
         if job.kind == "wb_pick":
@@ -1983,16 +2131,7 @@ class MainWindow(QMainWindow):
         if job.kind in ("preview", "detail", "adjusting", "backdrop", "coach", "coach_check", "api_prepare", "composition_prepare", "wb_pick", "trial_subset", "trial_before_ref"):
             valid = valid and self.store.accepts(job.snapshot)
         if job.kind in ("trial_subset", "trial_before_ref"):
-            feedback = self.coach_text._feedback
-            valid = (
-                valid
-                and job.coach_token == self._coach_generation
-                and feedback is not None
-                and job.trial_subset_key is not None
-                and job.trial_subset_key[0]() is feedback
-                and job.trial_subset_key[2] == self._trial_subset_token
-                and not self._exporting
-            )
+            valid = valid and self._trial_preview_is_current(job)
         if job.kind == "compare_ref":
             cur = self.store.current
             valid = (
@@ -2002,7 +2141,11 @@ class MainWindow(QMainWindow):
                 and job.compare_key == self._current_compare_spec_key()
             )
         if job.kind in ("detail", "adjusting") or (job.kind == "compare_ref" and job.view_request is not None):
-            valid = valid and job.view_request.generation == self.preview.view_generation
+            valid = (
+                valid
+                and job.view_request.generation == self.preview.view_generation
+                and job.view_request.full_size == self.preview.full_size
+            )
         if job.kind == "adjusting":
             valid = (valid and self._interactive_preview and
                      self._final_frame_binding != self._frame_binding(job.snapshot, job.view_request))
@@ -2023,7 +2166,7 @@ class MainWindow(QMainWindow):
             if job.kind == "agent_tool":
                 pass
             elif job.kind == "trial_before_ref":
-                source_id = str(job.trial_subset_key[1])
+                source_id = job.trial_source
                 if error is not None:
                     self.coach_response.set_trial_before_reference_error(
                         self.coach_text._feedback, source_id, str(error)
@@ -2034,20 +2177,22 @@ class MainWindow(QMainWindow):
                         self.coach_text._feedback, source_id, ref_px, ref_info
                     )
             elif job.kind == "trial_subset":
-                sub_idx = job.trial_subset_key[3] if len(job.trial_subset_key) > 3 else None
                 if error is not None:
                     self.coach_response.set_trial_subset_preview_error(
-                        job.trial_subset_key[1], str(error), trial_index=sub_idx
+                        job.trial_subset_ids, str(error), trial_index=job.trial_index
                     )
                 else:
                     self.coach_response.set_trial_subset_preview(
-                        self.coach_text._feedback, job.trial_subset_key[1], result, trial_index=sub_idx
+                        self.coach_text._feedback, job.trial_subset_ids, result, trial_index=job.trial_index
                     )
             elif error is not None:
                 self.status.setText(f"Operation failed: {error}")
                 if job.kind in ("load", "project_load", "preview"):
                     self.histogram.clear("Unavailable")
                 if job.kind == "detail":
+                    self._refining_preview = False
+                    if self._formal_preview_session == (job.snapshot.photo_id, job.snapshot.session_id):
+                        self._formal_preview_session = None
                     self.preview.set_quality("Detail unavailable")
                     self.detail_label.setToolTip(str(error))
                     self.status.setText(f"Detail unavailable: {error} Editing remains available.")
@@ -2062,10 +2207,27 @@ class MainWindow(QMainWindow):
                     self.output_status.setText(f"Output failed: {error}")
                     self.output_status.show()
                 if job.kind in ("load", "project_load"):
-                    self.coach_text.setPlainText("Open failed. You can retry or continue with the previous photo.", kind="error")
+                    self.home.set_busy(False)
+                    if isinstance(error, SourceMissing):
+                        self.home.set_notice("The original RAW is missing. Locate it to restore the project.",
+                                             "找不到工程的 RAW 原片。请选择原片以恢复工程。")
+                    elif isinstance(error, FileNotFoundError):
+                        self.home.set_notice("File not found. Check the drive or open the file from its new location.",
+                                             "找不到文件。请检查磁盘连接，或从新位置重新打开。")
+                    elif isinstance(error, PermissionError):
+                        self.home.set_notice("Cannot read this file. Check its access permissions.",
+                                             "无法读取文件，请检查访问权限。")
+                    elif job.kind == "project_load":
+                        self.home.set_notice("Could not restore the project. Check the file and its matching original.",
+                                             "无法恢复工程，请检查工程文件及对应原片。")
+                    else:
+                        self.home.set_notice("Could not decode the RAW. Try another Sony .ARW or Nikon .NEF.",
+                                             "无法解码原片。请尝试其他 Sony .ARW 或 Nikon .NEF 文件。")
+                    self.coach_text.setPlainText(tr("Open failed. You can retry or continue with the previous photo.",
+                                                    "打开失败。可重试或继续编辑上一张照片。"), kind="error")
                     self.open_button.setEnabled(True)
                     self.open_project_button.setEnabled(True)
-                    self._set_controls(self.store.current is not None)
+                    self._set_controls(self.store.current is not None, reveal_editor=False)
                     if self.store.current:
                         self.filename.setText(self.store.current.source_path.name)
                         state = self.store.current
@@ -2086,6 +2248,7 @@ class MainWindow(QMainWindow):
                 elif job.kind == "api_prepare":
                     self.coach_text.setPlainText("Unable to prepare matching previews. Render the current edit and try again.", kind="error")
             elif job.kind == "load":
+                self.home.set_busy(False)
                 photo, pixels = result
                 state = self.store.activate(photo.source_path, photo.metadata["photo_id"], base_rendering="natural_v1")
                 self.agent_memory.clear()
@@ -2118,7 +2281,7 @@ class MainWindow(QMainWindow):
                 self._sync_controls()
                 self._sync_compare_labels()
                 self._refresh_view_notice()
-                self.coach_text.setPlainText("Photo ready. Set a goal or ask about your edit.")
+                self.coach_text.show_ready()
                 self._auto_observed = self._auto_edit_key()
                 self.status.clear()
                 if self.local_controller.overlay_spec() is not None:self.preview.quick_current=False
@@ -2142,34 +2305,35 @@ class MainWindow(QMainWindow):
             elif job.kind == "detail":
                 pixels, elapsed, metadata = result
                 presented = time.perf_counter()
-                self.preview.display_detail(pixels, job.view_request)
-                self._refining_preview = False
-                self.preview.accept_overlay(metadata.pop('display_overlay',None))
-                self._final_frame_binding = self._frame_binding(job.snapshot, job.view_request)
-                self._formal_preview_session = (job.snapshot.photo_id, job.snapshot.session_id)
-                if self.store.preview_revision != job.snapshot.revision:
-                    self.store.mark_preview(job.snapshot)
-                self._show_metadata(metadata)
-                self._apply_compare_source_info(metadata)
-                self._record_render_details(job, elapsed, presentation=time.perf_counter() - presented)
-                self.status.clear()
-                if self._compare_needs_reference():
-                    self._request_compare_reference(defer=True)
-                options, _ = display_render_spec(job.snapshot, uncropped=self._compare_uncropped)
-                if (
-                    not self.preview.has_current_full_frame()
-                    and not self._interactive_preview
-                    and not self._closing
-                    and not self._exporting
-                    and self.engine.cache.peek_loaded(job.snapshot.photo_id, options) is not None
-                ):
-                    snap = job.snapshot
-                    self._pending_backdrop = Job(
-                        "backdrop",
-                        self._generation,
-                        lambda s=snap: self.engine.backdrop(s),
-                        snap,
-                    )
+                frame_applied = self.preview.display_detail(pixels, job.view_request) is not False
+                if frame_applied:
+                    self._refining_preview = False
+                    self.preview.accept_overlay(metadata.pop('display_overlay',None))
+                    self._final_frame_binding = self._frame_binding(job.snapshot, job.view_request)
+                    self._formal_preview_session = (job.snapshot.photo_id, job.snapshot.session_id)
+                    if self.store.preview_revision != job.snapshot.revision:
+                        self.store.mark_preview(job.snapshot)
+                    self._show_metadata(metadata)
+                    self._apply_compare_source_info(metadata)
+                    self._record_render_details(job, elapsed, presentation=time.perf_counter() - presented)
+                    self.status.clear()
+                    if self._compare_needs_reference():
+                        self._request_compare_reference(defer=True)
+                    options, _ = display_render_spec(job.snapshot, uncropped=self._compare_uncropped)
+                    if (
+                        not self.preview.has_current_full_frame()
+                        and not self._interactive_preview
+                        and not self._closing
+                        and not self._exporting
+                        and self.engine.cache.peek_loaded(job.snapshot.photo_id, options) is not None
+                    ):
+                        snap = job.snapshot
+                        self._pending_backdrop = Job(
+                            "backdrop",
+                            self._generation,
+                            lambda s=snap: self.engine.backdrop(s),
+                            snap,
+                        )
             elif job.kind == "compare_ref":
                 pixels, _, ref_info = result
                 self._apply_compare_source_info(ref_info)
@@ -2193,15 +2357,19 @@ class MainWindow(QMainWindow):
             elif job.kind == "adjusting":
                 pixels, elapsed, metadata = result
                 presented = time.perf_counter()
-                self.preview.display_adjusting(pixels, job.view_request)
-                self.preview.accept_overlay(metadata.pop('display_overlay',None))
-                self._record_render_details(job, elapsed, presentation=time.perf_counter() - presented)
+                frame_applied = self.preview.display_adjusting(pixels, job.view_request) is not False
+                if frame_applied:
+                    self.preview.accept_overlay(metadata.pop('display_overlay',None))
+                    self._record_render_details(job, elapsed, presentation=time.perf_counter() - presented)
             elif job.kind == "project_load":
                 self.store, pixels, metadata = result
                 self.agent_memory.clear()
                 self._pending_follow_up = False
                 self._clear_pending_candidate_refinement()
                 self._project_path = self._opening_project
+                self.home.set_busy(False)
+                if self._project_path is not None:
+                    self._update_recent(self._project_path)
                 self.snapshots_panel.clear_name_input()
                 self.snapshots_panel.set_feedback("")
                 self.presets_panel.clear_name_input()
@@ -2220,8 +2388,9 @@ class MainWindow(QMainWindow):
                 self.open_project_button.setEnabled(True)
                 self._set_controls(True)
                 self._refresh_view_notice()
-                self.status.setText("Project restored, including edit history, snapshots, and undo/redo.")
-                self.coach_text.setPlainText("Project ready. Ask about the restored edit.")
+                self.status.setText(tr("Project restored, including edit history, snapshots, and undo/redo.",
+                                       "工程已恢复，包含编辑历史、快照和撤销记录。"))
+                self.coach_text.show_ready(project=True)
                 self._auto_observed = self._auto_edit_key()
                 if self.local_controller.overlay_spec() is not None:self.preview.quick_current=False
                 self._view_changed()
@@ -2229,20 +2398,18 @@ class MainWindow(QMainWindow):
                     self.output_status.setText(" ".join(self.store.load_warnings))
                     self.output_status.show()
             elif job.kind == "wb_pick":
-                from .i18n import tr
                 self._apply_white_balance(result)
-                self.wb_hint.setText(tr(
-                    "Sample applied · One undo step. Assumes a neutral patch; compare with Camera WB if colors look wrong.",
-                    "采样已应用 · 记为 1 步可撤销。假设采样区为中性灰白；若偏色可与相机白平衡对比。",
-                ))
+                self._set_wb_status("sample")
             elif job.kind == "composition_prepare":
                 self.status.clear()
                 self.output_status.hide()
                 QTimer.singleShot(0, lambda: self._edit_composition(result, job.snapshot))
             elif job.kind == "project_save":
                 self._project_path = result
-                self.store.mark_saved(job.snapshot.revision)
-                self.output_status.setText(f"Project saved: {result}")
+                self.store.mark_saved(job.snapshot.revision, snapshots=job.project_snapshots)
+                if result is not None:
+                    self._update_recent(result)
+                self.output_status.setText(tr(f"Project saved: {result}", f"工程已保存至 {result}"))
                 self.output_status.show()
                 self.status.clear()
             elif job.kind in ("coach", "coach_check"):
@@ -2275,20 +2442,23 @@ class MainWindow(QMainWindow):
                 self.output_status.setText(f"Diagnostics saved: {result} (not a reopenable project)")
                 self.status.clear()
                 self.output_status.show()
+            if job.kind in ("preview", "detail", "backdrop") and self.pages.currentWidget() is self.home:
+                self._refresh_resume_photo()
             if job.kind in ("export", "diagnostics", "project_save", "composition_prepare"):
                 self._exporting = False
                 self.open_button.setEnabled(True)
                 self.open_project_button.setEnabled(True)
                 self._set_controls(self.store.current is not None)
+                self.coach_response.set_trial_previews_paused(False)
                 if self.store.current and self.store.preview_revision != self.store.current.revision:
                     state = self.store.current
                     self._pending = self._resume_preview_job(state)
                 else:
                     self._view_changed()
             self._show_version()
-            if job.kind in TIMED_JOB_KINDS and error is None and metadata.get('overlay_error'):
+            if job.kind in TIMED_JOB_KINDS and error is None and frame_applied and metadata.get('overlay_error'):
                 self.view_notice.setText(metadata['overlay_error'])
-            elif job.kind in TIMED_JOB_KINDS and error is None and not self._notice_timer.isActive():
+            elif job.kind in TIMED_JOB_KINDS and error is None and frame_applied and not self._notice_timer.isActive():
                 self._refresh_view_notice()
         if job.kind in ("coach", "coach_check", "api_prepare"):
             if not valid:
@@ -2308,6 +2478,8 @@ class MainWindow(QMainWindow):
                 pending, self._pending_compare = self._pending_compare, None
             elif self._pending_trial_subset:
                 pending, self._pending_trial_subset = self._pending_trial_subset, None
+            elif self._pending_trial_reference:
+                pending, self._pending_trial_reference = self._pending_trial_reference, None
             else:
                 pending, self._pending_backdrop = self._pending_backdrop, None
             if pending is None:
@@ -2327,16 +2499,7 @@ class MainWindow(QMainWindow):
                     self.pick_wb.setEnabled(self.exposure_slider.isEnabled() and not self._exporting)
                 continue
             if pending.kind in ("trial_subset", "trial_before_ref"):
-                feedback = self.coach_text._feedback
-                if (
-                    pending.coach_token != self._coach_generation
-                    or feedback is None
-                    or pending.trial_subset_key is None
-                    or pending.trial_subset_key[0]() is not feedback
-                    or pending.trial_subset_key[2] != self._trial_subset_token
-                    or not self.coach_response.trial.isVisible()
-                    or self._exporting
-                ):
+                if not self._trial_preview_is_current(pending):
                     if pending.cancel is not None:
                         pending.cancel.set()
                     continue
@@ -2347,12 +2510,21 @@ class MainWindow(QMainWindow):
                     or not self._compare_needs_reference()
                     or (pending.snapshot.session_id, pending.snapshot.photo_id) != (cur.session_id, cur.photo_id)
                     or pending.compare_key != self._current_compare_spec_key()
-                    or (pending.view_request is not None and pending.view_request.generation != self.preview.view_generation)
+                    or (
+                        pending.view_request is not None
+                        and (
+                            pending.view_request.generation != self.preview.view_generation
+                            or pending.view_request.full_size != self.preview.full_size
+                        )
+                    )
                 ):
                     continue
             if pending.kind in ("coach", "coach_check", "api_prepare") and pending.coach_token != self._coach_generation:
                 continue
-            if pending.kind in ("detail", "adjusting") and pending.view_request.generation != self.preview.view_generation:
+            if pending.kind in ("detail", "adjusting") and (
+                pending.view_request.generation != self.preview.view_generation
+                or pending.view_request.full_size != self.preview.full_size
+            ):
                 continue
             if pending.kind == "backdrop" and self.preview.has_current_full_frame():
                 continue
@@ -3050,7 +3222,7 @@ class MainWindow(QMainWindow):
             slider.setValue(0)
 
     def change_wb(self) -> None:
-        if not self.store.current or self._exporting:
+        if not self.store.current or self._exporting or self._wb_draft_error:
             return
         options = RawOptions("custom" if self.wb_mode.currentIndex() else "camera",
                              tuple(spin.value() for spin in self.gains))
@@ -3168,7 +3340,9 @@ class MainWindow(QMainWindow):
         from .i18n import get_language
         zh = get_language() == "zh"
         self.status.setText(
-            (f"已恢复快照：{snap.name}（Ctrl+Z 可撤销）" if zh else f"Restored snapshot: {snap.name} · Undo (Ctrl+Z) reverts")
+            native_shortcut_text(
+                f"已恢复快照：{snap.name}（Ctrl+Z 可撤销）" if zh else f"Restored snapshot: {snap.name} · Undo (Ctrl+Z) reverts"
+            )
             if changed
             else (f"当前已与快照“{snap.name}”一致" if zh else f"Current edits already match snapshot: {snap.name}")
         )
@@ -3547,6 +3721,7 @@ class MainWindow(QMainWindow):
         self._queue(Job("export", self._generation, export, state))
 
     def _freeze_output(self, message: str) -> None:
+        self.coach_response.set_trial_previews_paused(True)
         self._render_timer.stop()
         self._stop_detail()
         self._pending = None
@@ -3587,12 +3762,6 @@ class MainWindow(QMainWindow):
             destination, lambda temporary: temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"),
             forbidden_paths=(state.source_path,)), state))
 
-    def eventFilter(self, watched, event) -> bool:
-        if event.type() == QEvent.Type.FocusOut and isinstance(watched, QSlider) and watched.isSliderDown():
-            watched.setSliderDown(False)
-            self._finish_gesture()
-        return super().eventFilter(watched, event)
-
     def _finish_gesture(self) -> None:
         self.local_controller.layer.finish()
         self.spots_controller.layer.finish()
@@ -3622,11 +3791,11 @@ class MainWindow(QMainWindow):
             self._render_timer.stop()
             self.request_preview()
 
-    def _invalidate_coach(self, message="Edits changed. Analyze again for feedback on the current state.", *, keep_reference=False, clear_auto=True, coach_changed=False) -> None:
+    def _invalidate_coach(self, message=None, *, keep_reference=False, clear_auto=True, coach_changed=False) -> None:
         if clear_auto:
             self._cancel_auto_coach()
         self._coach_generation += 1
-        self._cancel_trial_subset_preview()
+        self._cancel_trial_previews()
         if self._network_active is not None:
             self._network_active[2].set()
         if self._active and self._active[1].kind in ("coach", "coach_check", "api_prepare", "agent_tool") and self._active[1].cancel is not None:
@@ -3638,7 +3807,10 @@ class MainWindow(QMainWindow):
         retained = (keep_reference and state is not None and
                     self.coach_text.keep_as_reference(state.photo_id, state.session_id, state.revision, coach_changed=coach_changed))
         if not retained:
-            self.coach_text.setPlainText(message)
+            if message is not None or not self.coach_text.showing_prompts:
+                from .i18n import tr
+                self.coach_text.setPlainText(message if message is not None else tr(
+                    "Edits changed. Analyze again for feedback on the current state.", "照片已调整，请重新分析当前画面。"))
             self._clear_control_highlight()
         if coach_changed:
             self._clear_pending_candidate_refinement()
@@ -3675,21 +3847,36 @@ class MainWindow(QMainWindow):
         if not self._render_timer.isActive():
             self._render_timer.start()
 
-    def _cancel_trial_subset_preview(self) -> None:
-        self._trial_subset_token += 1
-        if self._pending_trial_subset is not None:
-            if self._pending_trial_subset.cancel is not None:
-                self._pending_trial_subset.cancel.set()
+    def _trial_preview_is_current(self, job: Job) -> bool:
+        """Guard both dispatch and completion, including workers that finish after cancellation."""
+        feedback = self.coach_text._feedback
+        if (job.cancel is None or job.cancel.is_set() or self._exporting or self._closing
+                or job.coach_token != self._coach_generation or feedback is None
+                or job.trial_feedback is None or job.trial_feedback() is not feedback):
+            return False
+        panel = self.coach_response
+        if job.kind == "trial_before_ref":
+            return panel.trial.isVisible() and job.trial_source == panel.trial_before_source.currentData()
+        return (job.trial_index == panel.active_trial_index
+                and job.trial_subset_ids == panel.selected_action_item_ids())
+
+    def _cancel_trial_previews(self, kind: str | None = None) -> None:
+        """Each side of the comparison owns its latest job and cancellation event."""
+        for job in (self._pending_trial_subset, self._pending_trial_reference,
+                    self._active[1] if self._active else None):
+            if (job is not None and job.kind in ("trial_subset", "trial_before_ref")
+                    and (kind is None or job.kind == kind) and job.cancel is not None):
+                job.cancel.set()
+        if kind in (None, "trial_subset"):
             self._pending_trial_subset = None
-        if self._active is not None and self._active[1].kind in ("trial_subset", "trial_before_ref"):
-            if self._active[1].cancel is not None:
-                self._active[1].cancel.set()
+        if kind in (None, "trial_before_ref"):
+            self._pending_trial_reference = None
 
     def _cancel_obsolete_render(self, *, view_only: bool = False, force_all: bool = False):
         if force_all:
             self._pending_backdrop = None
             self._pending_compare = None
-            self._cancel_trial_subset_preview()
+            self._cancel_trial_previews()
             if self._active is not None:
                 _, active = self._active
                 if active.cancel is not None and active.kind in (
@@ -3716,7 +3903,6 @@ class MainWindow(QMainWindow):
                     active.cancel.set()
             return
         self._pending_backdrop = None
-        self._cancel_trial_subset_preview()
         expected_key = self._current_compare_spec_key()
         if self._pending_compare is not None and self._pending_compare.compare_key != expected_key:
             self._pending_compare = None
@@ -3779,6 +3965,7 @@ class MainWindow(QMainWindow):
     def _question_changed(self) -> None:
         if self._closing:
             return
+        self._question_epoch = getattr(self, "_question_epoch", 0) + 1
         from .i18n import tr
         if not self.question.text().strip() and not getattr(self, "_prefilling_refine", False):
             self._pending_follow_up = False
@@ -3803,14 +3990,14 @@ class MainWindow(QMainWindow):
         if name in self.adjustment_labels:
             self.adjustment_labels[name].setText(f"{name.title()}  {value:.2f}")
         if sync:
-            self._sync_controls()
+            self._sync_controls(preserve_wb=name != "raw_options")
         self._after_edit(interactive=not sync and name in ("contrast", "saturation", "highlights", "shadows", "whites", "blacks", "vibrance", "rgb_curve", "color_mixer", "color_grading", "local_gradients", "spots", "lens_corrections", "detail"))
 
     def change_goal(self) -> None:
         if self.store.current and not self._exporting and self.goal.text() != self.store.current.goal:
             self.change_parameter("goal", self.goal.text())
 
-    def _sync_controls(self) -> None:
+    def _sync_controls(self, *, preserve_wb=False) -> None:
         state = self.store.current
         if state is None:
             return
@@ -3823,20 +4010,22 @@ class MainWindow(QMainWindow):
             self.exposure_label.setText(f"Exposure  {state.exposure_ev:+.2f} EV")
             self.compare.setChecked(state.compare_baseline)
             self.base_rendering.setCurrentIndex(self.base_rendering.findData(state.base_rendering))
-            self.wb_mode.setCurrentIndex(1 if state.raw_options.wb_mode == "custom" else 0)
-            for spin, value in zip(self.gains, state.raw_options.wb_gains):
-                spin.setValue(value if state.raw_options.wb_mode == "custom" else 1.)
+            # An unrelated reset or Undo should not replace a pending WB draft.
+            # Never reuse it after switching photos or applying a different WB.
+            wb_key = (state.session_id, state.raw_options)
+            if not preserve_wb or getattr(self, "_wb_form_key", None) != wb_key:
                 from .i18n import tr
-                spin.setToolTip(tr(
-                    f"Applied relative gain: {value:.12g}. Draft input applies only on click.",
-                    f"当前已应用相对增益：{value:.12g}。草稿数值仅在点击“应用白平衡”后生效。",
-                ))
-            self._gain_draft_changed()
-            from .i18n import tr
-            self.wb_hint.setText(tr(
-                "Applied WB · Warmth / Tint are relative sensor balance, not Kelvin. Changes apply only on click.",
-                "已应用白平衡 · 色温/色调仅为相对传感平衡，非开尔文色温；仅在点击应用后生效。",
-            ))
+                self._wb_form_key = wb_key
+                self.wb_mode.setCurrentIndex(1 if state.raw_options.wb_mode == "custom" else 0)
+                for spin, value in zip(self.gains, state.raw_options.wb_gains):
+                    spin.setValue(value if state.raw_options.wb_mode == "custom" else 1.)
+                    spin.setToolTip(tr(
+                        f"Applied relative gain: {value:.12g}. Draft input applies only on click.",
+                        f"当前已应用相对增益：{value:.12g}。草稿数值仅在点击“应用白平衡”后生效。",
+                    ))
+                self._gain_draft_changed(applied=True)
+            else:
+                self._balance_labels()
             for name, slider in self.adjustment_sliders.items():
                 value = getattr(state, name)
                 slider.setValue(round(value * 100))
@@ -3861,6 +4050,12 @@ class MainWindow(QMainWindow):
     def _refresh_history(self) -> None:
         if not hasattr(self, "history_list"):
             return
+        # A saved edit can still have adjusted sections. Draft WB inputs and
+        # transient comparisons do not change the applied settings.
+        state = self.store.current or self._section_defaults
+        for section, parameters in self._section_parameters.items():
+            section.set_adjusted(any(getattr(state, key) != getattr(self._section_defaults, key)
+                                     for key in parameters))
         enabled = self.exposure_slider.isEnabled() and not self._exporting
         self.undo_button.setEnabled(enabled and bool(self.store.undo_stack))
         self.redo_button.setEnabled(enabled and bool(self.store.redo_stack))
@@ -3868,13 +4063,65 @@ class MainWindow(QMainWindow):
             self.presets_panel.setEnabled(not self._exporting)
             self.presets_panel.set_photo_open(enabled and self.store.current is not None)
         self.coach_text.set_edit_values(self.store.current.values if (enabled and self.store.current) else None)
-        self.history_list.clear()
-        events = self.store.events[self.store._event_start:]
-        meaningful = [event for event in events if event.get("history_entry") or
-                      event["type"] in ("undo", "redo", "compare", "compare_snapshot", "snapshot_save", "snapshot_delete", "snapshot_restore", "photo_switch", "project_open")]
-        from .coach_view import CONTROL_NAMES
-        from .i18n import get_language, translate_control_title
+        from .i18n import get_language
         zh = get_language() == "zh"
+        self._sync_history_rows(zh)
+        event_count = len(self.store.events) - self.store._event_start
+        if zh:
+            self.history_summary.setText(
+                f"{event_count} 条审计事件 · {len(self.store.undo_stack)} 可撤销 / {len(self.store.redo_stack)} 可重做\n"
+                + ("有未保存修改" if self.store.dirty else "已保存状态")
+            )
+        else:
+            self.history_summary.setText(
+                f"{event_count} audit events · {len(self.store.undo_stack)} undo / {len(self.store.redo_stack)} redo\n"
+                + ("Unsaved changes" if self.store.dirty else "Saved state")
+            )
+        dirty = bool(self.store.current and self.store.dirty)
+        self.unsaved_label.setVisible(dirty)
+        if self.store.current:
+            name = self.store.current.source_path.name
+            prefix = "● " if dirty else ""
+            suffix = ("（未保存）" if zh else " · Unsaved") if dirty else ""
+            self.setWindowTitle(f"{prefix}{name}{suffix} — PhotoCoach {__version__}")
+        else:
+            self.setWindowTitle(
+                f"PhotoCoach {__version__} · 单张照片编辑"
+                if zh
+                else f"PhotoCoach {__version__} · Single-photo editor"
+            )
+
+    def _sync_history_rows(self, zh: bool) -> None:
+        # StateStore appends events. Find the last one we saw by identity, within
+        # this photo only. A restored project can reuse the same sequence numbers.
+        events = self.store.events
+        start = self.store._event_start
+        previous = self._history_tail if self._history_zh == zh else None
+        pending = []
+        rebuild = True
+        for index in range(len(events) - 1, start - 1, -1):
+            event = events[index]
+            if event is previous:
+                rebuild = False
+                break
+            if event.get("history_entry") or event["type"] in (
+                "undo", "redo", "compare", "compare_snapshot", "snapshot_save",
+                "snapshot_delete", "snapshot_restore", "photo_switch", "project_open",
+            ):
+                pending.append(event)
+                if len(pending) == HISTORY_ROW_LIMIT:
+                    break
+        self._history_tail = events[-1] if len(events) > start else None
+        self._history_zh = zh
+        if rebuild and self.history_list.count():
+            self.history_list.clear()
+        if not pending:
+            return
+        while self.history_list.count() + len(pending) > HISTORY_ROW_LIMIT:
+            self.history_list.takeItem(0)
+
+        from .coach_view import CONTROL_NAMES
+        from .i18n import translate_control_title
         type_names = (
             {
                 "photo_switch": "打开照片",
@@ -3904,7 +4151,7 @@ class MainWindow(QMainWindow):
                 "gesture": "Adjusted",
             }
         )
-        for event in meaningful[-100:]:
+        for event in reversed(pending):
             etype = event["type"]
             param = event["parameter"] or ""
             entry_label = (
@@ -3940,29 +4187,18 @@ class MainWindow(QMainWindow):
             if item is not None:
                 item.setToolTip(f"{event['sequence']} · v{event['state_version']} · {etype} · {param}")
         self.history_list.scrollToBottom()
-        if zh:
-            self.history_summary.setText(
-                f"{len(events)} 条审计事件 · {len(self.store.undo_stack)} 可撤销 / {len(self.store.redo_stack)} 可重做\n"
-                + ("有未保存修改" if self.store.dirty else "已保存状态")
-            )
-        else:
-            self.history_summary.setText(
-                f"{len(events)} audit events · {len(self.store.undo_stack)} undo / {len(self.store.redo_stack)} redo\n"
-                + ("Unsaved changes" if self.store.dirty else "Saved state")
-            )
-        dirty = bool(self.store.current and self.store.dirty)
-        self.unsaved_label.setVisible(dirty)
-        if self.store.current:
-            name = self.store.current.source_path.name
-            prefix = "● " if dirty else ""
-            suffix = ("（未保存）" if zh else " · Unsaved") if dirty else ""
-            self.setWindowTitle(f"{prefix}{name}{suffix} — PhotoCoach {__version__}")
-        else:
-            self.setWindowTitle(
-                f"PhotoCoach {__version__} · 单张照片编辑"
-                if zh
-                else f"PhotoCoach {__version__} · Single-photo editor"
-            )
+
+    def _style_save_warning(self) -> None:
+        from .i18n import tr
+        self.status.setText(tr("Edit completed. Style memory could not be saved.",
+                               "编辑已完成，风格记忆未能保存。"))
+
+    def _follow_style_history(self, *, redo: bool) -> None:
+        entry = (self.store.undo_stack if redo else self.store.redo_stack)[-1]
+        try:
+            self.style_memory.follow_history(entry, redo=redo)
+        except (OSError, ValueError):
+            self._style_save_warning()
 
     def undo(self) -> None:
         if self.store.current and self.exposure_slider.isEnabled() and not self._exporting:
@@ -3971,8 +4207,9 @@ class MainWindow(QMainWindow):
                 return
             self._ensure_edited_view()
             self.store.undo()
-            self._sync_controls()
+            self._sync_controls(preserve_wb=True)
             self._after_edit()
+            self._follow_style_history(redo=False)
 
     def redo(self) -> None:
         if self.store.current and self.exposure_slider.isEnabled() and not self._exporting:
@@ -3981,8 +4218,9 @@ class MainWindow(QMainWindow):
                 return
             self._ensure_edited_view()
             self.store.redo()
-            self._sync_controls()
+            self._sync_controls(preserve_wb=True)
             self._after_edit()
+            self._follow_style_history(redo=True)
 
     def reset_edits(self) -> None:
         if self.store.current and not self._exporting:
@@ -3996,23 +4234,28 @@ class MainWindow(QMainWindow):
             self._after_edit()
 
     def _allow_discard(self) -> bool:
+        from .i18n import tr
         self._finish_gesture()
         self.change_goal()
         if not self.store.dirty:
             return True
-        answer = QMessageBox.warning(self, "Unsaved project changes",
-            "This photo has unsaved changes. Choose Cancel to save the project first, or Discard to continue.",
+        answer = QMessageBox.warning(self, tr("Unsaved project changes", "工程尚未保存"),
+            tr("This photo has unsaved changes. Choose Cancel to save the project first, or Discard to continue.",
+               "这张照片有未保存的调整。选择“取消”返回并保存工程，或选择“放弃”继续。"),
             QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Cancel)
         return answer == QMessageBox.StandardButton.Discard
 
     def choose_project(self) -> None:
+        from .i18n import tr
         if not self.open_project_button.isEnabled() or not self._allow_discard():
             return
-        path, _ = QFileDialog.getOpenFileName(self, "Open PhotoCoach project", "", "PhotoCoach project (*.photocoach *.json)")
+        path, _ = QFileDialog.getOpenFileName(self, tr("Open PhotoCoach project", "打开 PhotoCoach 工程"), "",
+                                               tr("PhotoCoach project", "PhotoCoach 工程") + " (*.photocoach *.json)")
         if path:
             self.open_project(Path(path))
 
     def open_project(self, path: Path, source_override: Path | None = None) -> None:
+        self.home.set_busy(True)
         self._formal_preview_session = None
         self.local_controller.layer.finish()
         self.local_gradients.edit_on_photo.setChecked(False)
@@ -4051,44 +4294,53 @@ class MainWindow(QMainWindow):
         self.open_button.setEnabled(False)
         self.open_project_button.setEnabled(False)
         self.preview.clear_photo()
-        self.histogram.clear("Opening project…")
+        self.histogram.clear(tr("Opening project…", "正在打开工程…"))
         self.output_status.hide()
-        self.status.setText("Validating project history and source hash in the background…")
+        self.status.setText(tr("Validating project history and source hash in the background…",
+                               "正在核对工程历史和原片…"))
         self._queue(Job("project_load", self._generation, lambda: self.engine.load_project(path, source_override)))
 
     def locate_project_source(self) -> None:
+        from .i18n import tr
         if self._opening_project is None or self._closing:
             return
-        path, _ = QFileDialog.getOpenFileName(self, "Locate the project's original RAW (hash must match)", "", "RAW photos (*.ARW *.arw *.NEF *.nef);;Sony ARW (*.ARW *.arw);;Nikon NEF (*.NEF *.nef)")
+        path, _ = QFileDialog.getOpenFileName(
+            self, tr("Locate the project's original RAW (hash must match)", "查找工程对应的 RAW 原片（文件内容必须一致）"),
+            "", tr("RAW photos", "RAW 照片") + " (*.ARW *.arw *.NEF *.nef);;Sony ARW (*.ARW *.arw);;Nikon NEF (*.NEF *.nef)",
+        )
         if path:
             self.open_project(self._opening_project, Path(path))
 
     def save_project(self) -> None:
+        from .i18n import tr
         if not self.store.current or self._exporting or not self.save_project_button.isEnabled():
             return
         self._finish_gesture()
         self.change_goal()
         state = self.store.current
         suggested = str(self._project_path) if self._project_path else state.source_path.stem + ".photocoach"
-        path, _ = QFileDialog.getSaveFileName(self, "Save PhotoCoach project", suggested,
-            "PhotoCoach project (*.photocoach)", "", QFileDialog.Option.DontConfirmOverwrite)
+        path, _ = QFileDialog.getSaveFileName(self, tr("Save PhotoCoach project", "保存 PhotoCoach 工程"), suggested,
+            tr("PhotoCoach project", "PhotoCoach 工程") + " (*.photocoach)", "", QFileDialog.Option.DontConfirmOverwrite)
         if not path:
             return
         destination = Path(path)
         if not destination.suffix:
             destination = destination.with_suffix(".photocoach")
         overwrite = destination.exists()
-        if overwrite and QMessageBox.question(self, "Replace project?", f"Replace the existing file {destination.name}?",
+        if overwrite and QMessageBox.question(self, tr("Replace project?", "替换工程？"),
+            tr(f"Replace the existing file {destination.name}?", f"要替换现有文件 {destination.name} 吗？"),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
             return
         try:
             validate_destination(destination, forbidden_paths=(state.source_path,), allow_existing=overwrite)
-            data = snapshot_project(self.store)
+            capture = capture_project(self.store)
         except (OSError, ValueError) as error:
-            QMessageBox.warning(self, "Cannot save project", str(error))
+            QMessageBox.warning(self, tr("Cannot save project", "无法保存工程"), str(error))
             return
-        self._freeze_output("Saving the current state and complete edit history…")
-        self._queue(Job("project_save", self._generation, lambda: write_project(destination, data, overwrite=overwrite), state))
+        self._freeze_output(tr("Saving the current state and complete edit history…", "正在保存当前调整和完整编辑历史…"))
+        self._queue(Job("project_save", self._generation,
+                        lambda: write_project(destination, capture, overwrite=overwrite),
+                        capture.state, project_snapshots=capture.snapshots))
 
     def set_coach_paused(self, paused: bool) -> None:
         from .i18n import get_language
@@ -4140,61 +4392,84 @@ class MainWindow(QMainWindow):
         self._invalidate_coach((notice or saved) + f" No request was sent. {action} when ready.")
         self._update_coach_status()
 
+    def _open_coach_budget_settings(self) -> None:
+        if self._network_active is not None or self._reviewing or self._closing:
+            return
+        if self.api_settings and self.api_settings.config.protocol == "ollama":
+            self.open_local_models()
+        else:
+            self.configure_api()
+
+    def _record_aborted_trace(
+        self,
+        job: Job,
+        error: BaseException | None,
+        *,
+        protocol: str,
+        model: str,
+        safe_reason: str,
+    ) -> None:
+        request = job.coach_request
+        if request is None or job.kind == "text_probe":
+            return
+        try:
+            lits = forbidden_trace_literals(job.snapshot, request)
+            raw_record = getattr(error, "trace_record", None)
+            if raw_record is None and isinstance(error, ApiError) and isinstance(error.__cause__, BudgetExceeded):
+                raw_record = getattr(error.__cause__, "trace_record", None)
+            if isinstance(raw_record, dict):
+                record = dict(raw_record)
+            else:
+                is_budget = (
+                    isinstance(error, BudgetExceeded)
+                    or (isinstance(error, ApiError) and error.code == "rate_limit" and isinstance(error.__cause__, BudgetExceeded))
+                )
+                abort_name = "budget_exhausted" if is_budget else (
+                    f"turn_1_{error.code}" if isinstance(error, ApiError) else "analysis_failed"
+                )
+                clean_reason = str(sanitize_trace_value(safe_reason, forbidden_literals=lits))[:200]
+                record = {
+                    "schema_version": 1,
+                    "state_version": request.state_version,
+                    "pipeline_version": request.pipeline_version,
+                    "protocol": protocol,
+                    "model": model,
+                    "turns_used": 0,
+                    "tool_calls_used": 0,
+                    "trial_renders_used": 0,
+                    "total_input_tokens": None,
+                    "total_output_tokens": None,
+                    "aborted_reason": clean_reason,
+                    "decision": "aborted",
+                    "can_apply": False,
+                    "actions_count": 0,
+                    "spans": [
+                        {
+                            "step_index": 0,
+                            "node": "abort",
+                            "name": abort_name,
+                            "status": "blocked" if is_budget else "error",
+                            "duration_ms": 0.0,
+                            "detail": {"reason": clean_reason},
+                        }
+                    ],
+                    "checkpoints": [],
+                    "diagnostics": {"per_turn": []},
+                }
+            self.trace_store.record_run(request.request_id, record, forbidden_literals=lits)
+            if self.coach_response.reader.isVisible() and self.coach_response.diagnostics_visible:
+                self.coach_response.refresh_diagnostics()
+        except Exception:
+            pass
+
     def _coach_budget(self):
         return self.local_budget if self.api_settings and self.api_settings.config.protocol == "ollama" else self.api_budget
 
     def open_local_models(self, checked=False):
-        if self._network_active is not None or self._reviewing or self._closing:
-            return
-        if self._local_dialog and self._local_dialog.isVisible():
-            self._local_dialog.raise_()
-            return
-        from .local_models_ui import LocalModelsDialog
-        dialog = LocalModelsDialog(self, self.local_runtime, self.local_config)
-        self._local_dialog = dialog
-        dialog.selected.connect(self._use_local_config)
-        def _sync_local_on_close():
-            self.local_config = dialog.config
-            if self.api_settings is not None and self.api_settings.config.protocol == "ollama":
-                try:
-                    synced_cfg = replace(
-                        self.api_settings.config,
-                        endpoint=self.local_config.endpoint,
-                        model=self.local_config.model,
-                    )
-                    self.api_settings = replace(self.api_settings, config=synced_cfg)
-                except Exception:
-                    pass
-            self._update_coach_status()
-        dialog.finished.connect(_sync_local_on_close)
-        dialog.show()
+        self._local_ai.open_dialog()
 
     def _use_local_config(self, config):
-        if self._network_active is not None or self._reviewing or self._closing:
-            return
-        from .api_coach import ApiConfig
-        from .settings import ApiSettings
-        from .ollama_client import ENDPOINT
-        self.local_config = config
-        self.local_budget.configure(call_limit=config.call_limit)
-        endpoint = getattr(config, "endpoint", ENDPOINT)
-        settings = ApiSettings(ApiConfig(endpoint, config.model, "ollama", 300, 0),
-                               {"call_limit": config.call_limit}, key_environment="", remember_settings=True)
-        book = self.connection_book or ConnectionBook()
-        if self.api_settings and book.active:
-            self._session_settings[book.active] = self.api_settings
-        existing = book.connection_for_provider("ollama")
-        connection = connection_from_settings(settings, connection_id=existing.id if existing else None)
-        self.connection_book = book.with_connection(connection)
-        self.api_settings = settings
-        self._session_settings[connection.id] = settings
-        self._review_settings = None
-        self.coach_mode.setCurrentIndex(1)
-        self._invalidate_coach("Local AI selected. Analysis is manual; no photo has been sent.", keep_reference=True, coach_changed=True)
-        self._persist_connection_book()
-        self._update_coach_status()
-        if self._local_dialog:
-            self._local_dialog.accept()
+        self._local_ai.use_config(config)
 
     def _persist_connection_book(self):
         if not self.connection_store or not self.connection_book:
@@ -4281,12 +4556,8 @@ class MainWindow(QMainWindow):
         if self.connection_book and self.connection_book.active:
             self.connection_book = self.connection_book.with_model(self.connection_book.active, model)
         self.api_settings = replace(self.api_settings, config=config)
-        if config.protocol == "ollama" and hasattr(self.local_config, "with_active_model"):
-            try:
-                self.local_config = self.local_config.with_active_model(model)
-                self.local_runtime.store.save(self.local_config)
-            except Exception:
-                pass
+        if config.protocol == "ollama":
+            self._local_ai.sync_selected_model(model)
         self._clear_model_prices()
         idx = self.coach_model_picker.findData(model)
         if idx >= 0:
@@ -4325,6 +4596,7 @@ class MainWindow(QMainWindow):
         self._update_coach_status()
 
     def _update_coach_status(self) -> None:
+        from .i18n import get_language, tr
         cloud = self.coach_mode.currentIndex() == 1
         provider = infer_provider(self.api_settings.config) if self.api_settings else "gemini"
         picker = self.coach_provider_picker
@@ -4338,7 +4610,6 @@ class MainWindow(QMainWindow):
             return c.label if (official and not shared) else f'{c.label} · {host}' if host else c.label
         choices = [(_conn_label(c), c.id) for c in connections]
         if not choices:
-            from .i18n import tr
             choices = [(tr("No saved connections", "尚未保存连接"), None)]
         if [(picker.itemText(i), picker.itemData(i)) for i in range(picker.count())] != choices:
             picker.clear()
@@ -4365,14 +4636,14 @@ class MainWindow(QMainWindow):
         for mid in sorted(catalog, key=order):
             model = info.get(mid)
             cap = classify_model(provider, mid)
-            tag = 'Verified photo analysis' if model and model.verified_utc else (
-                'Image analysis supported' if cap == 'supported' else 'Not suitable' if cap == 'unsupported' else 'Needs verification')
+            tag = tr("Verified photo analysis", "照片分析已验证") if model and model.verified_utc else (
+                tr("Image analysis supported", "支持图像分析") if cap == "supported" else
+                tr("Not suitable", "不适用") if cap == "unsupported" else tr("Needs verification", "待验证"))
             if provider == "ollama":
-                from .i18n import tr
                 tag = tr("Local model", "本地模型")
-            prefix = '[Favorite] ' if mid in favorites else 'Recent · ' if mid in recent else ''
+            prefix = tr("[Favorite] ", "[收藏] ") if mid in favorites else tr("Recent · ", "最近 · ") if mid in recent else ""
             rows.append((f'{prefix}{mid} · {tag}', mid))
-        rows.append(('Choose / load more models…', None))
+        rows.append((tr("Choose / load more models…", "选择或加载更多模型…"), None))
         self.coach_model_picker.blockSignals(True)
         if [(self.coach_model_picker.itemText(i), self.coach_model_picker.itemData(i)) for i in range(self.coach_model_picker.count())] != rows:
             self.coach_model_picker.clear()
@@ -4391,7 +4662,6 @@ class MainWindow(QMainWindow):
         self.coach_model_picker.blockSignals(False)
         self.coach_model_picker.setEnabled(cloud and config is not None and self._network_active is None and not self._reviewing)
         self.coach_favorite.setEnabled(self.coach_model_picker.isEnabled() and active_conn is not None)
-        from .i18n import get_language, tr
         zh = get_language() == "zh"
         local = bool(config and config.protocol == "ollama")
         self.local_ai_button.setText("本地模型" if zh else "Local models")
@@ -4441,13 +4711,12 @@ class MainWindow(QMainWindow):
             )
             self.coach_connection.setText(f"{prefix}{provider} · {config.model}\n{source}")
             if local:
-                self.coach_connection.setText(tr(
-                    f"Local AI · {config.model}\nNo API key · This PC only",
-                    f"本机 AI · {config.model}\n无需 API 密钥 · 仅限本机",
-                ))
+                conn_text, _hint_text = local_status_texts(config, zh=zh)
+                self.coach_connection.setText(conn_text)
         else:
             self.coach_connection.setText(
-                (tr("No AI connection yet · Set up AI coach", "尚未配置 AI 连接 · 请点击设置") if not self.dev_mode
+                (tr('No AI connection yet. Choose Local models or Cloud connections to get started.',
+                    '尚未配置 AI 连接。请选择“本地模型”或“云端连接”。') if not self.dev_mode
                  else tr("Choose a model in Connection…", "请在连接设置中选择模型…"))
                 if cloud else tr("Local parameter rules · No model connected", "本地规则演示 · 未连接模型")
             )
@@ -4467,7 +4736,8 @@ class MainWindow(QMainWindow):
             self.coach_hint.setText(tr("Local rules only; the demo cannot judge photo quality.", "仅本地参数规则演示，无法判断真实画质。"))
         if local:
             self.connection_label.setText("本机 AI · 手动分析" if zh else "Local AI · Manual analysis")
-            self.coach_hint.setText("照片仅在本机分析 · 手动触发" if zh else "Photo analysis on this PC only · Manual")
+            _conn_text, hint_text = local_status_texts(self.api_settings.config, zh=zh)
+            self.coach_hint.setText(hint_text)
         self.mock_limit_row.setVisible(not cloud)
         self.text_probe_button.setVisible(bool(cloud and self.api_settings and self.api_settings.config.protocol == "gemini"))
         self.coach_selector.setToolTip(self.coach_connection.text())
@@ -4489,8 +4759,9 @@ class MainWindow(QMainWindow):
             ))
         if local:
             self.coach_count.setText(self.coach_usage.text())
-        if self._local_dialog and self._local_dialog.isVisible():
-            self._local_dialog.refresh()
+        self._local_ai.refresh_dialog_if_visible()
+        if self._batch_dialog is not None and not self._batch_dialog._running:
+            self._batch_dialog.refresh_connection_status()
         self._sync_coach_presentation()
 
     def _coach_busy(self):
@@ -4508,6 +4779,8 @@ class MainWindow(QMainWindow):
         config = self.api_settings.config if self.api_settings else None
         demo = self.coach_mode.currentIndex() == 0
         local = bool(config and config.protocol == "ollama")
+        if hasattr(self.coach_text, "set_budget_action_kind"):
+            self.coach_text.set_budget_action_kind("local_ai" if local else "budget")
         if demo:
             name = text("Local demo", "本地演示")
         elif config:
@@ -4551,9 +4824,20 @@ class MainWindow(QMainWindow):
         elif self._coach_cancel_requested:
             status = text("Analysis cancelled", "分析已取消")
         elif self.coach_text._notice_kind == "error":
-            status = text("Analysis unavailable · see details below", "分析未完成，请查看下方说明")
+            if self.coach_text._diagnostic_notice is not None:
+                status = self.coach_text._diagnostic_notice["summary_zh" if zh else "summary_en"]
+            else:
+                status = text("Analysis unavailable · see details below", "分析未完成，请查看下方说明")
+        elif self.coach_text._notice_kind in ("budget", "aborted"):
+            if self.coach_text._diagnostic_notice is not None:
+                status = self.coach_text._diagnostic_notice["summary_zh" if zh else "summary_en"]
+            else:
+                status = text("Stopped early · see details below", "提前中止，请查看下方说明")
         elif self.coach_text._notice_kind == "cancelled":
-            status = text("Analysis cancelled", "分析已取消")
+            if self.coach_text._diagnostic_notice is not None:
+                status = self.coach_text._diagnostic_notice["summary_zh" if zh else "summary_en"]
+            else:
+                status = text("Analysis cancelled", "分析已取消")
         elif self.coach_text._feedback is not None:
             output = self.coach_text
             if output._superseded_coach:
@@ -4573,9 +4857,16 @@ class MainWindow(QMainWindow):
                 status = text("Edit or question changed · analyze again", "编辑或提问已变化，请重新分析")
             elif output._feedback.agent_report is not None:
                 report = output._feedback.agent_report
-                status = text(*{"review": ("Trial checked · Preview before applying", "试调已检查，请先预览比较"),
-                                "blocked": ("Suggestion held · Review trial checks", "建议暂不应用，请查看试调检查"),
-                                "no_edit": ("Review complete · No edit proposed", "分析完成，本轮不修改照片")}[report.status])
+                abort_info = _extract_abort_info(output._feedback)
+                if abort_info is not None:
+                    if abort_info[0] == "budget_exhausted":
+                        status = text("Stopped early (budget) · Trial ready", "预算已满提前结束 · 试调可预览")
+                    else:
+                        status = text("Stopped early · Partial result ready", "提前中止 · 已保留可核验结果")
+                else:
+                    status = text(*{"review": ("Trial checked · Preview before applying", "试调已检查，请先预览比较"),
+                                    "blocked": ("Suggestion held · Review trial checks", "建议暂不应用，请查看试调检查"),
+                                    "no_edit": ("Review complete · No edit proposed", "分析完成，本轮不修改照片")}[report.status])
             else:
                 status = text("Reply ready", "建议已就绪")
         if self._coach_roi is not None and status in ("Ready", "可以分析"):
@@ -4590,7 +4881,7 @@ class MainWindow(QMainWindow):
             self._sync_coach_roi_ui()
         self.analyze_button.setText(action)
         self.analyze_button.setEnabled(enabled and not self._closing and not self._exporting and not self.coach.paused)
-        self.analyze_button.setToolTip(text("Ctrl+Enter to analyze. Enter adds a line.", "Ctrl+Enter 分析，Enter 换行。"))
+        self.analyze_button.setToolTip(native_shortcut_text(text("Ctrl+Enter to analyze. Enter adds a line.", "Ctrl+Enter 分析，Enter 换行。")))
         ready_to_send = bool(
             self.store.current and self.exposure_slider.isEnabled()
             and not self._exporting and not self._closing and not self.coach.paused
@@ -4784,6 +5075,7 @@ class MainWindow(QMainWindow):
 
     def _on_coach_roi_changed(self, roi) -> None:
         self._coach_roi = tuple(roi) if roi is not None else None
+        self._coach_roi_epoch = getattr(self, "_coach_roi_epoch", 0) + 1
         self._apply_committed_roi_status()
         self._sync_coach_presentation()
 
@@ -4860,6 +5152,83 @@ class MainWindow(QMainWindow):
         self._review_settings = None
         self._update_coach_status()
 
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if not hasattr(self, "tabs"):
+            return
+        compact = event.size().width() < 1140
+        if compact != self._compact_editor:
+            self._compact_editor = compact
+            self.header_layout.setSpacing(2 if compact else 5)
+            for button in (self.open_button, self.batch_button):
+                button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly if compact
+                                          else Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+            self._sync_tool_visibility()
+            self._coach_toggle_text()
+
+    def _sync_tool_visibility(self) -> None:
+        """On small displays Coach replaces the tools until the user returns."""
+        hidden = self.focus_button.isChecked() or (
+            self._compact_editor and not self.coach_collapse.isChecked()
+        )
+        if self.tabs.isHidden() == hidden:
+            return
+        split = self.editor_splitter
+        if hidden:
+            self._hidden_tools_width = split.sizes()[1] or self._hidden_tools_width
+            self.tabs.hide()
+        else:
+            self.tabs.show()
+            width = self._hidden_tools_width
+            split.setSizes([max(1, split.width() - split.handleWidth() - width), width])
+
+    def _refresh_focus_button(self) -> None:
+        from .i18n import tr
+        from .ui_icons import label_icon
+
+        button = self.focus_button
+        if button.isChecked():
+            label_icon(button, "panels")
+            button.setText(tr("Show panels", "恢复侧栏"))
+            button.setToolTip(tr("Restore the previous workspace (F or Esc)", "恢复原来的工作区（F 或 Esc）"))
+        else:
+            label_icon(button, "focus")
+            button.setText(tr("Focus view", "专注模式"))
+            button.setToolTip(tr("Hide the side panels to inspect the photo (F)", "隐藏侧栏，放大照片查看（F）"))
+        button.setAccessibleName(button.text())
+
+    def _set_focus_view(self, active: bool) -> None:
+        """Only change panel visibility. Preserve the editor and its live preview."""
+        self._refresh_focus_button()
+        if active:
+            self._finish_gesture()
+            self._focus_coach_width = 0 if self.coach_collapse.isChecked() else self.workspace_splitter.sizes()[1]
+            self._sync_tool_visibility()
+            self.coach_collapse.setChecked(True)
+        elif self._focus_coach_width is not None:
+            coach = self._focus_coach_width
+            self._focus_coach_width = None
+            if coach:
+                self.coach_collapse.setChecked(False)
+                split = self.workspace_splitter
+                split.setSizes([max(1, split.width() - split.handleWidth() - coach), coach])
+            self._sync_tool_visibility()
+        self.photo_toolbar.refresh_layout()
+        if self.editor_page.isVisible():
+            self.preview.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def keyPressEvent(self, event) -> None:
+        # Let text fields and the canvas consume their own keys (including Esc
+        # for a pending picker or split drag) before handling the view shortcut.
+        if (self.editor_page.isVisible() and self.focus_button.isEnabled()
+                and not event.modifiers() and not event.isAutoRepeat()):
+            if ((event.key() == Qt.Key.Key_F and (self.preview.hasFocus() or self.focus_button.hasFocus()))
+                    or (event.key() == Qt.Key.Key_Escape and self.focus_button.isChecked())):
+                self.focus_button.toggle()
+                event.accept()
+                return
+        super().keyPressEvent(event)
+
     def _set_coach_collapsed(self, collapsed: bool) -> None:
         sizes = self.workspace_splitter.sizes()
         total = max(self.workspace_splitter.width(), sum(sizes))
@@ -4872,18 +5241,21 @@ class MainWindow(QMainWindow):
                 self.workspace_splitter.setSizes([total, 0])
         else:
             self._coach_unread = False
+            self._sync_tool_visibility()
             # The final inherited stylesheet/font is available after parenting.
             self.goal.setMinimumHeight(self.goal.sizeHint().height())
             self.question._resize_lines()
             self.coach_body.show()
             self.coach_panel.show()
-            effective_total = max(total, 1256)
-            max_dock = max(280, min(560, effective_total - 750))
+            effective_total = max(total, 840)
+            min_editor = 480 if self._compact_editor else 750
+            max_dock = max(280, min(560, effective_total - min_editor))
             width = max(280, min(max_dock, int(self._expanded_coach_width)))
-            editor_w = max(720, effective_total - width)
+            editor_w = max(1, effective_total - self.workspace_splitter.handleWidth() - width)
             self.workspace_splitter.setSizes([editor_w, width])
-            tabs_w = self.tabs.width() if 320 <= self.tabs.width() <= 350 else 336
-            self.editor_splitter.setSizes([max(400, editor_w - tabs_w), tabs_w])
+            if self.focus_button.isChecked():
+                self.focus_button.setChecked(False)
+        self._sync_tool_visibility()
         self._coach_toggle_text()
 
     def _coach_feedback_changed(self, available):
@@ -4896,12 +5268,22 @@ class MainWindow(QMainWindow):
         from .i18n import get_language
         zh = get_language() == "zh"
         collapsed = self.coach_collapse.isChecked()
-        if zh:
+        if self._compact_editor and not collapsed:
+            self.coach_collapse.setText("返回编辑" if zh else "Back to edit")
+        elif self._compact_editor and self._coach_unread:
+            self.coach_collapse.setText("教练有新回复" if zh else "New reply")
+        elif zh:
             self.coach_collapse.setText(("展开教练 · 有新回复" if self._coach_unread else "展开教练")
                                        if collapsed else "收起教练")
         else:
             self.coach_collapse.setText(("Open coach · New reply" if self._coach_unread else "Open coach")
                                        if collapsed else "Hide coach")
+        self.coach_collapse.setAccessibleName(self.coach_collapse.text())
+        if self._compact_editor:
+            tip = "在右侧切换编辑工具与 AI 教练。" if zh else "Switch between editing tools and Coach in the sidebar."
+        else:
+            tip = "展开或收起右侧 AI 教练栏。" if zh else "Show or hide Coach beside the editing tools."
+        self.coach_collapse.setToolTip(tip)
         unread_flag = bool(self._coach_unread and collapsed)
         if bool(self.coach_collapse.property("unread")) != unread_flag:
             self.coach_collapse.setProperty("unread", unread_flag)
@@ -4919,6 +5301,9 @@ class MainWindow(QMainWindow):
         self._highlight_timer.stop()
 
     def _locate_control(self, name: str) -> None:
+        self.focus_button.setChecked(False)
+        if self._compact_editor:
+            self.coach_collapse.setChecked(True)
         if name=='local_gradients' or name.startswith('local_gradients.'):
             self.local_controller.locate(name.partition('.')[2] or None)
             return
@@ -5014,7 +5399,8 @@ class MainWindow(QMainWindow):
         label.update()
         self._highlight_timer.start()
 
-    def apply_coach_action(self, action, *, applied_counts: tuple[int, int] | None = None) -> bool:
+    def apply_coach_action(self, action, *, applied_counts: tuple[int, int] | None = None,
+                           scene_tag: str | None = None) -> bool:
         if not self.store.current or self._exporting or not self.exposure_slider.isEnabled():
             return False
         self._finish_gesture()
@@ -5023,7 +5409,7 @@ class MainWindow(QMainWindow):
         if len(changes) > 1:
             self._ensure_edited_view()
             self.store.apply_changes(changes, primary_parameter=action.parameter)
-            self._sync_controls()
+            self._sync_controls(preserve_wb=True)
             self._after_edit(interactive=False)
         elif action.parameter == "raw_options":
             self._apply_white_balance(action.new_value)
@@ -5042,10 +5428,6 @@ class MainWindow(QMainWindow):
             photo_id=self.store.current.photo_id,
             session_id=self.store.current.session_id,
         )
-        try:
-            self.style_memory.record_applied_edit(before_values, self.store.current.values, self.store.current.goal)
-        except Exception:
-            pass
         has_local = action.parameter == "local_gradients" or any(p == "local_gradients" for p, _ in changes)
         if has_local:
             lg_val = self.store.current.local_gradients
@@ -5060,15 +5442,27 @@ class MainWindow(QMainWindow):
 
         shown_label = _display_action_label(action.label, get_language() == "zh")
         if applied_counts is not None and applied_counts[0] < applied_counts[1]:
-            self.status.setText(tr(
+            self.status.setText(native_shortcut_text(tr(
                 f"Applied {applied_counts[0]}/{applied_counts[1]} selected coach edits: {shown_label} · Use Undo (Ctrl+Z) to compare.",
                 f"已应用 {applied_counts[0]}/{applied_counts[1]} 项教练建议：{shown_label} · 可按撤销 (Ctrl+Z) 对比。",
-            ))
+            )))
         else:
-            self.status.setText(tr(
+            self.status.setText(native_shortcut_text(tr(
                 f"Applied coach suggestion: {shown_label} · Use Undo (Ctrl+Z) to compare.",
                 f"已应用教练建议：{shown_label} · 可按撤销 (Ctrl+Z) 对比。",
-            ))
+            )))
+        eff_scene_tag = scene_tag
+        if eff_scene_tag is None:
+            fb_rep = getattr(self.coach_text._feedback, "agent_report", None)
+            eff_scene_tag = classify_scene_tag(getattr(fb_rep, "current_preview", None))
+        try:
+            self.style_memory.record_applied_edit(
+                before_values, self.store.current.values, self.store.current.goal,
+                history_entry=self.store.undo_stack[-1] if self.store.undo_stack else None,
+                scene_tag=eff_scene_tag,
+            )
+        except (OSError, ValueError):
+            self._style_save_warning()
         return True
 
     def _request_trial_before_reference(self, source_id: str) -> None:
@@ -5079,13 +5473,12 @@ class MainWindow(QMainWindow):
             or self._exporting
             or state is None
             or feedback is None
+            or (feedback.photo_id, feedback.session_id, feedback.state_version)
+            != (state.photo_id, state.session_id, state.revision)
             or source_id not in ("camera_as_shot", "raw_baseline")
         ):
             return
-        self._trial_subset_token += 1
-        token = self._trial_subset_token
         cancel = threading.Event()
-        ref_key = (weakref.ref(feedback), source_id, token)
         self._queue(
             Job(
                 "trial_before_ref",
@@ -5096,7 +5489,8 @@ class MainWindow(QMainWindow):
                 state,
                 coach_token=self._coach_generation,
                 cancel=cancel,
-                trial_subset_key=ref_key,
+                trial_feedback=weakref.ref(feedback),
+                trial_source=source_id,
             )
         )
 
@@ -5129,36 +5523,46 @@ class MainWindow(QMainWindow):
         except (ValueError, MaskCapacityError) as exc:
             self.coach_response.set_trial_subset_preview_error(tuple(selected_ids), str(exc), trial_index=trial_idx)
             return
-        if subset_action is None:
-            self._cancel_trial_subset_preview()
-            preview_px = (
-                base_report.current_preview
-                if base_report is not None and base_report.current_preview is not None
-                else (base_report.trial_preview if base_report is not None else None)
+        if subset_action is None or base_report is None or base_report.current_preview is None:
+            self._cancel_trial_previews("trial_subset")
+            self.coach_response.set_trial_subset_preview_error(
+                tuple(selected_ids), "No change or missing reference", trial_index=trial_idx
             )
-            if preview_px is not None:
-                self.coach_response.set_trial_subset_preview(
-                    feedback, tuple(selected_ids), preview_px, trial_index=trial_idx
-                )
+            return
+        candidate = self.coach_response.active_trial_candidate()
+        plan = candidate.plan if candidate is not None else feedback.agent_plan
+        if plan is None:
             return
         changes = subset_action.changes or ((subset_action.parameter, subset_action.new_value),)
         candidate_values = replace(state.values, **dict(changes))
-        self._cancel_trial_subset_preview()
-        token = self._trial_subset_token
         cancel_ev = threading.Event()
-        source_size = self.preview.source_size if all(self.preview.source_size) else None
-        key = (weakref.ref(feedback), tuple(selected_ids), token, trial_idx)
+        source_size = base_report.source_size or (self.preview.source_size if all(self.preview.source_size) else None)
+        question = feedback.question
+
+        def check_selection():
+            # Use the original current edit, never the switchable comparison
+            # reference. Render just the newly selected values on the serial worker.
+            before = base_report.current_preview
+            request = build_request(state, state, [], before, before, question,
+                                    source_size=source_size, roi=base_report.roi)
+            pixels = self.engine.render_trial_values(state, candidate_values, source_size=source_size, cancel=cancel_ev)
+            report, _ = evaluate_trial_candidate(
+                request, plan, (subset_action,), lambda values: before if values == state.values else pixels,
+                cancel=cancel_ev, allow_detail=base_report.detail_inspected, allow_ca=base_report.corner_inspected,
+            )
+            return report
+
         self._queue(
             Job(
                 "trial_subset",
                 self._generation,
-                lambda s=state, vals=candidate_values, sz=source_size, ev=cancel_ev: self.engine.render_trial_values(
-                    s, vals, source_size=sz, cancel=ev
-                ),
+                check_selection,
                 state,
                 self._coach_generation,
                 cancel=cancel_ev,
-                trial_subset_key=key,
+                trial_feedback=weakref.ref(feedback),
+                trial_subset_ids=tuple(selected_ids),
+                trial_index=trial_idx,
             )
         )
 
@@ -5173,6 +5577,145 @@ class MainWindow(QMainWindow):
             allow_previewed_override=allow_previewed_override,
             selected_item_ids=selected_item_ids,
         )
+
+    def _build_foreground_conflict_dialog(self, conflict) -> QMessageBox:
+        from .i18n import get_language
+
+        zh = get_language() == "zh"
+
+        def _pct(before: float, delta: float) -> str:
+            if before > 1e-6:
+                pct = (delta / before) * 100.0
+                return f"{pct:+.1f}%".replace("-", "\u2212")
+            return f"{delta:+.4f}".replace("-", "\u2212")
+
+        box_pct = _pct(conflict.box_before, conflict.box_delta)
+        fg_pct = _pct(conflict.fg_before, conflict.fg_delta)
+        dialog = QMessageBox(self.coach_response.trial if self.coach_response.trial.isVisible() else self)
+        dialog.setIcon(QMessageBox.Icon.Warning)
+        dialog.setWindowModality(Qt.WindowModality.WindowModal)
+        if zh:
+            dialog.setWindowTitle("确认覆盖暗部冲突")
+            dialog.setText("选区变亮了，但暗部更暗。请检查人物亮度。")
+            dialog.setInformativeText(
+                f"选区整体亮度：{box_pct}\n"
+                f"暗部亮度：{fg_pct}\n\n"
+                "确认后将应用当前预览的所选调整（可一步撤销）。"
+            )
+            apply_btn = dialog.addButton("仍要应用", QMessageBox.ButtonRole.AcceptRole)
+            cancel_btn = dialog.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        else:
+            dialog.setWindowTitle("Confirm dark foreground override")
+            dialog.setText("Selected region brightened overall, while its dark foreground darkened. Check whether the subject got darker.")
+            dialog.setInformativeText(
+                f"Whole region brightness: {box_pct}\n"
+                f"Dark foreground brightness: {fg_pct}\n\n"
+                "Confirming applies this exact previewed selection as one undoable edit."
+            )
+            apply_btn = dialog.addButton("Apply anyway", QMessageBox.ButtonRole.AcceptRole)
+            cancel_btn = dialog.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+        dialog.setDefaultButton(cancel_btn)
+        dialog.setEscapeButton(cancel_btn)
+        dialog._apply_button = apply_btn
+        dialog._cancel_button = cancel_btn
+        return dialog
+
+    def _confirm_foreground_conflict_override(
+        self,
+        *,
+        state,
+        feedback,
+        index: int,
+        base_action,
+        base_report,
+        selected_item_ids: tuple[str, ...] | None,
+    ) -> bool:
+        from .i18n import get_language
+
+        zh = get_language() == "zh"
+        gen = self._generation
+        coach_gen = self._coach_generation
+        state_id = (state.photo_id, state.session_id, state.revision)
+        question = self.question.text()
+        live_roi = self.preview.coach_roi
+        report_roi = getattr(base_report, "roi", None)
+        if getattr(base_report, "foreground_conflict", None) is not None and live_roi != report_roi:
+            self.status.setText(
+                "当前选区与已复核结果不一致，未打开应用确认。"
+                if zh
+                else "Active region no longer matches the reviewed result; nothing was applied."
+            )
+            return False
+        sel_ids = tuple(selected_item_ids) if selected_item_ids is not None else self.coach_response.selected_action_item_ids()
+        cand_idx = self.coach_response.selected_trial_action()[2] if index == 0 else None
+        sel_epoch = getattr(self.coach_response, "_selection_epoch", 0)
+        roi_epoch = getattr(self, "_coach_roi_epoch", 0)
+        q_epoch = getattr(self, "_question_epoch", 0)
+
+        dialog = self._build_foreground_conflict_dialog(base_report.foreground_conflict)
+        self._reviewing = True
+        self._update_coach_status()
+        try:
+            dialog.exec()
+            accepted = dialog.clickedButton() is getattr(dialog, "_apply_button", None)
+        finally:
+            self._reviewing = False
+            dialog.deleteLater()
+            self._update_coach_status()
+
+        if not accepted:
+            self.status.setText("已取消应用，未修改照片。" if zh else "Override cancelled; no edit was applied.")
+            return False
+
+        cur_state = self.store.current
+        cur_feedback = self.coach_text._feedback
+        still_valid = (
+            not self._closing
+            and not self._exporting
+            and not self.coach.paused
+            and self.exposure_slider.isEnabled()
+            and not self.store.gesture_active
+            and self._network_active is None
+            and self._generation == gen
+            and self._coach_generation == coach_gen
+            and cur_state is state
+            and cur_state is not None
+            and (cur_state.photo_id, cur_state.session_id, cur_state.revision) == state_id
+            and cur_feedback is feedback
+            and self.question.text() == question
+            and not self.coach_text._superseded_question
+            and not self.coach_text._superseded_coach
+            and self.coach_text.reference_revision is None
+            and self.preview.coach_roi == live_roi
+            and getattr(self, "_coach_roi_epoch", 0) == roi_epoch
+            and getattr(self, "_question_epoch", 0) == q_epoch
+            and getattr(self.coach_response, "_selection_epoch", 0) == sel_epoch
+        )
+        if still_valid and index == 0:
+            cur_action, _, cur_idx = self.coach_response.selected_trial_action()
+            cur_sel_ids = self.coach_response.selected_action_item_ids()
+            cur_report = self.coach_response.selection_report()
+            still_valid = (
+                cur_idx == cand_idx
+                and cur_action == base_action
+                and cur_report is base_report
+                and getattr(cur_report, "roi", None) == report_roi
+                and cur_sel_ids == sel_ids
+                and self.coach_response.can_apply_selection(selected_item_ids)
+            )
+        elif still_valid:
+            still_valid = (
+                cur_feedback.agent_report is base_report
+                and getattr(base_report, "roi", None) == report_roi
+            )
+        if not still_valid:
+            self.status.setText(
+                "确认期间选区或照片状态已变化，未应用任何修改。"
+                if zh
+                else "Selection or photo state changed during confirmation; nothing was applied."
+            )
+            return False
+        return True
 
     def _apply_coach_suggestion(
         self,
@@ -5192,12 +5735,14 @@ class MainWindow(QMainWindow):
         actions = feedback.actions
         if bool(feedback.action_notice) or (feedback.agent_plan is not None and feedback.agent_plan.decision != "recommend"):
             return False
-        if not (0 <= index < len(actions)):
+        if not (0 <= index < len(actions)) or (selected_item_ids is not None and index != 0):
             return False
         if index == 0:
-            sel_action, sel_report, _ = self.coach_response.selected_trial_action()
+            if not self.coach_response.can_apply_selection(selected_item_ids):
+                return False
+            sel_action, _, _ = self.coach_response.selected_trial_action()
             base_action = sel_action if sel_action is not None else actions[index]
-            base_report = sel_report if sel_report is not None else feedback.agent_report
+            base_report = self.coach_response.selection_report()
         else:
             base_action = actions[index]
             base_report = feedback.agent_report
@@ -5208,6 +5753,17 @@ class MainWindow(QMainWindow):
             else:
                 if not base_report or base_report.trial_preview is None:
                     return False
+                if not base_report.can_apply and getattr(base_report, "foreground_conflict", None) is not None:
+                    if not self._confirm_foreground_conflict_override(
+                        state=state,
+                        feedback=feedback,
+                        index=index,
+                        base_action=base_action,
+                        base_report=base_report,
+                        selected_item_ids=selected_item_ids,
+                    ):
+                        return False
+                    self.coach_response.trial.hide()
         if selected_item_ids is not None:
             from .coach_actions import MaskCapacityError, compose_action_subset, extract_action_items
 
@@ -5269,7 +5825,15 @@ class MainWindow(QMainWindow):
                 self._network_active is not None or self._reviewing or self._exporting):
             return
         if self.api_budget.blocked_reason:
-            self.coach_text.setPlainText(self.api_budget.blocked_reason, kind="error")
+            self.coach_text.show_diagnostic_notice(
+                **build_budget_shortfall_notice(
+                    self.api_budget.blocked_reason,
+                    cancelled=False,
+                    is_local=False,
+                    is_text_probe=True,
+                )
+            )
+            self._update_coach_status()
             return
         settings = self.api_settings
         effective_cfg = (replace(settings.config, max_output_tokens=8192)
@@ -5298,8 +5862,20 @@ class MainWindow(QMainWindow):
             key = resolve_api_key(settings, self.credentials)
             ApiCoach(effective_cfg, key)  # Validate credentials before reserving an attempt.
             ticket = self.api_budget.reserve()
+        except BudgetExceeded as error:
+            self.coach_text.show_diagnostic_notice(
+                **build_budget_shortfall_notice(
+                    str(error),
+                    cancelled=False,
+                    is_local=False,
+                    is_text_probe=True,
+                )
+            )
+            self._update_coach_status()
+            return
         except (ApiError, ValueError, RuntimeError) as error:
             self.coach_text.setPlainText(str(error), kind="error")
+            self._update_coach_status()
             return
         cancel, progress = threading.Event(), TransportProgress()
         worker = Worker(lambda: run_text_probe(effective_cfg, key, cancel, progress=progress))
@@ -5357,8 +5933,9 @@ class MainWindow(QMainWindow):
 
     def _confirm_budget_shortfall(self, budget: SessionBudget, requested_turns: int, reason: str) -> int | None:
         """Explicitly notify the user when remaining session budget cannot cover requested_turns (never silently downgrade)."""
-        from .i18n import tr
+        from .i18n import get_language, tr
 
+        localized_reason = localize_budget_reason(reason, zh=get_language() == "zh")
         affordable = 0
         for candidate in range(requested_turns - 1, 0, -1):
             if budget.can_authorize_turns(candidate) is None:
@@ -5369,17 +5946,17 @@ class MainWindow(QMainWindow):
         box.setWindowTitle(tr("Session budget insufficient for turn limit", "当前会话预算不足"))
         if affordable >= 1:
             detail = tr(
-                f"{reason}\n\n"
+                f"{localized_reason}\n\n"
                 f"PhotoCoach will not silently downgrade your {requested_turns}-turn verification budget. "
                 f"You can run explicitly with up to {affordable} turn(s), raise your session budget, or cancel.",
-                f"{reason}\n\n"
+                f"{localized_reason}\n\n"
                 f"PhotoCoach 不会静默降级你请求的 {requested_turns} 轮验证上限。"
                 f"你可以明确选择以剩余 {affordable} 轮运行、先提高会话预算，或取消本次请求。",
             )
         else:
             detail = tr(
-                f"{reason}\n\nRaise your session budget in AI settings or cancel.",
-                f"{reason}\n\n请在 AI 设置中提高当前会话预算，或取消本次请求。",
+                f"{localized_reason}\n\nRaise your session budget in AI settings or cancel.",
+                f"{localized_reason}\n\n请在 AI 设置中提高当前会话预算，或取消本次请求。",
             )
         box.setText(detail)
         use_affordable_btn = None
@@ -5396,7 +5973,7 @@ class MainWindow(QMainWindow):
         if use_affordable_btn is not None and clicked is use_affordable_btn:
             return affordable
         if clicked is adjust_btn:
-            QTimer.singleShot(0, self.configure_api)
+            QTimer.singleShot(0, self._open_coach_budget_settings)
         return None
 
     def _save_agent_preferences(self, prefs: dict[str, object]) -> None:
@@ -5413,8 +5990,17 @@ class MainWindow(QMainWindow):
                 job.coach_token != self._coach_generation or not self.store.accepts(job.snapshot)):
             return
         budget = self._coach_budget()
+        is_local_proto = bool(self.api_settings and self.api_settings.config.protocol == "ollama")
         if budget.blocked_reason:
-            self.coach_text.setPlainText(budget.blocked_reason, kind="error")
+            self.coach_text.show_diagnostic_notice(
+                **build_budget_shortfall_notice(
+                    budget.blocked_reason,
+                    cancelled=False,
+                    is_local=is_local_proto,
+                    show_diagnostics_link=bool(self.trace_store.load_recent(limit=1)),
+                )
+            )
+            self._update_coach_status()
             return
         settings = self.api_settings
         if settings.config.protocol == "ollama":
@@ -5435,6 +6021,33 @@ class MainWindow(QMainWindow):
             )
         else:
             effective_cfg = settings.config
+        # Snapshot the text sources before review, so a later dispatch uses the same edit history.
+        scene_tag = classify_scene_tag(getattr(request, "current_preview", None))
+        style_snippet = self.style_memory.prompt_snippet(scene_tag=scene_tag)
+        style_prof = self.style_memory.style_profile(scene_tag=scene_tag) if self.style_memory.enabled else None
+        active_style_profile = (
+            style_prof
+            if (style_prof and style_prof.get("sample_count", 0) >= 2 and style_prof.get("axes"))
+            else None
+        )
+        working_snippet = self.agent_memory.prompt_snippet()
+        traj_digest = self.agent_memory.trajectory_digest(
+            job.snapshot.values,
+            events=self.store.project_events(),
+            photo_id=job.snapshot.photo_id,
+            session_id=job.snapshot.session_id,
+        )
+        active_traj_digest = (
+            traj_digest
+            if (traj_digest["snapshots_analyzed"] >= 2 or traj_digest["risk_level"] != "low" or traj_digest["undo_count"] > 0)
+            else None
+        )
+        agent_context_options = {
+            "playbook": self.playbook,
+            "working_memory_snippet": working_snippet,
+            "style_memory_snippet": style_snippet,
+            "trajectory_digest": active_traj_digest,
+        }
         skip_session = False
         turn_policy = str(self._agent_preferences.get("turn_policy") or "auto")
         max_turns = auto_turn_limit_for_protocol(effective_cfg.protocol)
@@ -5453,7 +6066,8 @@ class MainWindow(QMainWindow):
             else:
                 try:
                     dialog = SendReviewDialog(
-                        self, request, effective_cfg, budget, agent_preferences=self._agent_preferences
+                        self, request, effective_cfg, budget, agent_preferences=self._agent_preferences,
+                        agent_context_builder=partial(agent_request_context, request, **agent_context_options),
                     )
                 except TypeError:
                     dialog = SendReviewDialog(self, request, effective_cfg, budget)
@@ -5493,10 +6107,15 @@ class MainWindow(QMainWindow):
             if shortfall is not None:
                 chosen = self._confirm_budget_shortfall(budget, max_turns, shortfall)
                 if chosen is None:
-                    self.coach_text.setPlainText(
-                        f"{shortfall} Request cancelled; no API attempt was made.",
-                        kind="cancelled",
+                    self.coach_text.show_diagnostic_notice(
+                        **build_budget_shortfall_notice(
+                            shortfall,
+                            cancelled=True,
+                            is_local=effective_cfg.protocol == "ollama",
+                            show_diagnostics_link=bool(self.trace_store.load_recent(limit=1)),
+                        )
                     )
+                    self._update_coach_status()
                     return
                 max_turns = chosen
                 turn_policy = "custom"
@@ -5515,8 +6134,20 @@ class MainWindow(QMainWindow):
             if effective_cfg.protocol == "ollama" and self._local_dialog and self._local_dialog.busy:
                 raise ApiError("busy")
             ticket = budget.reserve()
+        except BudgetExceeded as error:
+            self.coach_text.show_diagnostic_notice(
+                **build_budget_shortfall_notice(
+                    str(error),
+                    cancelled=False,
+                    is_local=effective_cfg.protocol == "ollama",
+                    show_diagnostics_link=bool(self.trace_store.load_recent(limit=1)),
+                )
+            )
+            self._update_coach_status()
+            return
         except (ApiError, ValueError, RuntimeError) as error:
             self.coach_text.setPlainText(str(error), kind="error")
+            self._update_coach_status()
             return
         cancel = threading.Event()
         use_agent_loop = (max_turns > 1 and getattr(adapter, "supports_tools", False) and hasattr(adapter, "step"))
@@ -5533,25 +6164,6 @@ class MainWindow(QMainWindow):
             progress.advance("local_preparing")
         job.coach_request = request
         local_config = self.local_config
-        style_snippet = self.style_memory.prompt_snippet()
-        style_prof = self.style_memory.style_profile() if self.style_memory.enabled else None
-        active_style_profile = (
-            style_prof
-            if (style_prof and style_prof.get("sample_count", 0) >= 2 and style_prof.get("axes"))
-            else None
-        )
-        working_snippet = self.agent_memory.prompt_snippet()
-        traj_digest = self.agent_memory.trajectory_digest(
-            job.snapshot.values,
-            events=self.store.project_events(),
-            photo_id=job.snapshot.photo_id,
-            session_id=job.snapshot.session_id,
-        )
-        active_traj_digest = (
-            traj_digest
-            if (traj_digest["snapshots_analyzed"] >= 2 or traj_digest["risk_level"] != "low" or traj_digest["undo_count"] > 0)
-            else None
-        )
         user_presets_snap = tuple(self._presets)
         snapshots_snap = tuple(self.store.snapshots)
 
@@ -5563,10 +6175,7 @@ class MainWindow(QMainWindow):
                 build_default_tool_registry(),
                 run_budget=run_budget,
                 session_budget=budget,
-                playbook=self.playbook,
-                style_memory_snippet=style_snippet,
-                working_memory_snippet=working_snippet,
-                trajectory_digest=active_traj_digest,
+                **agent_context_options,
                 style_profile=active_style_profile,
                 compactor=compact_conversation,
             )
@@ -5621,7 +6230,7 @@ class MainWindow(QMainWindow):
         worker.signals.done.connect(self._network_done)
         self._network_active = (worker, job, cancel, ticket)
         self._network_budget = budget
-        self._network_progress = (progress, settings.config.timeout_seconds)
+        self._network_progress = (progress, effective_cfg.timeout_seconds)
         self._update_network_progress()
         self._network_timer.start()
         self._update_coach_status()
@@ -5636,10 +6245,14 @@ class MainWindow(QMainWindow):
                 (job.kind != "text_probe" and not self.store.accepts(job.snapshot))):
             return
         progress, limit = self._network_progress
+        limit = round(progress.attempt_timeout or limit, 1)
         stage, elapsed = progress.snapshot()
-        context = "Text-only test · No photo or edit data" if job.kind == "text_probe" else f"State v{job.snapshot.revision}"
-        from .i18n import tr
-        zh = tr("en", "zh") == "zh"
+        from .i18n import AGENT_FINALIZING, AGENT_REASONING, get_language, tr
+        zh = get_language() == "zh"
+        context = (tr("Text-only test · No photo or edit data", "纯文本测试 · 不含照片或编辑数据")
+                   if job.kind == "text_probe" else tr("State", "状态") + f" v{job.snapshot.revision}")
+        connection_hint = (transport_stage_label(stage, zh=zh) + " · " +
+                           tr(f"{limit:g}s total connection limit", f"连接总限时 {limit:g}s") + " · " + context)
         caption = tr("Text-only test", "纯文本测试") if job.kind == "text_probe" else tr("Analyzing selected previews", "正在分析所选预览")
         local = bool(self.api_settings and self.api_settings.config.protocol == "ollama" and job.kind != "text_probe")
         if local:
@@ -5647,33 +6260,36 @@ class MainWindow(QMainWindow):
                        tr("Loading local model / analyzing photo…", "正在加载本地模型或分析照片…"))
         loading_notice = tr("First use may take longer while the model loads into memory. You can cancel.",
                             "首次使用可能需要较长时间将模型加载到内存或显存，请稍候；也可取消。")
+        hint = loading_notice if local else connection_hint
+        timer = f" · {elapsed:.1f} / {limit:g}s"
         if job.kind == "text_probe":
-            self.coach_text.setPlainText(caption + f" · {elapsed:.1f} / {limit:g}s")
+            self.coach_text.setPlainText(caption + timer)
         elif isinstance(progress, AgentProgress):
             turn, max_turns, step_label, active_detail, spans = progress.live_trace_snapshot()
-            if max_turns > 1 and turn > 0:
-                caption += (f" · 第 {turn}/{max_turns} 轮" if zh else f" · Turn {turn}/{max_turns}")
             active_step, stage_hint = format_live_agent_step(
                 turn, max_turns, step_label, active_detail, stage, zh=zh,
             )
+            # Between transfers, the previous socket's stage and clock are obsolete.
+            if step_label and step_label not in (AGENT_REASONING, AGENT_FINALIZING) and step_label not in TRANSPORT_STAGES:
+                timer = ""
+                hint = active_step
             self.coach_text.show_live_progress(
-                caption + f" · {elapsed:.1f} / {limit:g}s",
+                caption + timer,
                 spans=spans,
                 active_step=active_step,
                 stage_hint=stage_hint,
-                notice=loading_notice if local else "",
+                notice=loading_notice if local and timer else "",
                 zh=zh,
             )
         else:
             _, stage_hint = format_live_agent_step(0, 1, "", "", stage, zh=zh)
             self.coach_text.show_live_progress(
-                caption + f" · {elapsed:.1f} / {limit:g}s",
+                caption + timer,
                 active_step=stage_hint + ("…" if stage_hint and not stage_hint.endswith("…") else ""),
                 notice=loading_notice if local else "",
                 zh=zh,
             )
-        self.coach_hint.setText(loading_notice if local else
-                                f"{TRANSPORT_STAGES[stage].capitalize()} · {limit:g}s total connection limit · {context}")
+        self.coach_hint.setText(hint)
         self._sync_coach_presentation()
 
     def _record_coach_advice(self, feedback: CoachFeedback, values: EditValues | None, *, spans=()) -> None:
@@ -5786,29 +6402,24 @@ class MainWindow(QMainWindow):
                         self.coach_catalog_status.setText('Photo reply received; local verification record could not be saved.')
             else:
                 # Never display arbitrary provider/transport exception bodies.
-                if isinstance(error, ApiError):
-                    if self.api_settings and self.api_settings.config.protocol == "ollama":
-                        message = "Local analysis failed. Open Local AI to check the engine, model verification and request limit. " + str(error)
-                    elif error.code == "authentication":
-                        message = "Authentication failed. Check your API key and permissions in Connection settings."
-                    elif error.code == "rate_limit":
-                        message = "Rate limit reached. Please wait a moment before sending another request."
-                    elif error.code == "timeout":
-                        if error.transport_stage:
-                            message = str(error)
-                        else:
-                            limit = f" ({error.timeout_seconds:g}s)" if error.timeout_seconds is not None else ""
-                            message = f"Request timed out{limit}. Check your internet connection or increase timeout in Connection settings."
-                    elif error.http_status == 503 or error.code == "unavailable":
-                        status = f"HTTP {error.http_status}: " if error.http_status else ""
-                        message = f"{status}Provider service is temporarily unavailable. Your connection settings are unchanged. Try again later."
-                    else:
-                        message = str(error)
-                else:
-                    message = "Analysis failed or returned invalid feedback. No retry was made."
-                if job.kind == "text_probe":
-                    message = "Text-only test failed. " + message + " No photo or edit data was sent."
-                self.coach_text.setPlainText(message + "\nEditing remains available.", kind="error")
+                proto = self.api_settings.config.protocol if self.api_settings else ""
+                model = self.api_settings.config.model if self.api_settings else ""
+                lits = forbidden_trace_literals(job.snapshot, job.coach_request)
+                notice = build_single_photo_error_notice(
+                    error,
+                    protocol=proto,
+                    is_text_probe=job.kind == "text_probe",
+                    forbidden_literals=lits,
+                )
+                if not (success and error is None):
+                    self._record_aborted_trace(
+                        job,
+                        error,
+                        protocol=proto,
+                        model=model,
+                        safe_reason=notice["detail_en"],
+                    )
+                self.coach_text.show_diagnostic_notice(**notice)
         self._update_coach_status()
         if self._closing:
             QTimer.singleShot(0, self.close)
@@ -5962,23 +6573,33 @@ class MainWindow(QMainWindow):
             return self.engine.check_coach_trial(state, request, self.coach.analyze(request))
         self._queue(Job("coach", self._generation, analyze_current, state, token, automatic=automatic))
 
-    def _batch_connection_summary(self) -> tuple[bool, bool, str, str]:
+    def _batch_connection_summary(self) -> tuple[bool, bool, str, str, bool]:
         settings = self.api_settings
         if settings is None:
-            return False, False, "ollama", ""
+            return False, False, "ollama", "", True
         cfg = settings.config
         if cfg.protocol == "ollama":
+            from .ollama_client import model_supports_tools
+
             model = self.local_config.model
             host = urlsplit(self.local_config.endpoint).hostname or "127.0.0.1"
-            return True, False, "ollama", f"{model} · {host}"
+            supports_tools = bool(getattr(self.local_config, "supports_tools", True)) and model_supports_tools(
+                model, port=self.local_config.port
+            )
+            return True, False, "ollama", f"{model} · {host}", supports_tools
         host = urlsplit(cfg.endpoint).hostname or cfg.protocol
-        return True, True, cfg.protocol, f"{cfg.model} · {host}"
+        return True, True, cfg.protocol, f"{cfg.model} · {host}", True
+
+    def _build_batch_runtime_preparer(self, api_cfg: ApiConfig):
+        return self._local_ai.build_batch_preparer(api_cfg)
 
     def _build_batch_adapter(self) -> tuple[ApiCoach, Any]:
         settings = self.api_settings
         if settings is None:
             raise ValueError("Configure an AI Coach connection first.")
         if settings.config.protocol == "ollama":
+            if self._local_ai.is_dialog_busy():
+                raise ApiError("busy")
             local_out = 0 if settings.config.max_output_tokens in (0, 4096, 8192) else settings.config.max_output_tokens
             effective_cfg = replace(
                 settings.config,
@@ -6004,10 +6625,10 @@ class MainWindow(QMainWindow):
         return ApiCoach(effective_cfg, key), effective_cfg
 
     def _open_batch_review_target(self, target: Path) -> None:
-        if self._closing or self._exporting:
+        if self._closing or self._exporting or not self.open_button.isEnabled():
             return
         path = Path(target)
-        if not path.is_file():
+        if not path.is_file() or not self._allow_discard():
             return
         if path.suffix.lower() == ".photocoach":
             self.open_project(path)
@@ -6023,23 +6644,34 @@ class MainWindow(QMainWindow):
         from .i18n import get_language
 
         style_prof = self.style_memory.style_profile() if self.style_memory.enabled else None
+        scene_snap = self.style_memory.scene_snapshot() if self.style_memory.enabled else None
         if self._batch_dialog is None:
             self._batch_dialog = BatchRetouchDialog(
                 self,
                 adapter_factory=self._build_batch_adapter,
                 connection_summary_provider=self._batch_connection_summary,
+                runtime_preparer_factory=self._build_batch_runtime_preparer,
+                inference_lock=self.local_runtime.inference_lock,
                 user_presets=self._presets,
                 playbook=self.playbook,
                 style_memory_snippet=self.style_memory.prompt_snippet(),
                 style_profile=style_prof,
+                scene_style_snapshot=scene_snap,
                 initial_export_options=self._last_export_options,
                 initial_export_format=self._last_export_format,
                 agent_preferences=self._agent_preferences,
                 lang=get_language(),
             )
             self._batch_dialog.openReviewRequested.connect(self._open_batch_review_target)
+            self._batch_dialog.configure_button.clicked.connect(self._show_coach_selection)
+            self._batch_dialog.configure_button.show()
         else:
-            self._batch_dialog.set_style_memory(self.style_memory.prompt_snippet(), style_prof)
+            self._batch_dialog.set_user_presets(self._presets)
+            self._batch_dialog.set_style_memory(
+                self.style_memory.prompt_snippet(),
+                style_prof,
+                scene_style_snapshot=scene_snap,
+            )
             self._batch_dialog.set_language(get_language())
             self._batch_dialog.refresh_connection_status()
         self._batch_dialog.show()
@@ -6095,7 +6727,7 @@ class MainWindow(QMainWindow):
             self._pending = None
             self._pending_backdrop = None
             self._pending_compare = None
-            self._cancel_trial_subset_preview()
+            self._cancel_trial_previews()
             self._render_timer.stop()
             self._set_controls(False)
             self.open_button.setEnabled(False)
@@ -6105,7 +6737,7 @@ class MainWindow(QMainWindow):
         else:
             self._closing = True
             self._render_timer.stop()
-            self.local_runtime.stop()
+            self._local_ai.stop()
             super().closeEvent(event)
 
 

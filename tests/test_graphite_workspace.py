@@ -146,12 +146,11 @@ def test_darkroom_ui_polish_compare_group_save_model_and_empty_drop_target(tmp_p
         assert view.workspace_splitter.orientation() == Qt.Orientation.Horizontal
         assert view.coach_panel.isHidden()
 
-        # 5. Prominent empty-state Open / drop target with supported formats & read-only note
-        assert view.preview.empty_drop_card.isVisible()
-        badge_texts = [b.text() for b in view.preview.empty_format_badges]
-        assert "Sony .ARW" in badge_texts and "Nikon .NEF" in badge_texts and ".photocoach" in badge_texts
-        assert "read-only" in view.preview.empty_readonly_label.text().lower()
-        assert view.histogram.isVisible()
+        # The launcher uses the whole window. Editor controls stay out of the focus chain.
+        assert view.home.isVisible() and not view.histogram.isVisible()
+        assert "Sony .ARW" in view.home.formats.text() and "Nikon .NEF" in view.home.formats.text()
+        assert view.home.project.detail.text() == ".photocoach"
+        assert "read-only" in view.home.readonly.text().lower()
 
         # Drop a supported RAW, a project, and an unsupported file
         raw_file = tmp_path / "sample.ARW"
@@ -165,7 +164,7 @@ def test_darkroom_ui_polish_compare_group_save_model_and_empty_drop_target(tmp_p
             mime = QMimeData()
             mime.setUrls([QUrl.fromLocalFile(str(file_path))])
             evt = QDropEvent(QPointF(200, 200), Qt.DropAction.CopyAction, mime, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
-            view.preview.dropEvent(evt)
+            view.dropEvent(evt)
 
         _drop(raw_file)
         assert opened_raw == [raw_file]
@@ -174,12 +173,12 @@ def test_darkroom_ui_polish_compare_group_save_model_and_empty_drop_target(tmp_p
         _drop(bad_file)
         assert "Unsupported file" in view.status.text()
 
-        # Activating a photo hides empty hero; dirty edit reveals visible Unsaved pill & title marker
+        # Activating a photo opens the editor. A dirty edit reveals the Unsaved pill and title marker.
         view.store.activate(raw_file, "photo-polish")
         view._set_controls(True)
         view.preview.configure_photo((800, 600))
         app.processEvents()
-        assert view.preview.empty_drop_card.isHidden()
+        assert view.home.isHidden() and view.histogram.isVisible()
         view.change_exposure(40)
         view._finish_gesture()
         app.processEvents()
@@ -201,8 +200,8 @@ def test_darkroom_ui_polish_compare_group_save_model_and_empty_drop_target(tmp_p
         assert view.split_compare_button.text() == "分屏"
         assert view.split_compare_button.accessibleName() == "分屏对比"
         assert view.hold_before_button.text() == "按住"
-        assert "只读" in view.preview.empty_open_raw_button.toolTip()
-        assert "历史" in view.preview.empty_open_project_button.toolTip()
+        assert "只读" in view.home.open_raw.toolTip()
+        assert "历史" in view.home.project.toolTip()
 
         # Empty-state window title follows active language
         view.store.current = None
@@ -688,9 +687,11 @@ def test_shortcuts_help_dialog_panel_persistence_and_residual_bilingual_polish(
         window.help_button.click()
         app.processEvents()
         assert window.shortcuts_dialog.isVisible()
+        from photocoach.platform_support import native_shortcut_text
         en_labels = "\n".join(lbl.text() for lbl in window.shortcuts_dialog.findChildren(QLabel))
         for token in ("Hold \\", "Ctrl+Z", "Ctrl+Shift+Z", "Space + Drag", "Left / Right arrows", "Arrows / Ctrl+Arrows", "Ctrl+Enter", "Delete", "Esc", "Double-click slider"):
-            assert token in en_labels, token
+            expected_token = native_shortcut_text(token)
+            assert expected_token in en_labels, expected_token
         assert window.shortcuts_dialog.scroll.horizontalScrollBar().maximum() == 0
 
         for crop_btn in (window.composition_button, window.crop_open_button, window.crop_reset_button):
@@ -929,9 +930,9 @@ def test_tab_order_accessible_names_and_focus_rings(monkeypatch, tmp_path) -> No
         assert window.edit_scroll.focusPolicy() == Qt.FocusPolicy.NoFocus
         assert window.preview.focusPolicy() == Qt.FocusPolicy.StrongFocus
 
-        # Walk live focus chain from open_button and verify deterministic visual order.
+        # Walk the focus chain from Home in visual order.
         chain = []
-        cur = window.open_button
+        cur = window.home_button
         seen = set()
         while id(cur) not in seen and len(chain) < 300:
             seen.add(id(cur))
@@ -941,8 +942,10 @@ def test_tab_order_accessible_names_and_focus_rings(monkeypatch, tmp_path) -> No
 
         assert window.edit_scroll not in chain
         expected_prefixes = [
+            window.home_button,
             window.open_button,
             window.save_project_button,
+            window.batch_button,
             window.undo_button if window.undo_button.isEnabled() else None,
             window.redo_button if window.redo_button.isEnabled() else None,
             window.photo_info_button,
@@ -1060,9 +1063,13 @@ def test_tab_order_accessible_names_and_focus_rings(monkeypatch, tmp_path) -> No
         window.tabs.setCurrentIndex(0)
         app.processEvents()
 
-        # Real Tab key traversal from preview -> tabBar -> channel_clip_button -> base_rendering and coach_questions_button -> open_button.
+        # Traverse the visible canvas footer, then wrap from Coach to Home.
         window.preview.setFocus()
         app.processEvents()
+        QTest.keyClick(app.focusWidget(), Qt.Key.Key_Tab)
+        app.processEvents()
+        assert app.focusWidget() is window.focus_button
+        assert window.focus_button.accessibleName() == window.focus_button.text()
         QTest.keyClick(app.focusWidget(), Qt.Key.Key_Tab)
         app.processEvents()
         assert app.focusWidget() is window.tabs.tabBar()
@@ -1074,6 +1081,9 @@ def test_tab_order_accessible_names_and_focus_rings(monkeypatch, tmp_path) -> No
         assert app.focusWidget() is window.base_rendering
         window.coach_questions_button.setFocus()
         app.processEvents()
+        QTest.keyClick(app.focusWidget(), Qt.Key.Key_Tab)
+        app.processEvents()
+        assert app.focusWidget() is window.home_button
         QTest.keyClick(app.focusWidget(), Qt.Key.Key_Tab)
         app.processEvents()
         assert app.focusWidget() is window.open_button
@@ -1370,6 +1380,10 @@ def test_round41_offscreen_font_cache_and_style_isolation(monkeypatch, tmp_path)
         set_global_language("zh")
         window.resize(1280, 800)
         window.show()
+        assert not window.fit_button.isVisible()
+        window.store.activate(Path("synthetic.ARW"), "photo-font-test")
+        window._set_controls(True)
+        assert window.fit_button.isVisible()
         for _ in range(4):
             app.processEvents()
 
@@ -1407,3 +1421,65 @@ def test_round41_post_teardown_app_isolation_restored() -> None:
         assert get_language() == _R41_PRE_MUTATION_STATE["lang"]
         _R41_PRE_MUTATION_STATE.clear()
 
+
+def test_zh_home_avoids_orphan_wrap_and_keeps_single_row_editor_toolbar(tmp_path, monkeypatch) -> None:
+    from PySide6.QtGui import QTextLayout
+    from photocoach.theme import configure_appearance
+
+    def _wrapped_lines(label) -> list[str]:
+        width = max(1, label.contentsRect().width())
+        lines: list[str] = []
+        for para in label.text().split("\n"):
+            layout = QTextLayout(para, label.font())
+            layout.beginLayout()
+            while True:
+                line = layout.createLine()
+                if not line.isValid():
+                    break
+                line.setLineWidth(width)
+                lines.append(para[line.textStart():line.textStart() + line.textLength()])
+            layout.endLayout()
+        return lines
+
+    app = QApplication.instance() or QApplication([])
+    configure_appearance(app)
+    view = MainWindow(settings_store=SettingsStore(tmp_path / "unused-empty-wrap.json"))
+    try:
+        view.resize(1280, 800)
+        view.show()
+
+        # EN baseline check
+        view.set_language("en")
+        for _ in range(5):
+            app.processEvents()
+        assert view.home.isVisible()
+        assert "read-only" in view.home.readonly.text().lower()
+        assert not view.photo_toolbar.isVisible()
+
+        view.set_language("zh")
+        for width, height in ((1920, 1080), (1000, 700), (1280, 800)):
+            view.resize(width, height)
+            for _ in range(5):
+                app.processEvents()
+            assert view.home.rect().contains(view.home.panel.geometry())
+            assert _wrapped_lines(view.home.readonly) == ["原片只读，保存工程即可保留调整。"]
+            assert _wrapped_lines(view.home.subtitle) == ["可直接拖入 RAW 照片或工程文件。"]
+            assert view.home.open_raw.name.text() == "打开 RAW 照片"
+            assert view.home.scroll.verticalScrollBar().maximum() == 0
+        monkeypatch.setattr(view, "request_preview", lambda *a, **k: None)
+        monkeypatch.setattr(view, "request_detail", lambda *a, **k: None)
+        view.store.activate(Path("synthetic.ARW"), "photo-chinese-toolbar")
+        view._set_controls(True)
+        for _ in range(5):
+            app.processEvents()
+        assert view.photo_toolbar.isVisible() and not view.photo_toolbar.two_rows
+        view.coach_collapse.setChecked(False)
+        view.home_button.click()
+        app.processEvents()
+        assert view.home.resume.isVisible()
+        assert _wrapped_lines(view.home.readonly) == ["原片只读，保存工程即可保留调整。"]
+    finally:
+        view._close_approved = True
+        view.close()
+        view.deleteLater()
+        app.processEvents()

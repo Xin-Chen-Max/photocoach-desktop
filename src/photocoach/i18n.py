@@ -1,7 +1,68 @@
 """Bilingual (Chinese / English) UI localization and parameter label translation."""
 from __future__ import annotations
 
+import re
+
+from .platform_support import native_shortcut_text
+
 _CURRENT_LANG = "en"
+
+WB_HINTS = {
+    "choose": ("Choose Camera WB, or adjust Warmth and Tint then Apply.",
+               "选择相机白平衡，或调节色温、色调后点击“应用白平衡”。"),
+    "camera": ("Draft · Apply to restore camera white balance.",
+               "草稿 · 点击“应用白平衡”恢复相机白平衡。"),
+    "custom": ("Draft · Apply white balance to update the photo. Warmth and Tint are relative sensor adjustments.",
+               "草稿 · 点击“应用白平衡”更新画面。色温和色调反映相对增益。"),
+    "invalid": ("Draft out of range · Reduce Warmth or Tint toward zero before applying.",
+                "草稿超出增益范围 · 请将色温或色调往 0 调，再应用白平衡。"),
+    "sample": ("Sample applied · Undo to restore the previous balance. Check that the patch was neutral.",
+               "采样已应用 · 确认采样区为中性灰白，撤销可恢复上一次白平衡。"),
+    "applied": ("White balance applied · Warmth and Tint show relative changes. Click Apply after editing.",
+                "白平衡已应用 · 色温和色调为相对值。修改后请点击“应用白平衡”。"),
+}
+
+_BUDGET_REASON_EXACT_ZH: dict[str, str] = {
+    "Session request limit reached (failed and in-flight calls count).":
+        "当前会话请求次数已达上限（失败和进行中的请求均计入次数）。",
+    "Earlier session costs are unknown; a dollar cap cannot authorize another request.":
+        "本会话此前请求的费用未知，金额上限无法授权新的请求。",
+    "Session dollar allocation limit reached. Actual provider charges may differ.":
+        "当前会话金额预算上限已达（实际服务商计费可能不同）。",
+    "Run dollar allocation limit reached. Actual provider charges may differ.":
+        "本次运行已达金额预算上限（实际服务商计费可能不同）。",
+    "A run dollar limit requires a positive per-call reservation.":
+        "设置单次运行预算前，请先设置大于零的每次请求预留金额。",
+}
+_BUDGET_CALLS_SHORTFALL_RE = re.compile(
+    r"^Session request limit allows (\d+) more calls?, fewer than the selected (\d+) agent turns\.$"
+)
+_BUDGET_USD_SHORTFALL_RE = re.compile(
+    r"^Session dollar allocation limit cannot cover up to (\d+) agent turns\. Reduce max turns or raise the budget\.$"
+)
+
+
+def localize_budget_reason(reason: str, *, zh: bool) -> str:
+    """Translate known SessionBudget limit messages cleanly while keeping unknown text literal."""
+    cleaned = str(reason or "").strip()
+    if not zh or not cleaned:
+        return cleaned
+    exact = _BUDGET_REASON_EXACT_ZH.get(cleaned)
+    if exact is not None:
+        return exact
+    match_calls = _BUDGET_CALLS_SHORTFALL_RE.match(cleaned)
+    if match_calls is not None:
+        return (
+            f"当前会话剩余额度仅允许再发起 {match_calls.group(1)} 次请求，"
+            f"少于所选的 {match_calls.group(2)} 轮智能体上限。"
+        )
+    match_usd = _BUDGET_USD_SHORTFALL_RE.match(cleaned)
+    if match_usd is not None:
+        return (
+            f"当前会话金额预算上限不足以覆盖最多 {match_usd.group(1)} 轮智能体请求，"
+            "请减少轮数上限或提高预算。"
+        )
+    return cleaned
 
 PARAM_NAMES_ZH: dict[str, str] = {
     "Exposure": "曝光 Exposure",
@@ -80,11 +141,11 @@ SLIDER_TOOLTIPS_ZH: dict[str, str] = {
     "Whites": "共享 RGB 白点边界塑形（正提亮、负压暗，0 为中性）。双击滑块归零。",
     "Blacks": "共享 RGB 黑点边界塑形（正提亮、负压暗，0 为中性）。双击滑块归零。",
     "Contrast": "中灰轴 S 曲线对比度（-1.00 至 +1.00，0 为中性）。双击滑块归零。",
-    "Warmth": "草稿参数：需点击“应用”才会按新传感白平衡重解 RAW（正值偏红/暖，负值偏蓝/冷）。双击恢复相机默认。",
-    "Tint": "草稿参数：需点击“应用”才会按新传感白平衡重解 RAW（正值偏品红，负值偏绿）。双击恢复相机默认。",
+    "Warmth": "色温正值偏暖，负值偏冷。双击只将色温草稿归零。点击“应用白平衡”后生效。",
+    "Tint": "色调正值偏品红，负值偏绿。双击只将色调草稿归零。点击“应用白平衡”后生效。",
     "Vibrance": "优先提升低饱和色彩，保护已高饱和区域（无皮肤选区；0 为中性）。双击滑块归零。",
     "Saturation": "全局色彩饱和度乘数（0.00 灰度、1.00 中性、2.00 鲜艳）。双击恢复默认（1.00）。",
-    "Brush size": "画笔直径（占画面短边 0.5% 至 35%）。双击恢复默认（8%）。",
+    "Brush size": "下一笔的画笔半径，占画面短边的 0.5% 至 35%。双击恢复默认值 6%。",
     "Brush feather": "画笔边缘柔化羽化（0% 硬边，100% 中心渐隐）。双击恢复默认（50%）。",
     "Local gradient Exposure": "当前选中蒙版内的局部曝光偏移（-3.00 至 +3.00 EV）。双击滑块归零。",
     "Local gradient Highlights": "当前选中蒙版内的局部高光调节（-1.00 至 +1.00）。双击滑块归零。",
@@ -149,11 +210,48 @@ def tr(en_text: str, zh_text: str, lang: str | None = None) -> str:
     return zh_text if active == "zh" else en_text
 
 
+AGENT_REASONING = "Reasoning and selecting tools"
+AGENT_FINALIZING = "Finalizing structured guidance"
+AGENT_RETRY_WAIT = "Waiting to retry after a rate limit"
+_AGENT_STEPS = {
+    AGENT_REASONING: (AGENT_REASONING, "正在推理并选择工具"),
+    AGENT_FINALIZING: (AGENT_FINALIZING, "正在生成结构化修图建议"),
+    AGENT_RETRY_WAIT: (AGENT_RETRY_WAIT, "请求触发限流，正在等待重试"),
+    "Single-turn verified analysis": ("Single-turn verified analysis", "单轮分析与本地验证"),
+    "inspect_region_100pct": ("100% crop", "100% 局部查验"),
+    "inspect_raw_headroom": ("RAW headroom", "RAW 高光余量"),
+    "analyze_color_zones": ("color zones", "色彩分区"),
+    "inspect_region_diagnostics": ("region diagnostics", "局部区域诊断"),
+    "detect_scene_lighting_anchors": ("lighting anchors", "光源锚点"),
+    "build_lighting_rig": ("3D lighting rig", "3D 布光配方"),
+    "search_editing_playbook": ("playbook search", "知识库检索"),
+    "inspect_presets_and_snapshots": ("presets & snapshots", "预设与快照目录"),
+    "propose_and_preview_trial": ("sandbox trial", "沙盒试调"),
+}
+
+
+def agent_step_label(name: str, zh: bool) -> str:
+    pair = _AGENT_STEPS.get(name)
+    return pair[1 if zh else 0] if pair else str(name)
+
+
+def agent_retry_notice(lang: str | None = None) -> str:
+    return tr(
+        "From turn 2, each rate-limited turn may retry once.",
+        "从第 2 轮起，遇到限流时每轮最多重试 1 次。",
+        lang,
+    )
+
+
 def apply_workspace_language(window, lang: str) -> None:
     """Switch all MainWindow controls between English ('en') and Chinese ('zh')."""
     active = set_global_language(lang)
     zh = active == "zh"
 
+    if hasattr(window, "home"):
+        window.home.set_language(active)
+        window.home_button.setAccessibleName("PhotoCoach 首页" if zh else "PhotoCoach home")
+        window.home_button.setToolTip("返回首页并保留当前编辑" if zh else "Return home and keep this edit open")
     if hasattr(window, "lang_button"):
         window.lang_button.blockSignals(True)
         window.lang_button.setChecked(zh)
@@ -167,6 +265,8 @@ def apply_workspace_language(window, lang: str) -> None:
 
     # Top Toolbar
     window.open_button.setText("打开" if zh else "Open")
+    window.open_button.setAccessibleName("打开 RAW 照片" if zh else "Open RAW photo")
+    window.open_button.setToolTip("打开 RAW 照片或工程" if zh else "Open RAW photo or project")
     if hasattr(window, "open_raw_action"):
         window.open_raw_action.setText("打开 RAW 照片…" if zh else "Open RAW…")
     if hasattr(window, "open_project_button"):
@@ -185,13 +285,18 @@ def apply_workspace_language(window, lang: str) -> None:
         window._batch_dialog.set_language(lang)
     window.undo_button.setText("撤销" if zh else "Undo")
     window.redo_button.setText("重做" if zh else "Redo")
+    for button in (window.undo_button, window.redo_button):
+        button.setAccessibleName(button.text())
+        button.setToolTip(button.text())
     window.save_project_button.setText("保存工程" if zh else "Save project")
-    window.save_project_button.setToolTip(
+    window.save_project_button.setToolTip(native_shortcut_text(
         "将无损编辑参数、快照与审计历史保存为 .photocoach 工程文件（Ctrl+S）。原始照片保持只读。"
         if zh
         else "Save non-destructive edits, snapshots, and audit history to a .photocoach project file (Ctrl+S). Originals stay read-only."
-    )
+    ))
     window.photo_info_button.setText("信息" if zh else "Info")
+    window.photo_info_button.setAccessibleName("照片信息" if zh else "Photo information")
+    window.photo_info_button.setToolTip("尺寸与拍摄信息" if zh else "Dimensions and shooting information")
     window.export_button.setText("导出成片" if zh else "Export image")
     window.export_button.setToolTip(
         "渲染并导出最终 JPEG 或 16 位 TIFF 成片至新文件（原始照片保持只读）"
@@ -210,18 +315,11 @@ def apply_workspace_language(window, lang: str) -> None:
     if hasattr(window, "unsaved_label"):
         window.unsaved_label.setText("● 未保存" if zh else "● Unsaved")
         window.unsaved_label.setAccessibleName("存在未保存的工程修改" if zh else "Unsaved project changes")
-        window.unsaved_label.setToolTip(
+        window.unsaved_label.setToolTip(native_shortcut_text(
             "当前照片有未保存的工程修改，点击“保存工程”(Ctrl+S) 保存 .photocoach 工程文件。"
             if zh
             else "This photo has unsaved project changes. Click Save project (Ctrl+S) to save a .photocoach project file."
-        )
-    if hasattr(window, "coach_collapse"):
-        window.coach_collapse.setAccessibleName("切换右侧 AI 教练栏" if zh else "Toggle Coach side dock")
-        window.coach_collapse.setToolTip(
-            "展开或收起右侧 AI 教练停靠栏，不压缩照片高度。"
-            if zh
-            else "Open or hide the AI Coach right-side dock without shrinking photo height."
-        )
+        ))
     if hasattr(window, "coach_dock_close_button"):
         window.coach_dock_close_button.setText("收起" if zh else "Hide")
         window.coach_dock_close_button.setAccessibleName("收起右侧 AI 教练栏" if zh else "Hide Coach side dock")
@@ -258,8 +356,6 @@ def apply_workspace_language(window, lang: str) -> None:
         )
     if hasattr(window, "preview"):
         window.preview.setAccessibleName("照片画布" if zh else "Photo canvas")
-        if hasattr(window.preview, "set_language"):
-            window.preview.set_language(active)
     if hasattr(window, "loupe_label"):
         window.loupe_label.setAccessibleName("像素 RGB 与亮度读数" if zh else "Pixel RGB and luminance readout")
     if hasattr(window, "base_rendering"):
@@ -367,11 +463,12 @@ def apply_workspace_language(window, lang: str) -> None:
         else "Crop and straighten (rotate up to ±15°). Non-destructive; the original RAW is never modified."
     )
     if hasattr(window, "canvas_hint_label"):
-        window.canvas_hint_label.setText(
+        window._refresh_focus_button()
+        window.canvas_hint_label.setText(native_shortcut_text(
             "Ctrl + 滚轮：缩放 · 空格 + 拖动：平移 · 长按 \\：看原片 · 双击：适应 / 100%"
             if zh
             else "Ctrl + wheel: zoom · Space + drag: pan · Hold \\: peek Before · Double-click: Fit / 100%"
-        )
+        ))
 
     # Tabs & Sections
     window.tabs.setTabText(0, "调色编辑" if zh else "Edit")
@@ -419,23 +516,7 @@ def apply_workspace_language(window, lang: str) -> None:
         window.wb_mode.setItemText(0, "相机默认" if zh else "Camera")
         window.wb_mode.setItemText(1, "自定义 · 传感器 RGB 增益" if zh else "Custom · sensor RGB gains")
     if hasattr(window, "wb_hint"):
-        hint_pairs = (
-            ("Choose Camera WB, or adjust Warmth / Tint then Apply. No Kelvin calibration.",
-             "选择相机白平衡，或调节色温/色调后点击“应用白平衡”。无开尔文色温校准。"),
-            ("Camera WB draft · Apply to restore the camera balance.",
-             "相机白平衡草稿 · 点击“应用白平衡”即可恢复相机白平衡。"),
-            ("Draft · Apply to process RAW. Warmer (+) / cooler (−); magenta (+) / green (−). Relative balance, not Kelvin.",
-             "草稿 · 点击“应用白平衡”重解 RAW。色温正值偏暖/负值偏冷；色调正值偏品红/负值偏绿。仅为相对传感平衡，非开尔文色温。"),
-            ("Sample applied · One undo step. Assumes a neutral patch; compare with Camera WB if colors look wrong.",
-             "采样已应用 · 记为 1 步可撤销。假设采样区为中性灰白；若偏色可与相机白平衡对比。"),
-            ("Applied WB · Warmth / Tint are relative sensor balance, not Kelvin. Changes apply only on click.",
-             "已应用白平衡 · 色温/色调仅为相对传感平衡，非开尔文色温；仅在点击应用后生效。"),
-        )
-        cur_hint = window.wb_hint.text()
-        for en_h, zh_h in hint_pairs:
-            if cur_hint in (en_h, zh_h):
-                window.wb_hint.setText(zh_h if zh else en_h)
-                break
+        window.wb_hint.setText(tr(*WB_HINTS[window._wb_status], lang=active))
     window.advanced_wb.setText("高级 RGB 增益" if zh else "Advanced RGB gains")
     if hasattr(window, "gains") and hasattr(window, "wb_form"):
         gain_names = ("红通道 R", "绿通道 G", "蓝通道 B") if zh else ("Red R", "Green G", "Blue B")
@@ -537,6 +618,12 @@ def apply_workspace_language(window, lang: str) -> None:
     window.lens_editor.set_language(active)
 
     window.color_mixer.toggle.setText("混色器 Color Mixer" if zh else "Color Mixer")
+    window.color_mixer.toggle.setToolTip(
+        "调整整张照片中匹配所选色带的颜色。明度只影响该色带。" if zh
+        else "Adjusts matching colors across the whole photo. Lightness affects the selected HSL band."
+    )
+    from .color_mixer import COLOR_NAMES
+    window.color_mixer.band_names = tuple(f"{_GROUP_SUBJECT_ZH[color]} {color}" for color in COLOR_NAMES) if zh else COLOR_NAMES
     window.color_mixer.reset_color.setText("重置当前颜色" if zh else "Reset selected color")
     window.color_mixer.reset_all.setText("重置混色器" if zh else "Reset Color Mixer")
     window.color_mixer.set_values(window.color_mixer.values)
@@ -600,6 +687,7 @@ def apply_workspace_language(window, lang: str) -> None:
     window.edit_goal_action.setText("编辑目标" if zh else "Edit goal")
     window.coach_usage_action.setText("用量与诊断" if zh else "Usage and diagnostics")
     window.coach_selection.setWindowTitle("选择教练" if zh else "Choose coach")
+    window.coach_selection_heading.setText("AI 教练设置" if zh else "AI Coach settings")
     window.coach_selection.setAccessibleName(window.coach_selection.windowTitle())
     window.coach_details.setWindowTitle("教练用量与诊断" if zh else "Coach usage and diagnostics")
     window.coach_details.setAccessibleName(window.coach_details.windowTitle())
@@ -621,8 +709,10 @@ def apply_workspace_language(window, lang: str) -> None:
         window.local_ai_button.setAccessibleName("本地模型管理" if zh else "Local models")
     window.goal_form_label.setText("编辑目标" if zh else "Editing goal")
     window.goal.setPlaceholderText("希望这张照片表达什么？" if zh else "What would you like this photo to express?")
-    window.question.setPlaceholderText("描述问题，留空可评估当前照片。Ctrl+Enter 分析。" if zh else
-                                       "Ask about this photo, or leave blank for a review. Ctrl+Enter to analyze.")
+    window.question.setPlaceholderText(native_shortcut_text(
+        "输入问题，或留空点评照片。\nCtrl+Enter 分析" if zh else
+        "Ask or leave blank for a review.\nCtrl+Enter to analyze"
+    ))
     window.question._resize_lines()
     window.coach_questions_button.setText("常用问题" if zh else "Common questions")
     questions = (

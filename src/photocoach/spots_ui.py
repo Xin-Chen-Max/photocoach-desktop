@@ -10,7 +10,6 @@ from PySide6.QtGui import QColor, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
-    QComboBox,
     QHBoxLayout,
     QLabel,
     QPushButton,
@@ -18,7 +17,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .edit_controls import EditSlider
+from .edit_controls import EditComboBox, EditSlider
 from .gradients import source_point
 from .i18n import get_language, tr
 from .spots import (
@@ -60,7 +59,7 @@ class SpotEditor(QWidget):
 
         top_row = QHBoxLayout()
         top_row.setSpacing(6)
-        self.list = QComboBox()
+        self.list = EditComboBox()
         self.list.setAccessibleName("Selected spot")
         self.count_label = QLabel(f"0 / {MAX_SPOTS}")
         self.count_label.setProperty("secondary", True)
@@ -108,16 +107,18 @@ class SpotEditor(QWidget):
              "Blend strength of the selected spot (0% to 100%). Double-click to reset."),
         )
         for key, accessible_name, low, high, default_val, step, page, tip in specs:
-            label = ParameterLabel()
             slider = EditSlider(Qt.Orientation.Horizontal)
             slider.setAccessibleName(accessible_name)
             slider.setRange(low, high)
+            label = ParameterLabel(slider=slider, parameter=f"spots.{key}", default_tick=default_val,
+                                   decimals=1 if key == "radius" else 0, unit="%")
             slider.setSingleStep(step)
             slider.setPageStep(page)
             slider.setValue(default_val)
             slider.setToolTip(tip)
             slider.sliderPressed.connect(self._on_slider_pressed)
             slider.sliderReleased.connect(self._on_slider_released)
+            slider.dragCancelled.connect(self._restore_tool_defaults)
             slider.valueChanged.connect(lambda val, k=key: self._on_slider_changed(k, val))
             slider.doubleClicked.connect(lambda k=key: self._reset_slider(k))
             self.labels[key] = label
@@ -188,8 +189,13 @@ class SpotEditor(QWidget):
         self.selectionChanged.emit()
 
     def _on_slider_pressed(self) -> None:
+        self._tool_before_drag = self._tool_radius, self._tool_feather, self._tool_opacity
         if self.selected is not None:
             self.gestureStarted.emit()
+
+    def _restore_tool_defaults(self) -> None:
+        # The selected spot and the next spot can have different settings.
+        self._tool_radius, self._tool_feather, self._tool_opacity = self._tool_before_drag
 
     def _on_slider_released(self) -> None:
         if self.selected is not None:
@@ -297,6 +303,13 @@ class SpotEditor(QWidget):
 
     def _refresh_hint(self) -> None:
         if self._cap_warning:
+            return
+        current = self.selected
+        if current and not current.enabled:
+            self.hint.setText(tr("Enable this spot to see the repair.", "启用当前污点后可查看修复效果。"))
+            return
+        if current and not current.opacity:
+            self.hint.setText(tr("Raise Opacity to see the repair.", "调高不透明度后可查看修复效果。"))
             return
         if self.edit_on_photo.isChecked():
             if self.selected is not None:

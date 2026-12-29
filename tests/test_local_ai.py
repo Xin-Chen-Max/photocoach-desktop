@@ -1255,3 +1255,269 @@ def test_round37_ollama_context_budget_splits_and_image_scaling():
 
 
 
+
+
+def test_macos_ollama_discovery_download_hint_and_existing_service_suggestion(monkeypatch, tmp_path):
+    from photocoach import platform_support
+    from photocoach.local_ai_controller import LocalAIController
+
+    # 1. find_ollama checks macOS app bundle, Homebrew, and /usr/local paths when PATH misses.
+    app_bin = Path("/Applications/Ollama.app/Contents/Resources/ollama")
+    brew_bin = Path("/opt/homebrew/bin/ollama")
+    monkeypatch.setattr(runtime.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(runtime, "is_windows", lambda: False)
+    monkeypatch.setattr(runtime, "ollama_candidate_paths", lambda: (app_bin, brew_bin))
+    monkeypatch.setattr(Path, "is_file", lambda self: self == brew_bin)
+    monkeypatch.setattr(runtime.os, "access", lambda p, _m: Path(p) == brew_bin)
+    assert runtime.find_ollama() == str(brew_bin)
+
+    # 2. Missing engine error uses macOS download URL on darwin, and suggests Existing when 11434 answers.
+    monkeypatch.setattr(platform_support, "current_platform", lambda platform=None: platform or "darwin")
+    monkeypatch.setattr(runtime, "find_ollama", lambda: None)
+    monkeypatch.setattr(runtime, "probe_existing_ollama", lambda *a, **k: "")
+    engine = runtime.LocalRuntime(runtime.LocalSettingsStore(tmp_path / "local.json"))
+    cfg = runtime.LocalConfig(model_dir=str(tmp_path / "models"))
+    with pytest.raises(RuntimeError, match="ollama.com/download/mac"):
+        engine.start(cfg, threading.Event())
+
+    monkeypatch.setattr(runtime, "probe_existing_ollama", lambda *a, **k: "0.40.16")
+    with pytest.raises(RuntimeError, match="Existing local Ollama service"):
+        engine.start(cfg, threading.Event())
+
+    # 3. suggest_initial_service prefers Existing (11434) when running or Ollama.app is installed, unless saved/verified.
+    suggested_running = runtime.suggest_initial_service(
+        cfg, settings_saved=False, probe=lambda _p: "0.40.16", ollama_app_installed=lambda: False
+    )
+    assert suggested_running.service_mode == "existing" and suggested_running.port == 11434
+
+    suggested_app = runtime.suggest_initial_service(
+        cfg, settings_saved=False, probe=lambda _p: "", ollama_app_installed=lambda: True
+    )
+    assert suggested_app.service_mode == "existing" and suggested_app.port == 11434
+
+    assert runtime.suggest_initial_service(
+        cfg, settings_saved=True, probe=lambda _p: "0.40.16", ollama_app_installed=lambda: True
+    ).service_mode == "managed"
+    verified_cfg = replace(cfg, verified_digest="dig-verified")
+    assert runtime.suggest_initial_service(
+        verified_cfg, settings_saved=False, probe=lambda _p: "0.40.16", ollama_app_installed=lambda: True
+    ).service_mode == "managed"
+
+    # 4. LocalAIController.open_dialog defaults unsaved first run to Existing (11434).
+    from photocoach import local_ai_controller
+    from photocoach.app import MainWindow
+    monkeypatch.setattr(local_ai_controller, "probe_existing_ollama", lambda _p, timeout=0.15: "0.40.16")
+    app = QApplication.instance() or QApplication([])
+    w = MainWindow(settings_store=SettingsStore(tmp_path / "settings.json"), credentials=Vault())
+    try:
+        assert not w.local_runtime.store.path.exists()
+        w.open_local_models()
+        assert w._local_dialog is not None
+        assert w._local_dialog.config.service_mode == "existing"
+        assert w._local_dialog.config.port == 11434
+        assert w._local_dialog.service_mode.currentData() == "existing"
+        assert w._local_dialog.port.value() == 11434
+        w._local_dialog.reject()
+    finally:
+        w._close_approved = True
+        w.close()
+        app.processEvents()
+
+
+def test_posix_flock_process_group_termination_orphan_reap_and_atexit(monkeypatch, tmp_path):
+    import signal
+    import subprocess
+    import sys
+    import types
+
+    # 1. _lock_exclusive uses fcntl.flock(LOCK_EX | LOCK_NB) on POSIX.
+    engine = runtime.LocalRuntime(runtime.LocalSettingsStore(tmp_path / "local.json"))
+    cfg = runtime.LocalConfig(model_dir=str(tmp_path / "models"))
+    flock_calls = []
+    fake_fcntl = types.SimpleNamespace(
+        LOCK_EX=2,
+        LOCK_NB=4,
+        flock=lambda fd, flags: flock_calls.append((fd, flags)),
+    )
+    lock_path = tmp_path / "test.lock"
+    with monkeypatch.context() as m:
+        m.setattr(runtime.os, "name", "posix")
+        m.setitem(sys.modules, "fcntl", fake_fcntl)
+        with lock_path.open("a+b") as lock_file:
+            runtime._lock_exclusive(lock_file)
+            assert flock_calls == [(lock_file.fileno(), 6)]
+
+    # Contended lock raises BlockingIOError -> LocalRuntime.start reports safe conflict error.
+    def _busy_lock(_lock_file):
+        raise BlockingIOError("busy")
+
+    monkeypatch.setattr(runtime, "_lock_exclusive", _busy_lock)
+    monkeypatch.setattr(runtime, "find_ollama", lambda: str(Path(__file__)))
+    with pytest.raises(RuntimeError, match="already in use"):
+        engine.start(cfg, threading.Event())
+
+    # 2. _terminate_process_group sends SIGTERM and escalates to SIGKILL on TimeoutExpired.
+    sent = []
+
+    class FakeProc:
+        def __init__(self, timeout_once=False):
+            self.pid = 4242
+            self.timeout_once = timeout_once
+            self.waits = 0
+
+        def poll(self):
+            return None
+
+        def wait(self, timeout=None):
+            self.waits += 1
+            if self.timeout_once and self.waits == 1:
+                raise subprocess.TimeoutExpired("ollama", timeout)
+            return 0
+
+    sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
+    runtime._terminate_process_group(FakeProc(timeout_once=False), killpg=lambda pgid, sig: sent.append((pgid, sig)))
+    assert sent == [(4242, signal.SIGTERM)]
+
+    sent.clear()
+    runtime._terminate_process_group(FakeProc(timeout_once=True), killpg=lambda pgid, sig: sent.append((pgid, sig)))
+    assert sent == [(4242, signal.SIGTERM), (4242, sigkill)]
+
+    # 3. _reap_orphaned_engine only signals ollama leaders and always cleans up pid file.
+    pid_file = tmp_path / "local-ai.pid"
+    pid_file.write_text("5151", encoding="ascii")
+    reaped_calls = []
+    with monkeypatch.context() as m:
+        m.setattr(runtime.os, "name", "posix")
+        assert runtime._reap_orphaned_engine(
+            pid_file,
+            command_name=lambda _pid: "/usr/local/bin/python3",
+            killpg=lambda pgid, sig: reaped_calls.append((pgid, sig)),
+        ) is False
+        assert reaped_calls == [] and not pid_file.exists()
+
+        pid_file.write_text("6161", encoding="ascii")
+        assert runtime._reap_orphaned_engine(
+            pid_file,
+            command_name=lambda _pid: "/Applications/Ollama.app/Contents/Resources/ollama",
+            killpg=lambda pgid, sig: reaped_calls.append((pgid, sig)),
+        ) is True
+        assert reaped_calls == [(6161, signal.SIGTERM)] and not pid_file.exists()
+
+    # 4. POSIX spawn sets start_new_session=True so _stop() can signal the process group.
+    popen_kwargs = {}
+
+    class _ImmediateExitProc:
+        pid = 7171
+
+        def __init__(self, _cmd, **kwargs):
+            popen_kwargs.update(kwargs)
+
+        def poll(self):
+            return 0
+
+        def wait(self, timeout=None):
+            return 0
+
+    class _UnusedSocket:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def bind(self, *args):
+            return None
+
+    posix_cfg = replace(cfg)
+    with monkeypatch.context() as m:
+        m.setattr(runtime, "_lock_exclusive", lambda _f: None)
+        m.setattr(runtime, "_reap_orphaned_engine", lambda _p: False)
+        m.setattr(runtime, "_terminate_process_group", lambda _p: None)
+        m.setattr(runtime.socket, "socket", _UnusedSocket)
+        m.setattr(runtime.subprocess, "Popen", _ImmediateExitProc)
+        m.setattr(runtime, "find_ollama", lambda: str(Path(__file__)))
+        m.setattr(runtime.Path, "is_absolute", lambda _self: True)
+        m.setattr(runtime.os, "name", "posix")
+        with pytest.raises(RuntimeError, match="could not start"):
+            engine.start(posix_cfg, threading.Event())
+    assert popen_kwargs.get("start_new_session") is True
+
+    # 5. _atexit_stop stops runtime via weakref without pinning.
+    import weakref
+    stopped = []
+
+    class _FakeRuntime:
+        def stop(self):
+            stopped.append("stopped")
+
+    fake_rt = _FakeRuntime()
+    runtime._atexit_stop(weakref.ref(fake_rt))
+    assert stopped == ["stopped"]
+
+
+def test_apple_silicon_hardware_detection_and_unified_memory_dialog_copy(monkeypatch, tmp_path):
+    from photocoach import platform_support
+    from photocoach.local_models_ui import LocalModelsDialog
+
+    # 1. Unified memory GPU budget ratios & wired limit override.
+    assert runtime.apple_gpu_budget_bytes(24 * 1024**3) == int(24 * 1024**3 * (2 / 3))
+    assert runtime.apple_gpu_budget_bytes(64 * 1024**3) == int(64 * 1024**3 * 0.75)
+    assert runtime.apple_gpu_budget_bytes(24 * 1024**3, wired_limit_mb=18432) == 18 * 1024**3
+
+    # 2. _probe_apple_silicon parses Apple M4 Pro with 24 GB unified memory.
+    sysctls = {
+        "machdep.cpu.brand_string": "Apple M4 Pro",
+        "hw.optional.arm64": "1",
+        "hw.memsize": str(24 * 1024**3),
+        "iogpu.wired_limit_mb": "0",
+    }
+    ram, budget, chip = runtime._probe_apple_silicon(run=lambda k: sysctls.get(k, ""))
+    assert ram == 24 * 1024**3 and budget == 16 * 1024**3 and chip == "Apple M4 Pro"
+
+    monkeypatch.setattr(runtime, "is_macos", lambda: True)
+    monkeypatch.setattr(runtime, "_probe_apple_silicon", lambda: (ram, budget, chip))
+    monkeypatch.setattr(runtime, "_probe_free_disk_bytes", lambda _d: 200 * 10**9)
+    hw = runtime.detect_local_hardware(tmp_path)
+    assert hw.unified_memory is True
+    assert hw.gpu_name == "Apple M4 Pro"
+    assert hw.vram_bytes == 16 * 1024**3
+    rec = runtime.recommend_best_model(hw)
+    assert rec == "gemma4:12b"
+
+    # 3. Dialog displays unified memory wording and "this Mac" (never "for this PC") on macOS.
+    monkeypatch.setattr(platform_support, "current_platform", lambda platform=None: platform or "darwin")
+    app = QApplication.instance() or QApplication([])
+    engine = runtime.LocalRuntime(runtime.LocalSettingsStore(tmp_path / "local.json"))
+    dlg = LocalModelsDialog(None, engine, runtime.LocalConfig(model_dir=str(tmp_path)), hardware=hw)
+    try:
+        assert "Unified memory GPU budget: 16.0 GB (Apple M4 Pro)" in dlg.hardware_label.text()
+        assert "this Mac" in dlg.hardware_label.text()
+        assert "for this PC" not in dlg.hardware_label.text()
+        assert "this Mac" in dlg.note_label.text()
+        assert "this PC" not in dlg.note_label.text()
+        # Verify col-4 fits full "Agent v2 tools" text without truncation and all buttons fit inside rect.
+        dlg.resize(840, 660)
+        dlg.show()
+        app.processEvents()
+        assert dlg.model_table.columnWidth(4) >= dlg.model_table.sizeHintForColumn(4)
+        for btn in (
+            dlg.detect, dlg.download, dlg.verify, dlg.delete_button,
+            dlg.use, dlg.cancel_button, dlg.stop,
+            dlg.install, dlg.choose_engine, dlg.close_button,
+        ):
+            br = btn.mapTo(dlg, btn.rect().bottomRight())
+            assert dlg.rect().contains(br), btn.text()
+
+        # Existing Ollama hint banner appears on port-11434 conflict and switches cleanly.
+        dlg.show_existing_ollama_hint("0.40.16")
+        app.processEvents()
+        assert not dlg.existing_hint_row.isHidden()
+        dlg.switch_existing_button.click()
+        app.processEvents()
+        assert dlg.service_mode.currentData() == "existing"
+        assert dlg.port.value() == 11434
+        assert dlg.existing_hint_row.isHidden()
+    finally:
+        dlg.close()
+        dlg.deleteLater()
+        app.processEvents()

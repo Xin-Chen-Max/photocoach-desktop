@@ -30,6 +30,7 @@ _KEY_SOURCES = frozenset(("session", "environment", "saved"))
 
 UI_PREFERENCES_SCHEMA_VERSION = 1
 MAX_UI_PREFERENCES_BYTES = 16 * 1024
+MAX_RECENT_PROJECTS = 3
 DEFAULT_PANEL_STATES: dict[str, bool] = {
     "light": True,
     "crop": False,
@@ -198,10 +199,11 @@ class SettingsStore:
 
     def __init__(self, path: Path | None = None):
         if path is None:
-            local = os.environ.get("LOCALAPPDATA", "")
-            if not local or not Path(local).is_absolute():
-                raise SettingsError("location")
-            path = Path(local) / "PhotoCoach" / "settings.json"
+            from .platform_support import AppDataLocationError, app_data_dir
+            try:
+                path = app_data_dir() / "settings.json"
+            except AppDataLocationError:
+                raise SettingsError("location") from None
         self.path = Path(path)
 
     def load(self) -> ApiSettings | None:
@@ -262,6 +264,66 @@ class SettingsStore:
             self.path.unlink(missing_ok=True)
         except (OSError, ValueError):
             raise SettingsError("clear") from None
+
+    @property
+    def recent_projects_path(self) -> Path:
+        """Local-only launcher history, independent of connections and project files."""
+        return self.path.with_name("recent_projects.json")
+
+    def _is_recent_project(self, path: Path) -> bool:
+        # Pure path checks only. A disconnected drive must never block startup.
+        return (path.is_absolute() and path.suffix.lower() in (".photocoach", ".json")
+                and path not in (self.path, self.recent_projects_path, self.ui_preferences_path,
+                                 self.agent_preferences_path)
+                and not any(ord(c) < 32 or 0xD800 <= ord(c) <= 0xDFFF for c in str(path)))
+
+    def load_recent_projects(self) -> tuple[Path, ...]:
+        """Read at most three project names. Never probe a removable or network drive here."""
+        _require(self.recent_projects_path != self.path)
+        try:
+            with self.recent_projects_path.open("rb") as stream:
+                raw = stream.read(MAX_UI_PREFERENCES_BYTES + 1)
+            _require(len(raw) <= MAX_UI_PREFERENCES_BYTES)
+            data = json.loads(raw.decode("utf-8"), object_pairs_hook=_reject_duplicate_fields)
+            _require(isinstance(data, dict) and set(data) == {"version", "paths"})
+            _require(type(data["version"]) is int and data["version"] == 1)
+            entries = data["paths"]
+            _require(isinstance(entries, list) and len(entries) <= MAX_RECENT_PROJECTS)
+            paths: list[Path] = []
+            for value in entries:
+                _require(isinstance(value, str))
+                path = Path(value)
+                _require(self._is_recent_project(path) and path not in paths)
+                paths.append(path)
+            return tuple(paths)
+        except FileNotFoundError:
+            return ()
+        except (OSError, ValueError, TypeError, RecursionError):
+            raise SettingsError("read") from None
+
+    def remember_project(self, path: Path | None) -> tuple[Path, ...]:
+        """Record only a successful save/restore. None clears the list, never the projects."""
+        from .safe_io import atomic_write
+
+        target = self.recent_projects_path
+        previous = self.load_recent_projects()
+        paths: tuple[Path, ...] = ()
+        if path is not None:
+            path = Path(path).absolute()
+            if not self._is_recent_project(path):
+                return previous
+            paths = (path, *(item for item in previous if item != path))[:MAX_RECENT_PROJECTS]
+        if paths == previous:
+            return paths
+        try:
+            raw = json.dumps({"version": 1, "paths": [str(p) for p in paths]},
+                             ensure_ascii=False).encode("utf-8")
+            _require(len(raw) <= MAX_UI_PREFERENCES_BYTES)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write(target, lambda tmp: tmp.write_bytes(raw), overwrite=True)
+        except (OSError, ValueError):
+            raise SettingsError("save") from None
+        return paths
 
     @property
     def ui_preferences_path(self) -> Path:

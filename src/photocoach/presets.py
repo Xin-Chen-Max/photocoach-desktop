@@ -396,14 +396,15 @@ def parse_presets(raw: bytes) -> tuple[EditPreset, ...]:
 
 
 class PresetStore:
-    """Atomic schema-1 JSON store for reusable local look presets (%LOCALAPPDATA%/PhotoCoach/presets.json)."""
+    """Atomic schema-1 JSON store for reusable local look presets (``app_data_dir()/presets.json``)."""
 
     def __init__(self, path: Path | None = None) -> None:
         if path is None:
-            local = os.environ.get("LOCALAPPDATA", "")
-            if not local or not Path(local).is_absolute():
-                raise PresetError("location")
-            path = Path(local) / "PhotoCoach" / "presets.json"
+            from .platform_support import AppDataLocationError, app_data_dir
+            try:
+                path = app_data_dir() / "presets.json"
+            except AppDataLocationError:
+                raise PresetError("location") from None
         self.path = Path(path)
 
     def _atomic_write(self, destination: Path, raw: bytes) -> None:

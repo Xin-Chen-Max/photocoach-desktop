@@ -1,8 +1,8 @@
 # Testing and verification
 
-## Current source snapshot (Schema 15 / `phase1-sdr-srgb-v15`, post-0.12.1)
+## Current release: 0.12.2 (Schema 15 / `phase1-sdr-srgb-v15`)
 
-The source snapshot includes darkroom UI ergonomics (high-contrast Graphite palette, bordered **Compare** group, **Save project** vs **Export image**, `● Unsaved` badge, collapsible right-side Coach dock, and interactive Open/drag-and-drop hero), modular acyclic Agent grounding (`coach_grounding.py`, `coach_mask_grounding.py`, `coach_scoring.py`, `coach_agent.py`), declarative `GROUNDING_SPECS` telemetry consolidation, and Batch Auto-Retouch verification gating.
+The `0.12.2` release includes Gallery Home with interactive *Morning Alpenglow* comparison, Focus view, compact `< 1140 px` layout, 40 precision sliders (`F2` / `Return` on macOS) with held-key Undo, Ollama NDJSON streaming, OpenAI `prompt_cache_key` & `cached_input_tokens`, loopback-only OpenTelemetry / Phoenix export, `PerRunRenderCache`, Auto trial-exhaustion pruning, backlit selected-region dark-foreground conflict protection, scene-specific style memory, diverse candidate ranking, multi-turn batch warning gating, Windows `MAX_PATH`-safe `TraceStore`, macOS Keychain & DMG support, and the 6 P3 fixes (**2,281 passed, 4 skipped** offline).
 
 Run the offline checks locally without camera files or paid API calls:
 
@@ -14,7 +14,7 @@ python scripts/verify_wheel.py --output verification-runs/wheel-check
 
 ### Offline Agent evaluation (`scripts/run_agent_eval.py`)
 
-The deterministic **96-scenario / 29-category** harness (`photocoach-eval`) measures v1 single-shot baseline vs v2 ReAct runtime across **26** rate metrics (`v1 27.1% -> v2 100.0%`), covering:
+The deterministic **101-scenario / 30-category** harness (`photocoach-eval`) measures v1 single-shot baseline vs v2 ReAct runtime across **26** rate metrics (`v1 26.7% -> v2 100.0%`), covering:
 
 - Per-channel RGB clipping grounding (`clip_01..clip_03`)
 - RGB curve & tonal-contrast grounding (`crv_01..crv_04`)
@@ -40,7 +40,7 @@ python scripts/verify_auto_coach_layout.py --output verification-runs/auto-coach
 ```powershell
 python -m pip install -r requirements-build.txt
 python scripts/build_windows.py --output dist/win64
-python scripts/verify_windows_bundle.py dist/win64/PhotoCoach-0.12.1-win64.zip verification-runs/bundle --raw path/to/sample.ARW
+python scripts/verify_windows_bundle.py dist/win64/PhotoCoach-0.12.2-win64.zip verification-runs/bundle --raw path/to/sample.ARW
 ```
 
 ## Evidence limits

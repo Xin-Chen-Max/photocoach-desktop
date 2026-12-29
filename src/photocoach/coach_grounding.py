@@ -596,15 +596,124 @@ def histogram_clipping_telemetry(pixels: np.ndarray, *, round_digits: int | None
     }
 
 
+def _display_luminance(patch: np.ndarray) -> np.ndarray:
+    """Linearize a bounded sRGB patch the same way for grid and exact-box checks."""
+    rgb = patch.astype(np.float32) / 255
+    linear = np.where(rgb <= .04045, rgb / 12.92, ((rgb + .055) / 1.055) ** 2.4)
+    return linear @ np.array([.2126, .7152, .0722], dtype=np.float32)
+
+
+def _encoded_preview_luma(pixels: np.ndarray) -> np.ndarray:
+    """Compute unlinearized encoded sRGB BT.709 preview luma matching analyze_scene_lighting."""
+    rgb = pixels.astype(np.float32) / 255.0
+    return 0.2126 * rgb[..., 0] + 0.7152 * rgb[..., 1] + 0.0722 * rgb[..., 2]
+
+
+def _encoded_bimodal_foreground_split(luma_patch: np.ndarray) -> dict[str, Any] | None:
+    """Split a dark-median bimodal encoded-luma ROI patch into dark foreground and bright backdrop masks.
+
+    Shared by ``coach_actions._selected_spotlight_override`` and ``coach_agent.evaluate_trial_candidate``
+    so spotlight targeting and conflict verification never drift.
+    """
+    if luma_patch.size < 16:
+        return None
+    p50, p85 = (float(v) for v in np.percentile(luma_patch, (50, 85)))
+    bright_floor = max(0.38, p50 + 0.20)
+    # p50 < 0.22 already guarantees at least half of ROI pixels are dark (< 0.22).
+    if not (p50 < 0.22 and p85 >= bright_floor):
+        return None
+    fg_split = min(0.30, max(0.20, p50 + 0.14))
+    fg_mask = luma_patch <= fg_split
+    bg_mask = luma_patch >= bright_floor
+    return {
+        "p50": p50,
+        "p85": p85,
+        "bright_floor": bright_floor,
+        "fg_split": fg_split,
+        "fg_mask": fg_mask,
+        "bg_mask": bg_mask,
+        "fg_fraction": float(fg_mask.mean()),
+        "bg_fraction": float(bg_mask.mean()),
+    }
+
+
+_CLAUSE_SPLIT_RE = re.compile(r"[.;!?\n。；！？,，]+")
+_CURLY_APOS_TRANS = str.maketrans({"\u2018": "'", "\u2019": "'", "\u02bc": "'"})
+_EN_NEG_WORDS = r"don'?t|do\s+not|never|not|avoid|without|no"
+_NEGATION_EN_RE = re.compile(rf"\b(?:{_EN_NEG_WORDS})\b", re.I)
+_NEGATION_ZH_RE = re.compile(
+    r"(?:不要|别|勿|无需|避免|不希望|不想|而非|而不是|不能|不允许|不是|不\s*$)"
+)
+_EN_MOD_OPT = r"(?:\s+(?:the|a|an|this|that|my|our|their|main|dark|dim|bright|foreground|front|backlit|underexposed|slightly|intentionally|deliberately|just|only))*"
+_EN_SUBJ = r"(?:subjects?|persons?|people|portraits?|figures?|foregrounds?|faces?)"
+_EN_BG = r"(?:backgrounds?|backdrops?|sk(?:y|ies))"
+_ZH_MOD_OPT = r"(?:一下|一点|一些|些|这个|该|当前|逆光|这种|深邃|明显|干净|纯粹|稍微|略微|适当|的){0,2}"
+_ZH_SUBJ = r"(?:人物|主体|人像|前景|脸|面部|人脸)"
+_ZH_BG = r"(?:背景|天空)"
+_ZH_BRIGHTEN_ONLY_VERBS = r"(?:提亮|调亮|拉亮|增亮)"
+_ZH_LIFT_VERBS = r"(?:提亮|调亮|拉亮|增亮|恢复|照亮|看清|还原)"
+_ZH_DARKEN_VERBS = r"(?:压暗|调暗|减暗|降低亮度)"
+_ZH_OUTSIDE_POS = r"(?:以外|之外|外侧|外面|外部|周围|四周|旁边|附近|背后|身后|后面)"
+_ZH_NEG_PREFIX = r"(?:不要|不|别|勿|无需|避免|不希望|不想|不能|不允许)"
+_DARK_FG_INTENT_EN_RE = re.compile(
+    rf"(?:\b(?:keep|preserve|maintain|leave|retain)\b{_EN_MOD_OPT}\s+\bsilhouettes?\b"
+    rf"|\bfor\s+(?:a\s+)?(?:true\s+|dramatic\s+)?silhouettes?\b"
+    rf"|\bsilhouette\s+(?:look|effect|style)\b"
+    rf"|\b(?:darken|dim|deepen|underexpose)\b{_EN_MOD_OPT}\s+\b{_EN_SUBJ}\b"
+    rf"(?!\s*(?:'s\s+)?(?:behind|around|back|background|backdrop|sky)\b)"
+    rf"|\bmake\s+(?:the\s+)?{_EN_SUBJ}\s+darker\b"
+    rf"|\b(?:lift|brighten|lighten|raise|expose)\b(?:\s+(?:the|a|an|just))*\s+\bonly\b(?:\s+(?:the|a|an|bright))*\s+\b{_EN_BG}\b"
+    rf"|\bonly\s+(?:lift|brighten|lighten|raise)\b(?:\s+(?:the|a|an|bright))*\s+\b{_EN_BG}\b"
+    rf"|\b{_EN_BG}\s+only\b)",
+    re.I,
+)
+_DARK_FG_INTENT_ZH_RE = re.compile(
+    rf"(?:(?:保留|保持|维持|想要|需要|追求|做成|拍出|(?<![不别勿])要){_ZH_MOD_OPT}剪影"
+    rf"|{_ZH_DARKEN_VERBS}{_ZH_MOD_OPT}{_ZH_SUBJ}(?!\s*(?:{_ZH_OUTSIDE_POS}|(?:的|\s)*(?:天空|背景|云|环境)))"
+    rf"|(?:只|仅|单独){_ZH_BRIGHTEN_ONLY_VERBS}{_ZH_MOD_OPT}{_ZH_BG}"
+    rf"(?!\s*(?:中|里|内|前|前面|上|下|旁)?(?:的|\s)*{_ZH_SUBJ}))"
+)
+_DARK_FG_CONFLICT_EN_RE = re.compile(
+    rf"(?:\b(?:lift|brighten|lighten|raise|recover|open\s+up|expose|reveal|bring\s+out)\b{_EN_MOD_OPT}\s+\b(?:{_EN_SUBJ}|silhouettes?|dark\s+foreground|shadows?)\b"
+    rf"|\b(?:{_EN_NEG_WORDS})\b[^.;,!?\n]{{0,24}}\b(?:silhouettes?|darken|dim|underexpose)\b)",
+    re.I,
+)
+_DARK_FG_CONFLICT_ZH_RE = re.compile(
+    rf"(?:{_ZH_LIFT_VERBS}{_ZH_MOD_OPT}(?:{_ZH_SUBJ}|剪影|暗部|阴影)"
+    rf"|(?:把|将)?{_ZH_SUBJ}(?:稍微|略微|适当|再)?{_ZH_LIFT_VERBS}"
+    rf"|{_ZH_NEG_PREFIX}(?:再|要|去|把|让|故意|特意)?(?:(?:保留|保持|维持|做|拍)?(?:剪影|{_ZH_DARKEN_VERBS})|{_ZH_SUBJ}{_ZH_DARKEN_VERBS}))"
+)
+
+
+def has_dark_foreground_override_goal(goal: str = "", question: str = "") -> bool:
+    """Return True only when user goal/question unambiguously permits dark foreground without conflicting or negated intent."""
+    matched = False
+    for text in (goal or "", question or ""):
+        if not text:
+            continue
+        norm = text.translate(_CURLY_APOS_TRANS)
+        for clause in _CLAUSE_SPLIT_RE.split(norm):
+            clause = clause.strip()
+            if not clause:
+                continue
+            if _DARK_FG_CONFLICT_EN_RE.search(clause) or _DARK_FG_CONFLICT_ZH_RE.search(clause):
+                return False
+            m_en = _DARK_FG_INTENT_EN_RE.search(clause)
+            if m_en and not _NEGATION_EN_RE.search(clause[:m_en.start()]):
+                matched = True
+            m_zh = _DARK_FG_INTENT_ZH_RE.search(clause)
+            if m_zh and not _NEGATION_ZH_RE.search(clause[:m_zh.start()]):
+                matched = True
+    return matched
+
+
 def measure_preview(pixels) -> dict:
     """Measurements, not diagnoses: a bright pixel is not necessarily a defect."""
     _pixels(pixels)
     result = {}
     for name in REGIONS:
         patch = _region(pixels, name)
-        rgb = patch.astype(np.float32) / 255
-        linear = np.where(rgb <= .04045, rgb / 12.92, ((rgb + .055) / 1.055) ** 2.4)
-        luminance = linear @ np.array([.2126, .7152, .0722], dtype=np.float32)
+        luminance = _display_luminance(patch)
         hi_count = (
             (patch[..., 0] == 255).astype(np.uint8)
             + (patch[..., 1] == 255).astype(np.uint8)

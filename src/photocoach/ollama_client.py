@@ -401,6 +401,118 @@ def _decode(raw: bytes | str) -> Any:
     )
 
 
+def _chat_stream_error(error_value: Any) -> LocalError:
+    reason = str(error_value).lower()
+    return LocalError(
+        "version" if "newer version" in reason or "412" in reason else "response",
+        detail=str(error_value),
+    )
+
+
+class _ChatStreamAccumulator:
+    """Incrementally assemble Ollama /api/chat NDJSON events into a single response dict."""
+
+    def __init__(self) -> None:
+        self.role = ""
+        self.content_parts: list[str] = []
+        self.thinking_parts: list[str] = []
+        self.tool_calls: list[dict[str, Any]] = []
+        self.final_fields: dict[str, Any] = {}
+        self.done = False
+        self.chunks = 0
+        self.thinking_chars = 0
+        self.content_chars = 0
+        self.started_at = time.monotonic()
+        self.ttft_ms: float | None = None
+
+    def add_event(self, event: Any) -> dict[str, Any] | None:
+        if not isinstance(event, dict):
+            raise LocalError("response", detail="non-object stream event")
+        if event.get("error"):
+            raise _chat_stream_error(event["error"])
+        self.chunks += 1
+        stage = ""
+        message = event.get("message")
+        if message is not None:
+            if not isinstance(message, dict):
+                raise LocalError("response", detail="invalid stream message")
+            role = message.get("role")
+            if isinstance(role, str) and role:
+                self.role = role
+            elif not self.role:
+                self.role = "assistant"
+            content = message.get("content")
+            if content is not None:
+                if not isinstance(content, str):
+                    raise LocalError("response", detail="non-string stream content")
+                if content:
+                    self.content_parts.append(content)
+                    self.content_chars += len(content)
+                    stage = "generating"
+            thinking = message.get("thinking")
+            if thinking is not None:
+                if not isinstance(thinking, str):
+                    raise LocalError("response", detail="non-string stream thinking")
+                if thinking:
+                    self.thinking_parts.append(thinking)
+                    self.thinking_chars += len(thinking)
+                    if not stage:
+                        stage = "thinking"
+            raw_tcs = message.get("tool_calls")
+            if raw_tcs is not None:
+                if not isinstance(raw_tcs, list):
+                    raise LocalError("response", detail="invalid stream tool_calls")
+                for tc in raw_tcs:
+                    self.tool_calls.append(tc)
+                if raw_tcs:
+                    stage = "tool_calls"
+        if stage and self.ttft_ms is None:
+            self.ttft_ms = round(max(0.0, (time.monotonic() - self.started_at) * 1000.0), 2)
+        if event.get("done") is True:
+            self.done = True
+            for key in (
+                "done", "done_reason", "model", "created_at", "total_duration",
+                "load_duration", "prompt_eval_count", "prompt_eval_duration",
+                "eval_count", "eval_duration",
+            ):
+                if key in event:
+                    self.final_fields[key] = event[key]
+        if not stage:
+            return None
+        return {
+            "stage": stage,
+            "chunks": self.chunks,
+            "thinking_chars": self.thinking_chars,
+            "content_chars": self.content_chars,
+            "tool_calls": len(self.tool_calls),
+            "ttft_ms": self.ttft_ms or 0.0,
+        }
+
+    def finalize(self) -> dict[str, Any]:
+        if not self.done:
+            raise LocalError("response", detail="incomplete stream")
+        msg: dict[str, Any] = {
+            "role": self.role or "assistant",
+            "content": "".join(self.content_parts),
+        }
+        if self.thinking_parts:
+            msg["thinking"] = "".join(self.thinking_parts)
+        if self.tool_calls:
+            msg["tool_calls"] = list(self.tool_calls)
+        doc = dict(self.final_fields)
+        doc["done"] = True
+        doc["message"] = msg
+        return doc
+
+
+def accumulate_chat_stream_chunks(events: Any) -> dict[str, Any]:
+    """Assemble streamed Ollama /api/chat NDJSON events into an equivalent single document."""
+    acc = _ChatStreamAccumulator()
+    for event in events:
+        acc.add_event(event)
+    return acc.finalize()
+
+
 def exchange(
     path: str,
     payload: dict[str, Any] | None = None,
@@ -476,6 +588,37 @@ def exchange(
                 if not success:
                     raise LocalError("response")
                 result.append({"status": "success", "percent": 100})
+            elif path == "/api/chat" and isinstance(payload, dict) and payload.get("stream") is True:
+                acc = _ChatStreamAccumulator()
+                total_bytes = 0
+                last_stage = ""
+                last_emit = 0.0
+                while True:
+                    if cancel.is_set():
+                        raise LocalError("cancelled")
+                    line = response.readline(MAX_JSON + 1)
+                    if not line:
+                        break
+                    total_bytes += len(line)
+                    if total_bytes > MAX_JSON:
+                        raise LocalError("response", detail="response exceeded 2 MiB limit")
+                    if cancel.is_set():
+                        raise LocalError("cancelled")
+                    if not line.strip():
+                        continue
+                    event = _decode(line)
+                    snap = acc.add_event(event)
+                    if progress and snap is not None:
+                        now = time.monotonic()
+                        if snap["stage"] != last_stage or (now - last_emit) >= 0.15:
+                            last_stage = snap["stage"]
+                            last_emit = now
+                            progress(snap)
+                    if acc.done:
+                        break
+                if cancel.is_set():
+                    raise LocalError("cancelled")
+                result.append(acc.finalize())
             else:
                 raw = response.read(MAX_JSON + 1)
                 if len(raw) > MAX_JSON:
@@ -515,6 +658,9 @@ def exchange(
     if not result or isinstance(result[0], Exception):
         raise result[0] if result else LocalError("response")
     return result[0]
+
+
+_PRODUCTION_EXCHANGE = exchange
 
 
 def _call_exchange(path: str, payload: dict[str, Any] | None = None, *, port: int = DEFAULT_PORT, **kwargs):
@@ -802,6 +948,7 @@ def chat_payload(
     num_ctx: int = DEFAULT_NUM_CTX,
     has_thinking: bool | None = None,
     port: int = DEFAULT_PORT,
+    stream: bool = False,
 ) -> dict[str, Any]:
     if not valid_local_model_tag(model):
         raise LocalError("model")
@@ -822,7 +969,7 @@ def chat_payload(
     payload: dict[str, Any] = {
         "model": model,
         "messages": messages,
-        "stream": False,
+        "stream": bool(stream),
         "options": options,
         "keep_alive": "5m",
     }

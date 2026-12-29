@@ -20,6 +20,8 @@ def main():
     QFontDatabase.addApplicationFont("C:/Windows/Fonts/segoeui.ttf")
     configure_appearance(app)
     window = MainWindow(settings_store=SettingsStore(args.output / "unused-settings.json"), dev_mode=True)
+    window.store.activate(Path("synthetic.ARW"), "mock-layout")
+    window._set_controls(True)
     window.show()
     window.coach_collapse.click()
     window.auto_mock.setChecked(True)
@@ -35,7 +37,7 @@ def main():
         assert scroll.viewport().rect().contains(window.auto_mock.mapTo(scroll.viewport(), window.auto_mock.rect().center()))
         window.coach_details.hide()
         assert window.auto_mock.width() >= window.auto_mock.sizeHint().width()
-        assert window.preview.width() >= 400 and window.preview.height() >= 260
+        assert window.preview.isVisible() and window.preview.width() >= 400 and window.preview.height() >= 260
         name = f"{width}x{height}-auto-enabled.png"
         assert window.grab().save(str(args.output / name))
         window._show_coach_details()

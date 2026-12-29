@@ -21,14 +21,17 @@ import tifffile
 
 from photocoach.adjustments import render_photo
 from photocoach.app import PreviewEngine
+from photocoach.color_grading import ColorGrading, ColorWheel, WHEEL_NAMES
 from photocoach.color_mixer import ColorMixer, COLOR_KEYS, AXES
 from photocoach.composition import Composition, output_size
 from photocoach.detail import CAMERA_RAW_DETAIL, DetailControls
-from photocoach.gradients import LinearGradient, RadialGradient
+from photocoach.gradients import BrushMask, BrushStroke, LinearGradient, RadialGradient
 from photocoach.imaging import DecodedPhoto, RawOptions, decode_raw, export_image, quantize_srgb
 from photocoach.lens import LensCorrections
 from photocoach.preview import DetailRequest, LINEAR_CACHE_BYTES
+from photocoach.project import snapshot_project, validate_project
 from photocoach.safe_io import sha256_file
+from photocoach.spots import SpotRemoval
 from photocoach.state import EditValues, StateStore
 from photocoach.white_balance import balance_gains
 
@@ -45,12 +48,29 @@ def parameter_cases():
         add(f'saturation_{value:g}', replace(base, saturation=value))
     for value in (.3, .7):
         add(f'curve_{value:g}', replace(base, rgb_curve=((0., 0.), (.5, value), (1., 1.))))
+    add('curve_black', replace(base, rgb_curve=((0., .12), (1., 1.))))
+    add('curve_white', replace(base, rgb_curve=((0., 0.), (1., .88))))
     for color, key in enumerate(COLOR_KEYS):
         for axis, label in enumerate(AXES):
             limit = 12. if axis == 0 else 40.
             for value in (-limit, limit):
                 add(f'hsl_{key}_{label}_{value:+g}', replace(base,
                     color_mixer=ColorMixer().with_value(color, axis, value)))
+    # Hue needs saturation. Blend and balance need at least one non-neutral zone.
+    wheel = ColorWheel(hue=40, saturation=.4)
+    for zone in WHEEL_NAMES:
+        grading = ColorGrading().with_wheel(zone, wheel)
+        anchor = replace(base, color_grading=grading)
+        for axis, levels in (('hue', (10, 215)), ('saturation', (0, .8)), ('luminance', (-.4, .4))):
+            for level in levels:
+                updated = grading.with_wheel(zone, replace(wheel, **{axis: level}))
+                add(f'grade_{zone}_{axis}_{level:g}', replace(anchor, color_grading=updated), anchor)
+    grading = ColorGrading(shadows=ColorWheel(220, .6), highlights=wheel)
+    anchor = replace(base, color_grading=grading)
+    for axis, levels in (('balance', (-.6, .6)), ('blend', (0., 1.))):
+        for level in levels:
+            updated = replace(grading, **{axis: level})
+            add(f'grade_{axis}_{level:g}', replace(anchor, color_grading=updated), anchor)
     for name in ('sharpening', 'luminance_nr', 'chroma_nr'):
         for value in (30., 80.):
             add(f'detail_{name}_{value:g}', replace(base, detail=DetailControls(**{name: value})))
@@ -67,18 +87,44 @@ def parameter_cases():
         add(f'straighten_{angle:+g}', replace(base, composition=Composition(angle=angle)))
     for mode in ('neutral_v1', 'legacy_v1'):
         add(mode, replace(base, base_rendering=mode))
-    for cls, kind in ((LinearGradient, 'linear'), (RadialGradient, 'radial')):
-        mask = cls('audit', 'Audit mask', (.15, .15), (.8, .75))
+    stroke = BrushStroke(((.15, .15), (.56, .47), (.8, .75)), radius=.15)
+    for kind, mask in (
+        ('linear', LinearGradient('audit', 'Linear', (.15, .15), (.8, .75))),
+        ('radial', RadialGradient('audit', 'Radial', (.15, .15), (.8, .75))),
+        ('brush', BrushMask('audit', 'Brush', strokes=(stroke,))),
+    ):
         for name in ('exposure_ev', 'highlights', 'shadows', 'warmth'):
             for value in (-.5, .5):
-                add(f'{kind}_{name}_{value:+g}', replace(base, local_gradients=(replace(mask, **{name: value}),)))
+                add(f'{kind}_{name}_{value:+g}', replace(base, local_gradients=(replace(mask, **{name: value}),)),
+                    replace(base, local_gradients=(mask,)))
         active = replace(mask, exposure_ev=.8)
         masked = replace(base, local_gradients=(active,))
-        for name, value in (('inverted', True), ('enabled', False), ('start', (.35, .3)), ('end', (.9, .9))):
+        for name, value in (('inverted', True), ('enabled', False), ('luma_min', .45),
+                            ('luma_max', .45), ('edge_aware', True)):
             add(f'{kind}_{name}', replace(base, local_gradients=(replace(active, **{name: value}),)), masked)
+        limited = replace(active, luma_min=.3, luma_max=.6)
+        for level in (0., .5):
+            add(f'{kind}_luma_feather_{level:g}', replace(base, local_gradients=(replace(limited, luma_feather=level),)),
+                replace(base, local_gradients=(limited,)))
+        if kind == 'brush':
+            for name, value in (('radius', .05), ('feather', .95)):
+                strokes = (replace(stroke, **{name: value}),)
+                add(f'brush_{name}', replace(base, local_gradients=(replace(active, strokes=strokes),)), masked)
+            erase = BrushStroke(((.56, .47),), radius=.1, erase=True)
+            add('brush_erase', replace(base, local_gradients=(replace(active, strokes=(stroke, erase)),)), masked)
+        else:
+            for name, value in (('start', (.35, .3)), ('end', (.9, .9))):
+                add(f'{kind}_{name}', replace(base, local_gradients=(replace(active, **{name: value}),)), masked)
         if kind == 'radial':
             for name, value in (('feather', .1), ('feather', 1.), ('angle', -45.), ('angle', 45.)):
                 add(f'{kind}_{name}_{value:g}', replace(base, local_gradients=(replace(active, **{name: value}),)), masked)
+    for mode in ('heal', 'clone'):
+        spot = SpotRemoval('sample', (.35, .6), (.7, .3), mode=mode, radius=.08)
+        anchor = replace(base, spots=(spot,))
+        add(f'{mode}_add', anchor)
+        for name, value in (('radius', .04), ('feather', .9), ('opacity', .35), ('enabled', False),
+                            ('source', (.28, .26)), ('target', (.57, .62))):
+            add(f'{mode}_{name}', replace(base, spots=(replace(spot, **{name: value}),)), anchor)
     combined = replace(base, exposure_ev=.35, highlights=-.3, shadows=.2, contrast=.15,
         detail=CAMERA_RAW_DETAIL, composition=Composition((.05, .05, .95, .95), angle=3.25),
         lens_corrections=LensCorrections(-20, .3),
@@ -146,8 +192,13 @@ def run_matrix(linear, source, digest, output, *, require_effect):
             assert store.current.values == start.values, name + ': undo'
             store.redo()
             assert store.current.values == after, name + ': redo'
+            # Round-trip serialized values and replay the actual undo log, without
+            # copying a private source path into the portable report.
+            project = json.loads(json.dumps(snapshot_project(store), allow_nan=False))
+            undo, redo = validate_project(project)
+            assert undo[-1].before == before and undo[-1].after == after and not redo, name + ': project replay'
             row = dict(parameter=name, effect_visible_in_pixels=changed, native_export_max_8bit_error=int(error.max()),
-                       formal_ms=round(elapsed * 1000, 2), retained_bytes=engine.retained_bytes)
+                       project_replayed=True, formal_ms=round(elapsed * 1000, 2), retained_bytes=engine.retained_bytes)
             rows.append(row)
             if name in ('detail_sharpening_80', 'detail_luminance_nr_80', 'detail_chroma_nr_80', 'camera_raw_detail_preset', 'combined_spatial_tonal'):
                 for label, pixels in (('before', previous), ('after', rendered)):

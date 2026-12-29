@@ -4,7 +4,7 @@ from uuid import uuid4
 from PySide6.QtCore import Qt, Signal, QTimer
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QComboBox,
                                QPushButton, QLineEdit, QCheckBox, QButtonGroup)
-from .edit_controls import EditSlider
+from .edit_controls import EditComboBox, EditSlider
 from .workspace_widgets import ParameterLabel
 from .gradients import (LinearGradient, RadialGradient, BrushMask, BrushStroke, OverlaySpec,
                         DEFAULT_BRUSH_RADIUS, DEFAULT_BRUSH_FEATHER, DEFAULT_LUMA_FEATHER, MAX_STROKES_PER_MASK)
@@ -26,12 +26,12 @@ class GradientEditor(QWidget):
         self._drawing_brush = False
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        self.list = QComboBox()
+        self.list = EditComboBox()
         self.list.setAccessibleName('Selected local mask')
         self.list.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.list.setMinimumContentsLength(10)
         layout.addWidget(self.list)
-        self.new_shape = QComboBox()
+        self.new_shape = EditComboBox()
         self.new_shape.addItems(('Linear', 'Radial', 'Brush'))
         self.new_shape.setAccessibleName('New mask shape')
         self.new_shape.setToolTip('Shape for the next new mask. Existing masks are unchanged.')
@@ -68,20 +68,26 @@ class GradientEditor(QWidget):
         brush_mode_row.addWidget(self.brush_paint)
         brush_mode_row.addWidget(self.brush_erase)
         brush_layout.addLayout(brush_mode_row)
-        self.brush_size_label = ParameterLabel()
         self.brush_size = EditSlider(Qt.Orientation.Horizontal)
         self.brush_size.setRange(5, 350)
+        self.brush_size_label = ParameterLabel(
+            slider=self.brush_size, parameter="local.brush_size", decimals=1, unit="%",
+            default_tick=round(DEFAULT_BRUSH_RADIUS * 1000),
+        )
         self.brush_size.setSingleStep(5)
         self.brush_size.setPageStep(20)
         self.brush_size.setValue(round(DEFAULT_BRUSH_RADIUS * 1000))
         self.brush_size.setAccessibleName('Brush size')
-        self.brush_size.setToolTip('Brush diameter relative to the shorter image edge (0.5% to 35%). Double-click to reset.')
+        self.brush_size.setToolTip('Radius of the next stroke relative to the shorter image edge (0.5% to 35%). Double-click to reset to 6%.')
         self.brush_size.doubleClicked.connect(lambda: self._reset_brush_slider(self.brush_size, round(DEFAULT_BRUSH_RADIUS * 1000)))
         brush_layout.addWidget(self.brush_size_label)
         brush_layout.addWidget(self.brush_size)
-        self.brush_feather_label = ParameterLabel()
         self.brush_feather = EditSlider(Qt.Orientation.Horizontal)
         self.brush_feather.setRange(0, 100)
+        self.brush_feather_label = ParameterLabel(
+            slider=self.brush_feather, parameter="local.brush_feather", decimals=0, unit="%",
+            default_tick=round(DEFAULT_BRUSH_FEATHER * 100),
+        )
         self.brush_feather.setValue(round(DEFAULT_BRUSH_FEATHER * 100))
         self.brush_feather.setAccessibleName('Brush feather')
         self.brush_feather.setToolTip('Soft transition inside the brush edge: 0% is hard, 100% fades from center. Double-click to reset.')
@@ -114,9 +120,10 @@ class GradientEditor(QWidget):
             'warmth': 'Local warmth color temperature tint (-1.00 to +1.00). Double-click to reset.',
         }
         for name, title, limit in (('exposure_ev', 'Exposure', 300), ('highlights', 'Highlights', 100), ('shadows', 'Shadows', 100), ('warmth', 'Warmth', 100)):
-            label = ParameterLabel()
             slider = EditSlider(Qt.Orientation.Horizontal)
             slider.setRange(-limit, limit)
+            label = ParameterLabel(slider=slider, parameter=f"local.{name}",
+                                   unit=" EV" if name == "exposure_ev" else "")
             slider.setAccessibleName(f'Local gradient {title}')
             slider.setToolTip(slider_tips[name])
             slider.sliderPressed.connect(self.gestureStarted)
@@ -127,9 +134,10 @@ class GradientEditor(QWidget):
             self.labels[name] = label
             body.addWidget(label)
             body.addWidget(slider)
-        self.feather_label = ParameterLabel()
         self.feather = EditSlider(Qt.Orientation.Horizontal)
         self.feather.setRange(0, 100)
+        self.feather_label = ParameterLabel(slider=self.feather, parameter="local.feather",
+                                           decimals=0, unit="%", default_tick=50)
         self.feather.setAccessibleName('Radial feather')
         self.feather.setToolTip('Soft transition inside the ellipse: 0% is a hard edge, 100% fades from the center. Double-click to reset.')
         self.feather.sliderPressed.connect(self.gestureStarted)
@@ -138,9 +146,9 @@ class GradientEditor(QWidget):
         self.feather.doubleClicked.connect(lambda: self._reset_mask_field(self.feather, 'feather', 0.5))
         body.addWidget(self.feather_label)
         body.addWidget(self.feather)
-        self.angle_label = ParameterLabel()
         self.angle = EditSlider(Qt.Orientation.Horizontal)
         self.angle.setRange(-90, 90)
+        self.angle_label = ParameterLabel(slider=self.angle, parameter="local.angle", decimals=0, unit="°")
         self.angle.setAccessibleName('Radial angle')
         self.angle.setToolTip('Tilt angle of the radial light beam (-90° to +90°). Double-click to reset.')
         self.angle.sliderPressed.connect(self.gestureStarted)
@@ -152,9 +160,12 @@ class GradientEditor(QWidget):
         self.edge_aware = QCheckBox('Edge-aware')
         self.edge_aware.setToolTip('Snap mask softly to image luminance edges to prevent sky halos.')
         body.addWidget(self.edge_aware)
-        self.luma_min_label = ParameterLabel()
+        self.range_hint = QLabel()
+        self.range_hint.setProperty("secondary", True)
+        body.addWidget(self.range_hint)
         self.luma_min = EditSlider(Qt.Orientation.Horizontal)
         self.luma_min.setRange(0, 100)
+        self.luma_min_label = ParameterLabel(slider=self.luma_min, parameter="local.luma_min", decimals=0, unit="%")
         self.luma_min.setAccessibleName('Mask luma minimum')
         self.luma_min.setToolTip('Minimum perceptual luminance targeted by this mask (0% = shadows, 100% = whites). Double-click to reset.')
         self.luma_min.sliderPressed.connect(self.gestureStarted)
@@ -163,9 +174,10 @@ class GradientEditor(QWidget):
         self.luma_min.doubleClicked.connect(lambda: self._reset_mask_field(self.luma_min, 'luma_min', 0.0))
         body.addWidget(self.luma_min_label)
         body.addWidget(self.luma_min)
-        self.luma_max_label = ParameterLabel()
         self.luma_max = EditSlider(Qt.Orientation.Horizontal)
         self.luma_max.setRange(0, 100)
+        self.luma_max_label = ParameterLabel(slider=self.luma_max, parameter="local.luma_max",
+                                            decimals=0, unit="%", default_tick=100)
         self.luma_max.setValue(100)
         self.luma_max.setAccessibleName('Mask luma maximum')
         self.luma_max.setToolTip('Maximum perceptual luminance targeted by this mask (lower to exclude bright skies and avoid halos). Double-click to reset.')
@@ -175,9 +187,12 @@ class GradientEditor(QWidget):
         self.luma_max.doubleClicked.connect(lambda: self._reset_mask_field(self.luma_max, 'luma_max', 1.0))
         body.addWidget(self.luma_max_label)
         body.addWidget(self.luma_max)
-        self.luma_feather_label = ParameterLabel()
         self.luma_feather = EditSlider(Qt.Orientation.Horizontal)
         self.luma_feather.setRange(0, 100)
+        self.luma_feather_label = ParameterLabel(
+            slider=self.luma_feather, parameter="local.luma_feather", decimals=0, unit="%",
+            default_tick=round(DEFAULT_LUMA_FEATHER * 100),
+        )
         self.luma_feather.setValue(round(DEFAULT_LUMA_FEATHER * 100))
         self.luma_feather.setAccessibleName('Mask luma feather')
         self.luma_feather.setToolTip('Soft falloff width around the luminance range boundaries. Double-click to reset.')
@@ -324,8 +339,9 @@ class GradientEditor(QWidget):
         self.list.blockSignals(True)
         self.list.clear()
         for g in values:
-            shape = 'Brush' if isinstance(g, BrushMask) else ('Radial' if isinstance(g, RadialGradient) else 'Linear')
-            label = f'{g.name} · {shape}' + (' · off' if not g.enabled else '')
+            shape = (tr('Brush', '画笔') if isinstance(g, BrushMask) else
+                     tr('Radial', '径向') if isinstance(g, RadialGradient) else tr('Linear', '线性'))
+            label = f'{g.name} · {shape}' + (tr(' · off', ' · 禁用') if not g.enabled else '')
             self.list.addItem(label, g.id)
             self.list.setItemData(self.list.count() - 1, label, Qt.ItemDataRole.ToolTipRole)
         index = self.list.findData(selected_id)
@@ -351,6 +367,17 @@ class GradientEditor(QWidget):
         self.angle.blockSignals(False)
         self.angle_label.setText(f'Angle  {self.angle.value():+d}°')
         self.controls.setEnabled(current is not None)
+        if not current:
+            message = tr("Add a mask to select a luma range.", "添加蒙版后可选择亮度范围。")
+        elif not current.enabled:
+            message = tr("Enable this mask to see its effect.", "启用这个蒙版后才能看到效果。")
+        elif not current.active:
+            message = tr("Adjust light or warmth in this mask.", "先调整本蒙版的明暗或色温。")
+        elif not current.has_luma_range:
+            message = tr("Narrow the range to use feathering.", "缩小亮度范围后，范围羽化才会生效。")
+        else:
+            message = tr("Feather softens the range boundaries.", "范围羽化让亮度边界过渡更柔和。")
+        self.range_hint.setText(message)
         self.done.setEnabled(current is not None or self.edit_on_photo.isChecked() or self._drawing_brush)
         for widget, value in ((self.name, current.name if current else ''),
                               (self.enabled, bool(current and current.enabled)),

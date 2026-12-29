@@ -13,6 +13,7 @@ from PySide6.QtGui import QColor, QFont, Qt as QtRichText
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QBoxLayout,
     QButtonGroup,
     QCheckBox,
     QComboBox,
@@ -50,10 +51,12 @@ from .batch_retouch import (
     BatchRunSummary,
     default_batch_output_dir,
     discover_batch_inputs,
+    sanitize_batch_text,
 )
-from .i18n import get_language, tr
+from .i18n import agent_retry_notice, agent_step_label, get_language, localize_budget_reason, tr
 from .imaging import ExportOptions
 from .presets import EditPreset, builtin_presets, preset_display_name
+from .ui_icons import label_icon
 
 
 class _BatchWorkerSignals(QObject):
@@ -79,7 +82,7 @@ class _BatchWorker(QRunnable):
             )
             self.signals.batchFinished.emit(summary)
         except Exception as exc:
-            self.signals.batchError.emit(str(exc))
+            self.signals.batchError.emit(sanitize_batch_text(exc) or "Batch processing failed.")
 
 
 _STATUS_LABELS: dict[str, tuple[str, str]] = {
@@ -182,6 +185,7 @@ def format_batch_gate_disclosure(
     result: BatchItemResult | None,
     *,
     zh: bool = False,
+    progress: str | None = None,
 ) -> tuple[str, str, str]:
     """Return (raw_toggle_title, plain_summary, sanitized_html) for the selected batch item."""
     if item is None:
@@ -196,7 +200,7 @@ def format_batch_gate_disclosure(
 
     clean_name = _sanitize_disclosure_text(item.display_name) or "photo"
     short_name = _truncate_label(clean_name, 36)
-    status_key = result.status if result is not None else "pending"
+    status_key = result.status if result is not None else ("running" if progress is not None else "pending")
     status_pair = _STATUS_LABELS.get(status_key, (status_key, status_key))
     status_text = status_pair[1 if zh else 0]
     status_color = _STATUS_COLORS.get(status_key, "#ababab")
@@ -207,20 +211,18 @@ def format_batch_gate_disclosure(
             if zh
             else f"Verification gate details — {short_name} ({status_text})"
         )
-        plain = (
-            f"{clean_name} · {status_text}。该照片仍在队列中等待处理；仅通过验证闸门的修图会自动保存，原片严格只读。"
-            if zh
-            else f"{clean_name} · {status_text}. Queued for processing; only verified edits are auto-saved and originals remain strictly read-only."
-        )
+        if progress is not None:
+            detail = _sanitize_disclosure_text(progress)
+        else:
+            detail = "该照片仍在队列中等待处理。" if zh else "Queued for processing."
+        note = ("仅通过验证的修图会自动保存，原片严格只读。" if zh
+                else "Only verified edits are auto-saved. Originals remain strictly read-only.")
+        plain = f"{clean_name} · {status_text} · {detail}\n{note}"
         html_body = (
             f"<div><b>{html.escape(clean_name)}</b> · "
             f"<span style='color:{status_color};font-weight:600;'>{html.escape(status_text)}</span></div>"
             f"<div style='margin-top:4px;color:#ababab;'>"
-            + html.escape(
-                "该照片仍在队列中等待处理；仅通过验证闸门的修图会自动保存，原片严格只读。"
-                if zh
-                else "Queued for processing; only verified edits are auto-saved and originals remain strictly read-only."
-            )
+            + html.escape(detail) + "<br>" + html.escape(note)
             + "</div>"
         )
         return title, plain, html_body
@@ -336,11 +338,14 @@ class BatchRetouchDialog(QDialog):
         parent: QWidget | None = None,
         *,
         adapter_factory: Callable[[], tuple[ApiCoach, ApiConfig]] | None = None,
-        connection_summary_provider: Callable[[], tuple[bool, bool, str, str]] | None = None,
+        connection_summary_provider: Callable[[], tuple[Any, ...]] | None = None,
+        runtime_preparer_factory: Callable[[ApiConfig], Callable[[Any], None] | None] | None = None,
+        inference_lock: Any | None = None,
         user_presets: tuple[EditPreset, ...] = (),
         playbook=None,
         style_memory_snippet: str = "",
         style_profile: dict[str, Any] | None = None,
+        scene_style_snapshot: dict[str, Any] | None = None,
         initial_export_options: ExportOptions = ExportOptions(),
         initial_export_format: str = "jpeg",
         agent_preferences: dict[str, object] | None = None,
@@ -352,15 +357,19 @@ class BatchRetouchDialog(QDialog):
         self._lang = "zh" if str(lang or get_language()).lower().startswith("zh") else "en"
         self._adapter_factory = adapter_factory
         self._connection_summary_provider = connection_summary_provider
+        self._runtime_preparer_factory = runtime_preparer_factory
+        self._inference_lock = inference_lock
         self._user_presets = tuple(user_presets)
         self._playbook = playbook
         self._style_memory_snippet = style_memory_snippet
         self._style_profile = style_profile
+        self._scene_style_snapshot = dict(scene_style_snapshot) if isinstance(scene_style_snapshot, dict) else None
         self._agent_preferences = dict(agent_preferences or {})
 
         self._items: list[BatchItemInput] = []
         self._results: dict[int, BatchItemResult] = {}
         self._active_row_indices: list[int] = []
+        self._current_step: tuple[int, int, int, str] | None = None
         self._runner: BatchRetouchRunner | None = None
         self._worker: _BatchWorker | None = None
         self._pool = QThreadPool(self)
@@ -371,6 +380,7 @@ class BatchRetouchDialog(QDialog):
         self._last_output_dir: Path | None = None
         self._is_cloud = False
         self._connection_ready = False
+        self._supports_tools = True
         self._active_protocol = "ollama"
         self._connection_desc = ""
         self._outcome_filter = "all"
@@ -380,8 +390,8 @@ class BatchRetouchDialog(QDialog):
         self._clamp_initial_size()
 
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(12, 8, 12, 8)
-        outer.setSpacing(6)
+        outer.setContentsMargins(16, 12, 16, 12)
+        outer.setSpacing(8)
 
         self.body_scroll = QScrollArea()
         self.body_scroll.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -392,43 +402,52 @@ class BatchRetouchDialog(QDialog):
         body_widget = QWidget()
         body_layout = QVBoxLayout(body_widget)
         body_layout.setContentsMargins(0, 0, 4, 0)
-        body_layout.setSpacing(6)
+        body_layout.setSpacing(9)
 
         # Connection status banner
+        connection_row = QHBoxLayout()
+        connection_row.setSpacing(8)
         self.connection_banner = QLabel()
         self.connection_banner.setObjectName("batchConnectionBanner")
         self.connection_banner.setTextFormat(Qt.TextFormat.PlainText)
         self.connection_banner.setWordWrap(True)
-        self.connection_banner.setStyleSheet(
-            "background:#222222;border:1px solid #3c3c3c;border-radius:4px;padding:6px 10px;color:#c9d8eb;"
-        )
-        body_layout.addWidget(self.connection_banner)
+        connection_row.addWidget(self.connection_banner, 1)
+        self.configure_button = QPushButton()
+        label_icon(self.configure_button, "settings")
+        self.configure_button.setAutoDefault(False)
+        self.configure_button.hide()  # Only a host with a connection chooser exposes this.
+        connection_row.addWidget(self.configure_button)
+        body_layout.addLayout(connection_row)
 
         # Input selection bar
-        input_row = QHBoxLayout()
-        input_row.setSpacing(4)
+        self.input_row = QHBoxLayout()
+        self.input_row.setSpacing(8)
         self.add_folder_button = QPushButton()
-        self.add_folder_button.setProperty("compact", True)
+        label_icon(self.add_folder_button, "folder")
         self.add_folder_button.setAutoDefault(False)
         self.add_folder_button.clicked.connect(self.choose_folder)
         self.add_files_button = QPushButton()
-        self.add_files_button.setProperty("compact", True)
+        label_icon(self.add_files_button, "photo")
         self.add_files_button.setAutoDefault(False)
         self.add_files_button.clicked.connect(self.choose_files)
         self.clear_list_button = QPushButton()
-        self.clear_list_button.setProperty("compact", True)
         self.clear_list_button.setAutoDefault(False)
         self.clear_list_button.clicked.connect(self.clear_items)
         self.recursive_checkbox = QCheckBox()
         self.include_projects_checkbox = QCheckBox()
         self.include_projects_checkbox.setChecked(True)
-        input_row.addWidget(self.add_folder_button)
-        input_row.addWidget(self.add_files_button)
-        input_row.addWidget(self.clear_list_button)
-        input_row.addWidget(self.recursive_checkbox)
-        input_row.addWidget(self.include_projects_checkbox)
-        input_row.addStretch(1)
-        body_layout.addLayout(input_row)
+        source_buttons = QHBoxLayout()
+        source_buttons.setSpacing(8)
+        for button in (self.add_folder_button, self.add_files_button, self.clear_list_button):
+            source_buttons.addWidget(button)
+        source_buttons.addStretch(1)
+        source_options = QHBoxLayout()
+        source_options.setSpacing(12)
+        source_options.addWidget(self.recursive_checkbox)
+        source_options.addWidget(self.include_projects_checkbox)
+        self.input_row.addLayout(source_buttons, 1)
+        self.input_row.addLayout(source_options)
+        body_layout.addLayout(self.input_row)
 
         # Top splitter pane: outcome filter/count pill bar + queue table + expandable gate disclosure
         self.queue_pane = QWidget()
@@ -436,8 +455,10 @@ class BatchRetouchDialog(QDialog):
         queue_layout.setContentsMargins(0, 0, 0, 0)
         queue_layout.setSpacing(5)
 
-        outcome_row = QHBoxLayout()
-        outcome_row.setSpacing(6)
+        self.outcome_row = QHBoxLayout()
+        self.outcome_row.setSpacing(6)
+        filters = QHBoxLayout()
+        filters.setSpacing(6)
         self.outcome_filter_group = QButtonGroup(self)
         self.outcome_filter_group.setExclusive(True)
         self.filter_all_button = self._make_filter_pill("all")
@@ -449,19 +470,23 @@ class BatchRetouchDialog(QDialog):
             "needs_review": self.filter_needs_review_button,
             "failed": self.filter_failed_button,
         }
-        outcome_row.addWidget(self.filter_all_button)
-        outcome_row.addWidget(self.filter_needs_review_button)
-        outcome_row.addWidget(self.filter_failed_button)
-        outcome_row.addStretch(1)
+        filters.addWidget(self.filter_all_button)
+        filters.addWidget(self.filter_needs_review_button)
+        filters.addWidget(self.filter_failed_button)
+        filters.addStretch(1)
+        self.outcome_row.addLayout(filters, 1)
 
         self.saved_count_label = self._make_count_pill(tone="ok")
         self.skipped_count_label = self._make_count_pill()
         self.stopped_count_label = self._make_count_pill(tone="warn")
         self.stopped_count_label.hide()
-        outcome_row.addWidget(self.saved_count_label)
-        outcome_row.addWidget(self.skipped_count_label)
-        outcome_row.addWidget(self.stopped_count_label)
-        queue_layout.addLayout(outcome_row)
+        counts = QHBoxLayout()
+        counts.setSpacing(6)
+        counts.addWidget(self.saved_count_label)
+        counts.addWidget(self.skipped_count_label)
+        counts.addWidget(self.stopped_count_label)
+        self.outcome_row.addLayout(counts)
+        queue_layout.addLayout(self.outcome_row)
 
         # Queue table
         self.queue_table = QTableWidget(0, 5)
@@ -470,6 +495,17 @@ class BatchRetouchDialog(QDialog):
         self.queue_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.queue_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.queue_table.setTabKeyNavigation(False)
+        self.queue_table.setAlternatingRowColors(True)
+        self.queue_table.setShowGrid(False)
+        self.queue_table.verticalHeader().setDefaultSectionSize(32)
+        self.empty_queue = QLabel()
+        self.empty_queue.setObjectName("batchEmptyQueue")
+        self.empty_queue.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.empty_queue.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_queue.setWordWrap(True)
+        viewport_layout = QVBoxLayout(self.queue_table.viewport())
+        viewport_layout.setContentsMargins(8, 0, 8, 0)
+        viewport_layout.addWidget(self.empty_queue)
         self.queue_table.verticalHeader().setVisible(False)
         hdr = self.queue_table.horizontalHeader()
         hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
@@ -543,7 +579,7 @@ class BatchRetouchDialog(QDialog):
         self.strategy_group = QGroupBox()
         strat_form = QFormLayout(self.strategy_group)
         strat_form.setContentsMargins(6, 8, 6, 6)
-        strat_form.setVerticalSpacing(3)
+        strat_form.setVerticalSpacing(7)
         strat_form.setHorizontalSpacing(8)
         strat_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         strat_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
@@ -556,6 +592,7 @@ class BatchRetouchDialog(QDialog):
         self._populate_presets()
 
         turn_row = QHBoxLayout()
+        turn_row.setSpacing(7)
         self.turn_policy_combo = QComboBox()
         self.turn_policy_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.turn_policy_combo.setMinimumContentsLength(12)
@@ -632,12 +669,13 @@ class BatchRetouchDialog(QDialog):
         self.output_group = QGroupBox()
         out_form = QFormLayout(self.output_group)
         out_form.setContentsMargins(6, 8, 6, 6)
-        out_form.setVerticalSpacing(3)
+        out_form.setVerticalSpacing(7)
         out_form.setHorizontalSpacing(8)
         out_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         out_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
 
         out_dir_row = QHBoxLayout()
+        out_dir_row.setSpacing(7)
         self.output_dir_edit = QLineEdit()
         self.output_dir_edit.textEdited.connect(self._mark_output_dir_edited)
         self.output_browse_button = QPushButton()
@@ -647,7 +685,7 @@ class BatchRetouchDialog(QDialog):
         out_dir_row.addWidget(self.output_browse_button)
 
         artifacts_row = QHBoxLayout()
-        artifacts_row.setSpacing(4)
+        artifacts_row.setSpacing(8)
         self.save_export_checkbox = QCheckBox()
         self.save_export_checkbox.setChecked(True)
         self.save_project_checkbox = QCheckBox()
@@ -673,7 +711,7 @@ class BatchRetouchDialog(QDialog):
         artifacts_row.addStretch(1)
 
         size_row = QHBoxLayout()
-        size_row.setSpacing(4)
+        size_row.setSpacing(7)
         self.resize_combo = QComboBox()
         self.resize_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.resize_combo.setMinimumContentsLength(7)
@@ -715,17 +753,27 @@ class BatchRetouchDialog(QDialog):
         body_layout.addWidget(self.main_splitter, 1)
 
         self.body_scroll.setWidget(body_widget)
+        body_widget.setAutoFillBackground(False)
         outer.addWidget(self.body_scroll, 1)
 
         # Progress bar & status
         self.progress_bar = QProgressBar()
+        self.progress_bar.setObjectName("batchProgress")
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.setFixedHeight(5)
         self.progress_bar.setRange(0, 1)
         self.progress_bar.setValue(0)
+        self.percentage = QLabel("0%")
+        self.percentage.setProperty("secondary", True)
+        self.progress_bar.valueChanged.connect(lambda _: self.percentage.setText(self.progress_bar.text()))
         self.status_label = QLabel()
         self.status_label.setTextFormat(Qt.TextFormat.PlainText)
         self.status_label.setWordWrap(True)
         outer.addWidget(self.progress_bar)
-        outer.addWidget(self.status_label)
+        status_row = QHBoxLayout()
+        status_row.addWidget(self.status_label, 1)
+        status_row.addWidget(self.percentage)
+        outer.addLayout(status_row)
 
         # Action footer
         footer = QHBoxLayout()
@@ -824,6 +872,7 @@ class BatchRetouchDialog(QDialog):
 
     def _setup_tab_order(self) -> None:
         order = [
+            self.configure_button,
             self.add_folder_button,
             self.add_files_button,
             self.clear_list_button,
@@ -884,18 +933,42 @@ class BatchRetouchDialog(QDialog):
         for preset in self._user_presets:
             self.preset_combo.addItem(preset.name, preset)
 
+    def set_user_presets(self, presets: tuple[EditPreset, ...] = ()) -> None:
+        selected = self.preset_combo.currentData()
+        selected_id = getattr(selected, "id", None) if selected is not None else None
+        self._user_presets = tuple(presets or ())
+        self.preset_combo.blockSignals(True)
+        try:
+            self._populate_presets()
+            if selected_id is not None:
+                for idx in range(self.preset_combo.count()):
+                    data = self.preset_combo.itemData(idx)
+                    if getattr(data, "id", None) == selected_id:
+                        self.preset_combo.setCurrentIndex(idx)
+                        break
+        finally:
+            self.preset_combo.blockSignals(False)
+
     def refresh_connection_status(self) -> None:
         if self._connection_summary_provider is not None:
-            ready, is_cloud, protocol, desc = self._connection_summary_provider()
+            summary = self._connection_summary_provider()
+            ready, is_cloud, protocol, desc = summary[:4]
+            supports_tools = bool(summary[4]) if len(summary) >= 5 else True
             self._connection_ready = bool(ready)
             self._is_cloud = bool(is_cloud)
             self._active_protocol = str(protocol or "ollama")
             self._connection_desc = str(desc or "")
+            self._supports_tools = supports_tools
         else:
             self._connection_ready = self._adapter_factory is not None
             self._is_cloud = False
             self._active_protocol = "ollama"
             self._connection_desc = ""
+            self._supports_tools = True
+        if not self._supports_tools and self.turn_policy_combo.currentIndex() != 0:
+            self.turn_policy_combo.blockSignals(True)
+            self.turn_policy_combo.setCurrentIndex(0)
+            self.turn_policy_combo.blockSignals(False)
         self.cloud_budget_widget.setVisible(self._is_cloud)
         self.cloud_budget_row_label.setVisible(self._is_cloud)
         self._refresh_connection_banner()
@@ -906,9 +979,9 @@ class BatchRetouchDialog(QDialog):
         auto_cap = auto_turn_limit_for_protocol(self._active_protocol)
         if not self._connection_ready:
             self.connection_banner.setText(
-                "尚未配置 AI 教练连接。请先在主窗口「AI 教练」中配置本地 Ollama 或云端模型后再启动批量自动修图。"
+                "尚未配置 AI 教练。可先选择照片，开始批量修图前请连接本地 Ollama 或云端模型。"
                 if zh
-                else "No AI coach connection configured. Configure local Ollama or a cloud model in AI Coach first."
+                else "No AI coach connection configured. Select photos now, then connect Ollama or a cloud model before starting."
             )
         elif self._is_cloud:
             self.connection_banner.setText(
@@ -917,6 +990,14 @@ class BatchRetouchDialog(QDialog):
                 if zh
                 else f"Active connection (Cloud): {self._connection_desc} · Auto cap {auto_cap} turns/photo · "
                 "Protected by the batch hard budget cap below; originals are strictly read-only."
+            )
+        elif not self._supports_tools:
+            self.connection_banner.setText(
+                f"当前连接（本机 Ollama）：{self._connection_desc} · 单轮核验模式（1 轮/张，当前模型不支持工具调用）· "
+                "无 API 费用，原片严格只读。"
+                if zh
+                else f"Active connection (Local Ollama): {self._connection_desc} · Single-turn verified mode "
+                "(1 turn/photo; model has no tool calling) · Zero API charges; originals are strictly read-only."
             )
         else:
             self.connection_banner.setText(
@@ -927,20 +1008,33 @@ class BatchRetouchDialog(QDialog):
                 f"Auto cap {auto_cap} turns/photo; originals are strictly read-only."
             )
         if self.turn_policy_combo.count() >= 1:
-            self.turn_policy_combo.setItemText(
-                0,
-                f"自动适应 Auto（上限 {auto_cap} 轮/张）" if zh else f"Auto (adaptive, up to {auto_cap} turns/photo)",
-            )
+            if self._connection_ready and not self._is_cloud and not self._supports_tools:
+                mode_label = "单轮核验模式（1 轮/张）" if zh else "Single-turn verified (1 turn/photo)"
+            else:
+                mode_label = f"自动适应 Auto（上限 {auto_cap} 轮/张）" if zh else f"Auto (adaptive, up to {auto_cap} turns/photo)"
+            self.turn_policy_combo.setItemText(0, mode_label)
 
-    def set_style_memory(self, snippet: str = "", profile: dict[str, Any] | None = None) -> None:
+    def set_style_memory(
+        self,
+        snippet: str = "",
+        profile: dict[str, Any] | None = None,
+        *,
+        scene_style_snapshot: dict[str, Any] | None = None,
+    ) -> None:
         self._style_memory_snippet = str(snippet or "")
         self._style_profile = dict(profile) if isinstance(profile, dict) else None
+        self._scene_style_snapshot = dict(scene_style_snapshot) if isinstance(scene_style_snapshot, dict) else None
 
     def set_language(self, lang: str) -> None:
         self._lang = "zh" if str(lang).lower().startswith("zh") else "en"
         zh = self._lang == "zh"
         self.setWindowTitle("批量自动修图与保存" if zh else "Batch Auto-Retouch & Save")
         self.setAccessibleName(self.windowTitle())
+        self.configure_button.setText("教练设置" if zh else "Coach settings")
+        self.configure_button.setAccessibleName(self.configure_button.text())
+        self.empty_queue.setText("选择照片或文件夹，在这里预览待处理的队列。" if zh
+                                 else "Select photos or a folder to preview the queue here.")
+        self.progress_bar.setAccessibleName("批量修图进度" if zh else "Batch progress")
         self.add_folder_button.setText("选择文件夹…" if zh else "Select folder…")
         self.add_folder_button.setAccessibleName(self.add_folder_button.text())
         self.add_files_button.setText("多选照片…" if zh else "Select photos…")
@@ -1001,7 +1095,7 @@ class BatchRetouchDialog(QDialog):
         self.output_dir_edit.setAccessibleName(self.out_dir_row_label.text())
         self.output_browse_button.setText("浏览…" if zh else "Browse…")
         self.output_browse_button.setAccessibleName("选择输出目录" if zh else "Browse output folder")
-        self.artifacts_row_label.setText("保存产物" if zh else "Artifacts")
+        self.artifacts_row_label.setText("文件类型" if zh else "Save as")
         self.save_export_checkbox.setText("导出成品图" if zh else "Export image")
         self.save_export_checkbox.setAccessibleName(self.save_export_checkbox.text())
         self.save_project_checkbox.setText("保存 .photocoach" if zh else "Save .photocoach")
@@ -1103,6 +1197,9 @@ class BatchRetouchDialog(QDialog):
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
+        direction = QBoxLayout.Direction.TopToBottom if self.width() < 730 else QBoxLayout.Direction.LeftToRight
+        self.input_row.setDirection(direction)
+        self.outcome_row.setDirection(direction)
         self._sync_disclosure_box_height()
 
     def _ensure_disclosure_visible(self) -> None:
@@ -1131,6 +1228,18 @@ class BatchRetouchDialog(QDialog):
         font.setBold(status_key in ("needs_review", "failed"))
         cell.setFont(font)
 
+    def _progress_for_row(self, row: int | None) -> str | None:
+        if row is None or self._current_step is None:
+            return None
+        index, turn, max_turns, label = self._current_step
+        if not (0 <= index < len(self._active_row_indices)) or self._active_row_indices[index] != row:
+            return None
+        zh = self._lang == "zh"
+        if not turn:
+            return "正在准备照片…" if zh else "Preparing photo…"
+        prefix = f"第 {turn}/{max_turns} 轮" if zh else f"Turn {turn}/{max_turns}"
+        return f"{prefix} · {agent_step_label(label, zh)}"
+
     def _update_row_tooltips(self, row: int) -> None:
         if not (0 <= row < len(self._items)) or row >= self.queue_table.rowCount():
             return
@@ -1148,7 +1257,7 @@ class BatchRetouchDialog(QDialog):
                 else f"{clean_name} (double-click or press Enter to inspect in MainWindow)"
             )
             name_cell.setToolTip(_literal_tooltip(tip))
-        _title, plain, _html = format_batch_gate_disclosure(item, res, zh=zh)
+        _title, plain, _html = format_batch_gate_disclosure(item, res, zh=zh, progress=self._progress_for_row(row))
         safe_plain = _literal_tooltip(plain)
         if status_cell is not None:
             status_cell.setToolTip(safe_plain)
@@ -1259,7 +1368,7 @@ class BatchRetouchDialog(QDialog):
         row = self.current_selected_row()
         item = self._items[row] if row is not None and row < len(self._items) else None
         res = self._results.get(row) if row is not None else None
-        title, _plain, html_body = format_batch_gate_disclosure(item, res, zh=zh)
+        title, _plain, html_body = format_batch_gate_disclosure(item, res, zh=zh, progress=self._progress_for_row(row))
         expanded = self.gate_disclosure_toggle.isChecked()
         state_desc = ("已展开" if expanded else "已收起") if zh else ("expanded" if expanded else "collapsed")
         self.gate_disclosure_toggle.setText(_escape_qt_mnemonic(title))
@@ -1283,19 +1392,39 @@ class BatchRetouchDialog(QDialog):
         return True
 
     def _refresh_status_summary_text(self) -> None:
-        if self._running:
-            return
         zh = self._lang == "zh"
+        if self._running:
+            if self._runner is not None and self._runner.cancel_event.is_set():
+                self.status_label.setText("正在取消批次…" if zh else "Cancelling batch…")
+            elif self._runner is not None and self._runner.is_paused:
+                if self._current_step is None:
+                    self.status_label.setText("批次已暂停，点击“继续”处理剩余照片。" if zh
+                                              else "Batch paused. Select Resume to continue.")
+                else:
+                    self.status_label.setText("已请求暂停，当前照片完成后将暂停处理。" if zh
+                                              else "Pause requested. Pausing after the current photo.")
+            elif self._current_step is not None:
+                index = self._current_step[0]
+                row = self._active_row_indices[index]
+                clean_name = _sanitize_disclosure_text(self._items[row].display_name)
+                self.status_label.setText(
+                    f"正在处理第 {index + 1}/{len(self._active_row_indices)} 张 · {clean_name}"
+                    if zh else f"Processing {index + 1}/{len(self._active_row_indices)} · {clean_name}"
+                )
+            return
         if self._last_summary is not None:
             summary = self._last_summary
+            reason = localize_budget_reason(summary.aborted_reason, zh=zh)
+            if reason == "cancelled":
+                reason = "已取消" if zh else "Cancelled"
             self.status_label.setText(
                 f"批次结束：完成 {summary.completed_count} · 跳过 {summary.skipped_count} · "
                 f"待复核/失败 {summary.failed_or_review_count} · 共调用 {summary.total_calls} 次"
-                + (f"（{summary.aborted_reason}）" if summary.aborted_reason else "。双击任意行可在主画布复查对比。")
+                + (f"（{reason}）" if reason else "。双击任意行可在主画布复查对比。")
                 if zh
                 else f"Batch finished: {summary.completed_count} saved · {summary.skipped_count} skipped · "
                 f"{summary.failed_or_review_count} review/failed · {summary.total_calls} call(s)"
-                + (f" ({summary.aborted_reason})" if summary.aborted_reason else ". Double-click any row to inspect in MainWindow.")
+                + (f" ({reason})" if reason else ". Double-click any row to inspect in MainWindow.")
             )
         elif self._last_error_message:
             self.status_label.setText(
@@ -1303,9 +1432,8 @@ class BatchRetouchDialog(QDialog):
             )
         elif not self._results:
             self.status_label.setText(
-                f"已加载 {len(self._items)} 张待处理项目。"
-                if zh
-                else f"Loaded {len(self._items)} item(s) ready for batch retouching."
+                f"队列中有 {len(self._items)} 张照片" if zh else
+                ("1 photo in the queue" if len(self._items) == 1 else f"{len(self._items)} photos in the queue")
             )
 
     def _mark_output_dir_edited(self) -> None:
@@ -1350,16 +1478,17 @@ class BatchRetouchDialog(QDialog):
 
     def _sync_controls(self) -> None:
         running = self._running
+        self.configure_button.setEnabled(not running)
+        self.empty_queue.setVisible(not self._items)
         is_custom = self.turn_policy_combo.currentData() == "custom"
+        tools_ok = bool(self._supports_tools)
         for w in (
             self.add_folder_button,
             self.add_files_button,
-            self.clear_list_button,
             self.recursive_checkbox,
             self.include_projects_checkbox,
             self.goal_edit,
             self.preset_combo,
-            self.turn_policy_combo,
             self.advanced_turn_toggle,
             self.output_dir_edit,
             self.output_browse_button,
@@ -1370,23 +1499,27 @@ class BatchRetouchDialog(QDialog):
             self.cloud_usd_edit,
         ):
             w.setEnabled(not running)
-        self.max_turns_spin.setEnabled((not running) and is_custom)
-        self.max_trials_spin.setEnabled((not running) and is_custom)
+        self.clear_list_button.setEnabled(not running and bool(self._items))
+        self.turn_policy_combo.setEnabled((not running) and tools_ok)
+        self.max_turns_spin.setEnabled((not running) and tools_ok and is_custom)
+        self.max_trials_spin.setEnabled((not running) and tools_ok and is_custom)
         self.timeout_spin.setEnabled(not running)
-        self.restore_auto_button.setEnabled((not running) and is_custom)
+        self.restore_auto_button.setEnabled((not running) and tools_ok and is_custom)
         has_selected = bool(self.selected_row_indices())
         has_output = bool(self.output_dir_edit.text().strip()) and (
             self.save_export_checkbox.isChecked() or self.save_project_checkbox.isChecked()
         )
         self.start_button.setEnabled((not running) and self._connection_ready and has_selected and has_output)
-        self.pause_button.setEnabled(running)
-        self.cancel_button.setEnabled(running)
+        cancelling = self._runner is not None and self._runner.cancel_event.is_set()
+        self.pause_button.setEnabled(running and not cancelling)
+        self.cancel_button.setEnabled(running and not cancelling)
         self.retry_failed_button.setEnabled((not running) and self._connection_ready and bool(self._failed_row_indices()) and has_output)
 
     def set_items(self, items: list[BatchItemInput], *, source_folder: Path | None = None) -> None:
         self._items = list(items)
         self._results.clear()
         self._active_row_indices = []
+        self._current_step = None
         self._last_summary = None
         self._last_error_message = ""
         self._source_folder = source_folder
@@ -1420,9 +1553,7 @@ class BatchRetouchDialog(QDialog):
             self.cloud_calls_spin.setValue(max(5, min(500, len(self._items) * auto_cap)))
         self.progress_bar.setRange(0, max(1, len(self._items)))
         self.progress_bar.setValue(0)
-        self.status_label.setText(
-            f"已加载 {len(self._items)} 张待处理项目。" if zh else f"Loaded {len(self._items)} item(s) ready for batch retouching."
-        )
+        self._refresh_status_summary_text()
         self._refresh_outcome_summary()
         self._apply_outcome_filter()
         self._sync_controls()
@@ -1439,6 +1570,8 @@ class BatchRetouchDialog(QDialog):
             key = res.status if res is not None else "pending"
             self._style_status_cell(row, key)
             self._update_row_tooltips(row)
+        if self._running and self._current_step is not None:
+            self._on_turn_progress(*self._current_step)
 
     def choose_folder(self) -> None:
         zh = self._lang == "zh"
@@ -1517,7 +1650,7 @@ class BatchRetouchDialog(QDialog):
                 if not cloud_usd.is_finite() or cloud_usd <= 0:
                     raise ValueError("Cloud batch USD cap must be positive.")
                 cloud_reserve = min(cloud_usd, Decimal("0.01"))
-        turn_policy = str(self.turn_policy_combo.currentData() or "auto")
+        turn_policy = str(self.turn_policy_combo.currentData() or "auto") if self._supports_tools else "auto"
         return BatchConfig(
             output_dir=Path(self.output_dir_edit.text().strip()),
             export_format=str(self.format_combo.currentData() or "jpeg"),  # type: ignore[arg-type]
@@ -1528,8 +1661,8 @@ class BatchRetouchDialog(QDialog):
             goal=self.goal_edit.text().strip(),
             starting_preset=self.preset_combo.currentData(),
             turn_policy=turn_policy,  # type: ignore[arg-type]
-            custom_max_turns=int(self.max_turns_spin.value()) if turn_policy == "custom" else None,
-            custom_max_trials=int(self.max_trials_spin.value()) if turn_policy == "custom" else None,
+            custom_max_turns=int(self.max_turns_spin.value()) if (self._supports_tools and turn_policy == "custom") else None,
+            custom_max_trials=int(self.max_trials_spin.value()) if (self._supports_tools and turn_policy == "custom") else None,
             per_photo_timeout_seconds=float(self.timeout_spin.value()),
             cloud_max_calls=int(self.cloud_calls_spin.value()) if self._is_cloud else None,
             cloud_max_usd=cloud_usd,
@@ -1539,15 +1672,22 @@ class BatchRetouchDialog(QDialog):
     def _confirm_batch_start(self, count: int, config: BatchConfig) -> bool:
         zh = self._lang == "zh"
         auto_cap = auto_turn_limit_for_protocol(self._active_protocol)
-        turns_desc = (
-            (f"自适应 Auto（安全上限 {auto_cap} 轮/张）" if zh else f"Auto adaptive (cap {auto_cap} turns/photo)")
-            if config.turn_policy == "auto"
-            else (
-                f"自定义上限 {config.custom_max_turns} 轮/张"
+        if not self._is_cloud and not self._supports_tools:
+            turns_desc = (
+                "单轮核验模式（1 轮/张，不支持多轮工具调用）"
                 if zh
-                else f"Custom cap {config.custom_max_turns} turns/photo"
+                else "Single-turn verified mode (1 turn/photo; no multi-turn tools)"
             )
-        )
+        else:
+            turns_desc = (
+                (f"自适应 Auto（安全上限 {auto_cap} 轮/张）" if zh else f"Auto adaptive (cap {auto_cap} turns/photo)")
+                if config.turn_policy == "auto"
+                else (
+                    f"自定义上限 {config.custom_max_turns} 轮/张"
+                    if zh
+                    else f"Custom cap {config.custom_max_turns} turns/photo"
+                )
+            )
         artifacts = []
         if config.save_export:
             artifacts.append(config.export_format.upper())
@@ -1559,8 +1699,11 @@ class BatchRetouchDialog(QDialog):
             budget_line = (
                 f"云端批次硬预算：最多 {config.cloud_max_calls} 次调用{usd_txt}（到达即安全停住，保留已完成照片）。"
                 if zh
-                else f"Cloud hard budget: max {config.cloud_max_calls} calls{usd_txt} (stops safely when reached; completed outputs are preserved)."
+                else f"Cloud hard budget: max {config.cloud_max_calls} calls{usd_txt} (completed outputs are preserved)."
             )
+            if config.turn_policy == "auto" or (config.custom_max_turns or 1) > 1:
+                budget_line += " " + agent_retry_notice(self._lang)
+                budget_line += " 重试计入总调用次数。" if zh else " Retries count toward this limit."
         else:
             budget_line = (
                 "本机 Ollama：无 API 费用，受单张轮次上限、超时与暂停/取消控制。"
@@ -1604,13 +1747,30 @@ class BatchRetouchDialog(QDialog):
             return False
         if not skip_confirm and not self._confirm_batch_start(len(indices), config):
             return False
+        if not self._is_cloud and self._inference_lock is not None and self._inference_lock.locked():
+            zh = self._lang == "zh"
+            QMessageBox.warning(
+                self,
+                self.windowTitle(),
+                "另一个本地 AI 任务正在运行，请等待其完成后再启动批量修图。"
+                if zh
+                else "Another local AI operation is still running. Wait for it to finish before starting a batch.",
+            )
+            return False
         try:
-            adapter, _ = self._adapter_factory()
+            adapter, api_cfg = self._adapter_factory()
         except Exception as exc:
             QMessageBox.warning(self, self.windowTitle(), str(exc))
             return False
 
+        prep_fn = (
+            self._runtime_preparer_factory(api_cfg)
+            if self._runtime_preparer_factory is not None
+            else None
+        )
+        lock_obj = self._inference_lock if getattr(api_cfg, "protocol", "") == "ollama" else None
         self._active_row_indices = indices
+        self._current_step = None
         selected_items = [self._items[row] for row in indices]
         self._last_output_dir = config.output_dir
         self._runner = BatchRetouchRunner(
@@ -1620,6 +1780,10 @@ class BatchRetouchDialog(QDialog):
             playbook=self._playbook,
             style_memory_snippet=self._style_memory_snippet,
             style_profile=self._style_profile,
+            scene_style_snapshot=self._scene_style_snapshot,
+            user_presets=self._user_presets,
+            prepare_runtime=prep_fn,
+            inference_lock=lock_obj,
         )
         self._worker = _BatchWorker(self._runner)
         self._worker.signals.itemStarted.connect(self._on_item_started)
@@ -1660,7 +1824,7 @@ class BatchRetouchDialog(QDialog):
         return self.start_batch(row_indices=failed)
 
     def toggle_pause(self) -> None:
-        if self._runner is None or not self._running:
+        if self._runner is None or not self._running or self._runner.cancel_event.is_set():
             return
         zh = self._lang == "zh"
         if self._runner.is_paused:
@@ -1670,16 +1834,15 @@ class BatchRetouchDialog(QDialog):
         else:
             self._runner.pause()
             self.pause_button.setText("继续" if zh else "Resume")
-            self.status_label.setText(
-                "已请求暂停：当前照片完成后将停在队列边界。" if zh else "Pause requested: pausing after current photo completes."
-            )
+        self.pause_button.setAccessibleName(self.pause_button.text())
+        self._refresh_status_summary_text()
 
     def cancel_batch(self) -> None:
         if self._runner is None or not self._running:
             return
-        zh = self._lang == "zh"
         self._runner.cancel()
-        self.status_label.setText("正在取消批次…" if zh else "Cancelling batch…")
+        self._sync_controls()
+        self._refresh_status_summary_text()
 
     def _on_item_started(self, batch_idx: int) -> None:
         if not (0 <= batch_idx < len(self._active_row_indices)):
@@ -1687,26 +1850,25 @@ class BatchRetouchDialog(QDialog):
         row = self._active_row_indices[batch_idx]
         if not (0 <= row < len(self._items)) or row >= self.queue_table.rowCount():
             return
-        zh = self._lang == "zh"
-        self._style_status_cell(row, "running")
+        self._on_turn_progress(batch_idx, 0, 0, "")
         if not self.queue_table.isRowHidden(row):
             self.queue_table.selectRow(row)
         if self.current_selected_row() == row and self.is_gate_disclosure_expanded():
             self._refresh_gate_disclosure()
-        clean_name = _sanitize_disclosure_text(self._items[row].display_name)
-        self.status_label.setText(
-            f"正在处理第 {batch_idx + 1}/{len(self._active_row_indices)} 张：{clean_name}"
-            if zh
-            else f"Processing {batch_idx + 1}/{len(self._active_row_indices)}: {clean_name}"
-        )
 
     def _on_turn_progress(self, batch_idx: int, turn: int, max_turns: int, label: str) -> None:
-        if not (0 <= batch_idx < len(self._active_row_indices)):
+        if not self._running or not (0 <= batch_idx < len(self._active_row_indices)):
             return
         row = self._active_row_indices[batch_idx]
-        if not (0 <= row < len(self._items)) or row >= self.queue_table.rowCount():
+        if not (0 <= row < len(self._items)) or row >= self.queue_table.rowCount() or row in self._results:
             return
+        self._current_step = (batch_idx, turn, max_turns, label)
         zh = self._lang == "zh"
+        self._refresh_status_summary_text()
+        if not turn:
+            self._style_status_cell(row, "running")
+            self._update_row_tooltips(row)
+            return
         self._style_status_cell(
             row,
             "running",
@@ -1718,9 +1880,9 @@ class BatchRetouchDialog(QDialog):
         if label:
             detail_cell = self.queue_table.item(row, 4)
             if detail_cell is not None:
-                detail_cell.setText(_sanitize_disclosure_text(label))
+                detail_cell.setText(_sanitize_disclosure_text(agent_step_label(label, zh)))
             self._update_row_tooltips(row)
-        if self.current_selected_row() == row and self.is_gate_disclosure_expanded():
+        if self.current_selected_row() == row:
             self._refresh_gate_disclosure()
 
     def _on_item_finished(self, batch_idx: int, result: BatchItemResult) -> None:
@@ -1729,6 +1891,7 @@ class BatchRetouchDialog(QDialog):
         row = self._active_row_indices[batch_idx]
         if not (0 <= row < len(self._items)) or row >= self.queue_table.rowCount():
             return
+        self._current_step = None
         self._results[row] = result
         self._style_status_cell(row, result.status)
         score_str = f" · {result.score:.1f}" if result.score is not None else ""
@@ -1741,28 +1904,35 @@ class BatchRetouchDialog(QDialog):
             detail_cell.setText(_sanitize_disclosure_text(result.error or result.summary))
         self._update_row_tooltips(row)
         self.progress_bar.setValue(batch_idx + 1)
+        self._refresh_status_summary_text()
         self._refresh_outcome_summary()
         self._apply_outcome_filter()
 
     def _on_batch_finished(self, summary: BatchRunSummary) -> None:
-        self._running = False
-        self._runner = None
-        self._worker = None
         self._last_summary = summary
         self._last_error_message = ""
-        zh = self._lang == "zh"
-        self._refresh_status_summary_text()
-        self.pause_button.setText("暂停" if zh else "Pause")
-        self._refresh_outcome_summary()
-        self._apply_outcome_filter()
-        self._sync_controls()
+        self._finish_batch()
 
     def _on_batch_error(self, message: str) -> None:
+        self._last_summary = None
+        self._last_error_message = sanitize_batch_text(message) or "Batch processing failed."
+        # An unexpected worker exit never emits itemFinished for the active photo.
+        # Keep earlier results and leave untouched rows available for a later run.
+        if self._current_step is not None:
+            index, turn, _, _ = self._current_step
+            item = self._items[self._active_row_indices[index]]
+            self._on_item_finished(index, BatchItemResult(
+                item.source_path, item.kind, "failed", turns_used=turn, error=self._last_error_message,
+            ))
+        self._finish_batch()
+
+    def _finish_batch(self) -> None:
+        self._current_step = None
         self._running = False
         self._runner = None
         self._worker = None
-        self._last_summary = None
-        self._last_error_message = str(message)
+        self.pause_button.setText("暂停" if self._lang == "zh" else "Pause")
+        self.pause_button.setAccessibleName(self.pause_button.text())
         self._refresh_status_summary_text()
         self._refresh_outcome_summary()
         self._apply_outcome_filter()

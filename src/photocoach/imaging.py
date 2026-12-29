@@ -544,6 +544,47 @@ def align_preview_to_composition(
 _DEFAULT_DECODE_RAW = decode_raw
 
 
+def probe_raw_oriented_size(path: str | Path, *, cancel=None) -> tuple[int, int] | None:
+    """Read oriented visible (width, height) from RAW headers without decoding pixels.
+
+    Returns None when decode_raw is monkeypatched or headers cannot be read safely.
+    """
+    if cancel is not None and cancel.is_set():
+        raise CancelledError()
+    if decode_raw is not _DEFAULT_DECODE_RAW:
+        return None
+    try:
+        source = Path(path).expanduser().resolve(strict=True)
+    except OSError:
+        return None
+    if not is_supported_raw_suffix(source) or not source.is_file():
+        return None
+    import rawpy
+
+    libraw_error = getattr(rawpy, "LibRawError", ())
+    if not (isinstance(libraw_error, type) and issubclass(libraw_error, BaseException)):
+        libraw_error = None
+    catch_errors: tuple[type[BaseException], ...] = (OSError, ValueError, RuntimeError, AttributeError, TypeError)
+    if libraw_error is not None:
+        catch_errors = (*catch_errors, libraw_error)
+    try:
+        with source.open("rb") as stream, rawpy.imread(stream) as raw:
+            sizes = raw.sizes
+            pixel_aspect = getattr(sizes, "pixel_aspect", 1.0)
+            if pixel_aspect is not None and abs(float(pixel_aspect) - 1.0) > 1e-6:
+                return None
+            width = int(sizes.width)
+            height = int(sizes.height)
+            flip = int(sizes.flip)
+    except catch_errors:
+        return None
+    if cancel is not None and cancel.is_set():
+        raise CancelledError()
+    if width < 1 or height < 1:
+        return None
+    return (height, width) if (flip & 4) else (width, height)
+
+
 def _validate_rgb(image: np.ndarray) -> np.ndarray:
     image = np.asarray(image)
     if image.ndim != 3 or image.shape[2] != 3 or image.shape[0] == 0 or image.shape[1] == 0:
@@ -1177,7 +1218,14 @@ class DecodedCache:
     """
 
     def __init__(self, max_entries: int = 2, *, max_bytes: int = 512 * 1024 * 1024) -> None:
-        if max_entries < 1 or max_bytes < 1:
+        if (
+            isinstance(max_entries, bool)
+            or not isinstance(max_entries, int)
+            or isinstance(max_bytes, bool)
+            or not isinstance(max_bytes, int)
+            or max_entries < 1
+            or max_bytes < 1
+        ):
             raise ValueError("The cache must allow at least one entry.")
         self.max_entries = max_entries
         self.max_bytes = max_bytes
@@ -1202,18 +1250,20 @@ class DecodedCache:
 
     def trim_to(self, max_bytes: int) -> None:
         """Release LRU decodes to make room for worker-owned derived pixels."""
-        if max_bytes < 0:
+        if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 0:
             raise ValueError("The cache byte limit cannot be negative.")
         with self._lock:
             while self._entries and self.retained_bytes > max_bytes:
                 self._drop_oldest()
 
-    def peek_loaded(self, photo_id: str, options: RawOptions) -> DecodedPhoto | None:
-        """Return an already-decoded cached entry for (photo_id, options) without disk I/O."""
+    def peek_loaded(self, photo_id: str, options: RawOptions | None = None) -> DecodedPhoto | None:
+        """Return an already-decoded entry for photo_id without disk I/O (prefers half_size=True)."""
+        if not isinstance(photo_id, str) or not photo_id:
+            return None
         with self._lock:
             fallback = None
             for photo in reversed(self._entries.values()):
-                if photo.metadata.get("sha256") == photo_id and photo.options == options:
+                if photo.metadata.get("sha256") == photo_id and (options is None or photo.options == options):
                     if photo.half_size:
                         return photo
                     fallback = photo
@@ -1221,10 +1271,14 @@ class DecodedCache:
 
     def get(self, path: str | Path, options: RawOptions = RawOptions(), *, half_size: bool = True,
             expected_bytes: int = 0, before_decode=None, cancel=None) -> DecodedPhoto:
+        if isinstance(expected_bytes, bool) or not isinstance(expected_bytes, int) or expected_bytes < 0:
+            raise ValueError("Expected decode bytes must be a non-negative integer.")
         if cancel is not None and cancel.is_set():
             raise CancelledError()
         source = Path(path).expanduser().resolve(strict=True)
-        key = (source, _fingerprint(source), options, bool(half_size), PIPELINE_VERSION)
+        fp = _fingerprint(source)
+        half_flag = bool(half_size)
+        key = (source, fp, options, half_flag, PIPELINE_VERSION)
         # Serialize raw operations for this cache; call only from a worker.
         with self._lock:
             if cancel is not None and cancel.is_set():
@@ -1237,23 +1291,35 @@ class DecodedCache:
                 raise MemoryError("Full detail exceeds the linear cache budget. Quick preview remains available.")
             if cancel is not None and cancel.is_set():
                 raise CancelledError()
+            # Infer trim_expected from a cached same-(source, fp, half_size) entry for pre-decode trimming only.
+            trim_expected = expected_bytes
+            if trim_expected == 0:
+                for entry_key, entry_photo in reversed(self._entries.items()):
+                    if (
+                        entry_key[0] == source
+                        and entry_key[1] == fp
+                        and entry_key[3] == half_flag
+                        and entry_key[4] == PIPELINE_VERSION
+                    ):
+                        trim_expected = entry_photo.linear_rgb.nbytes
+                        break
             # Let the serial worker release derived arrays before a new RAW
             # allocation. The callback must not call back into this cache.
             if before_decode is not None:
                 before_decode()
-            if not half_size:
+            if not half_flag:
                 # Release a previous full reconstruction before allocating another.
                 for old_key in list(self._entries):
                     if not self._entries[old_key].half_size:
                         del self._entries[old_key]
                         self.eviction_count += 1
                         self.full_identity = None
-            while self._entries and self.retained_bytes + expected_bytes > self.max_bytes:
+            while self._entries and self.retained_bytes + trim_expected > self.max_bytes:
                 self._drop_oldest()
             if cancel is not None and decode_raw is _DEFAULT_DECODE_RAW:
-                decoded = decode_raw(source, options, half_size=half_size, cancel=cancel)
+                decoded = decode_raw(source, options, half_size=half_flag, cancel=cancel)
             else:
-                decoded = decode_raw(source, options, half_size=half_size)
+                decoded = decode_raw(source, options, half_size=half_flag)
             if cancel is not None and cancel.is_set():
                 raise CancelledError()
             self.decode_count += 1
@@ -1263,7 +1329,7 @@ class DecodedCache:
                     self.retained_bytes + decoded.linear_rgb.nbytes > self.max_bytes):
                 self._drop_oldest()
             self._entries[key] = decoded
-            if not half_size:
+            if not half_flag:
                 self.full_identity = (decoded.metadata["sha256"], options)
             self.high_water_bytes = max(self.high_water_bytes, self.retained_bytes)
             return decoded

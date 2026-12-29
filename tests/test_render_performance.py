@@ -1739,3 +1739,94 @@ def test_round40_scratch_stage_detail_composition_parallel_and_parity(monkeypatc
     render_region(big_src, vals_hvy, DetailRequest(1, sz_big, roi_big, step=1), workers=4)
     assert pools and pools[-1].nbytes < 200 * 1024 * 1024
 
+
+def test_round52_decoded_cache_validation_peek_inferred_trim_and_size_probe(monkeypatch, tmp_path):
+    from pathlib import Path
+    import sys
+    from types import SimpleNamespace
+    import photocoach.imaging as imaging
+    from photocoach.imaging import DecodedCache, DecodedPhoto, RawOptions, probe_raw_oriented_size
+
+    # 1. DecodedCache rejects bool / non-int / negative capacity and budget parameters.
+    for bad_cap in (0, -1, True, 2.5, "2"):
+        with pytest.raises(ValueError, match="at least one entry"):
+            DecodedCache(max_entries=bad_cap)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="at least one entry"):
+            DecodedCache(max_bytes=bad_cap)  # type: ignore[arg-type]
+    cache = DecodedCache(max_entries=2, max_bytes=10000)
+    for bad_trim in (-1, True, 1.5, "10"):
+        with pytest.raises(ValueError, match="negative"):
+            cache.trim_to(bad_trim)  # type: ignore[arg-type]
+    raw_file = tmp_path / "r52.ARW"
+    raw_file.write_bytes(b"synthetic-r52")
+    for bad_exp in (-1, True, 1.5, "10"):
+        with pytest.raises(ValueError, match="non-negative integer"):
+            cache.get(raw_file, expected_bytes=bad_exp)  # type: ignore[arg-type]
+
+    # 2. Inferred pre-decode trim on expected_bytes=0 + peek_loaded(photo_id, options=None).
+    arr = np.full((32, 32, 3), 0.2, dtype=np.float32)  # 12,288 bytes
+    arr.setflags(write=False)
+
+    def fake_decode(source, options=RawOptions(), *, half_size=True, cancel=None):
+        return DecodedPhoto(
+            arr,
+            {"sha256": "id-r52", "visible_size": [64, 64], "output_size": [32, 32], "half_size": half_size, "orientation_flip": 0},
+            options,
+            half_size,
+            Path(source),
+        )
+
+    monkeypatch.setattr(imaging, "decode_raw", fake_decode)
+    trim_cache = DecodedCache(max_entries=3, max_bytes=arr.nbytes)
+    p0 = trim_cache.get(raw_file, RawOptions("camera"), half_size=True)
+    assert trim_cache.peek_loaded("id-r52") is p0
+    assert trim_cache.peek_loaded("id-r52", RawOptions("custom", (1.2, 1.0, 1.0))) is None
+    assert trim_cache.peek_loaded("id-r52", None) is p0
+    # Second WB decode with expected_bytes=0 infers arr.nbytes from same (source, fp, half_size) and evicts BEFORE decode.
+    trim_cache.get(raw_file, RawOptions("custom", (1.2, 1.0, 1.0)), half_size=True)
+    assert trim_cache.eviction_count == 1
+    assert trim_cache.retained_bytes == arr.nbytes
+
+    # 3. probe_raw_oriented_size honors monkeypatched decode_raw, cancellation, and orientation flip.
+    assert probe_raw_oriented_size(raw_file) is None
+    pre_cancel = threading.Event()
+    pre_cancel.set()
+    with pytest.raises(CancelledError):
+        probe_raw_oriented_size(raw_file, cancel=pre_cancel)
+
+    monkeypatch.undo()
+    imread_modes = []
+
+    class FakeSizesRaw:
+        sizes = SimpleNamespace(width=6000, height=4000, flip=6)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_imread(stream):
+        imread_modes.append((stream.mode, stream.readable(), stream.writable()))
+        return FakeSizesRaw()
+
+    monkeypatch.setitem(sys.modules, "rawpy", SimpleNamespace(imread=fake_imread))
+    assert probe_raw_oriented_size(raw_file) == (4000, 6000)
+    assert imread_modes == [("rb", True, False)]
+
+    class FakeNonSquareRaw(FakeSizesRaw):
+        sizes = SimpleNamespace(width=6000, height=4000, flip=0, pixel_aspect=1.5)
+
+    monkeypatch.setitem(sys.modules, "rawpy", SimpleNamespace(imread=lambda _s: FakeNonSquareRaw()))
+    assert probe_raw_oriented_size(raw_file) is None
+
+    class FakeIncompleteRaw(FakeSizesRaw):
+        sizes = SimpleNamespace(width=6000)
+
+    monkeypatch.setitem(sys.modules, "rawpy", SimpleNamespace(imread=lambda _s: FakeIncompleteRaw()))
+    assert probe_raw_oriented_size(raw_file) is None
+
+    bad_ext = tmp_path / "photo.jpg"
+    bad_ext.write_bytes(b"jpg")
+    assert probe_raw_oriented_size(bad_ext) is None
+

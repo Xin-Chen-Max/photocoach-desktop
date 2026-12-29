@@ -1,4 +1,4 @@
-"""Tests for PhotoCoach telemetry, OTel fallback, and 96-scenario v1 vs v2 evaluation harness."""
+"""Tests for PhotoCoach telemetry, OTel fallback, and 101-scenario v1 vs v2 evaluation harness."""
 from __future__ import annotations
 
 import http.client
@@ -534,8 +534,49 @@ def test_telemetry_clipping_grounding_sanitization_formatting_and_otel(monkeypat
     assert trial_attrs["clipping.neutral_blowout_trials"] == 0
 
 
+def test_raw_quality_set_replay_is_read_only_and_detects_changed_inputs(tmp_path, monkeypatch):
+    import pytest
+    from scripts import verify_coach_agent as verifier
+    from photocoach.agent_eval_fixtures import _render_scene
+
+    src = tmp_path / "private.ARW"
+    src.write_bytes(b"synthetic raw")
+    manifest = tmp_path / "cases.json"
+    case = dict(id="case-1", file=src.name, roi=[.34, .25, .65, .75], direction="increase")
+    manifest.write_text(json.dumps([case]), encoding="utf-8")
+
+    class Engine:
+        def load(self, path):
+            return SimpleNamespace(metadata={"sha256": verifier.sha256_file(path)}), None
+        def _source_size(self, state, *, for_detail):
+            return (96, 64)
+        def render_trial_values(self, state, values, *, source_size):
+            return _render_scene(np.full((64, 96, 3), .12, np.float32), source_size, values)
+        def clear(self):
+            pass
+
+    monkeypatch.setattr(verifier, "PreviewEngine", Engine)
+    result = verifier.run_quality_set(tmp_path, manifest, tmp_path / "one", sheets=True)
+    report = tmp_path / "one" / "report.json"
+    assert src.read_bytes() == b"synthetic raw" and result["sources_unchanged"] and not result["failures"]
+    assert src.name not in report.read_text(encoding="utf-8")
+    assert (tmp_path / "one" / "case-case-1.png").is_file()
+    trials = result["cases"][0]["trials"]
+    assert trials["target"]["roi_delta"] > 0 > trials["reverse"]["roi_delta"]
+    assert verifier.run_quality_set(tmp_path, manifest, tmp_path / "two", expect=report) == result
+    assert not list((tmp_path / "two").glob("*.png"))
+    manifest.write_text(json.dumps([dict(case, direction="decrease")]), encoding="utf-8")
+    with pytest.raises(ValueError, match="Reference inputs"):
+        verifier.run_quality_set(tmp_path, manifest, tmp_path / "changed", expect=report)
+    for invalid in ([case, case], [dict(case, file="../private.ARW")], [dict(case, roi=None)], []):
+        manifest.write_text(json.dumps(invalid), encoding="utf-8")
+        with pytest.raises(ValueError):
+            verifier.run_quality_set(tmp_path, manifest, tmp_path / "invalid")
+    assert not (tmp_path / "invalid").exists()
+
+
 def test_eval_benchmark_v2_beats_v1_and_writes_artifacts(tmp_path, monkeypatch):
-    assert len(EVAL_SCENARIOS) == 96
+    assert len(EVAL_SCENARIOS) == 101
     expected_categories = {
         "underexposure", "highlights", "color_cast", "abstention",
         "detail_gate", "self_repair", "memory_masks", "safety_fault",
@@ -544,7 +585,8 @@ def test_eval_benchmark_v2_beats_v1_and_writes_artifacts(tmp_path, monkeypatch):
         "roi_pointing", "vlm_fault_recovery", "inventory_introspection",
         "candidate_steering", "trajectory_style_guard", "context_budget",
         "channel_clipping_grounding", "curve_tonal_grounding", "shadow_crush_grounding",
-        "color_balance_grounding", "local_mask_stack_grounding", "batch_retouch_gate",
+        "color_balance_grounding", "local_mask_stack_grounding", "multi_action_convergence",
+        "batch_retouch_gate",
     }
     assert {s.category for s in EVAL_SCENARIOS} == expected_categories
 
@@ -558,10 +600,12 @@ def test_eval_benchmark_v2_beats_v1_and_writes_artifacts(tmp_path, monkeypatch):
     monkeypatch.setattr(socket, "create_connection", _no_network)
     import photocoach.credentials as creds
     monkeypatch.setattr(creds, "_load_api", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("No credential API loads")))
+    monkeypatch.setattr(creds, "_load_keychain_api", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("No Keychain loads")))
     monkeypatch.setattr(creds.WindowsCredentialStore, "read", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("No credential reads")))
+    monkeypatch.setattr(creds.MacOSKeychainStore, "read", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("No Keychain reads")))
 
     report = write_eval_report(tmp_path)
-    assert report["scenario_count"] == 96 and report["category_count"] == 29
+    assert report["scenario_count"] == 101 and report["category_count"] == 30
     v1 = report["v1_baseline"]
     v2 = report["v2_industrial_agent"]
     assert v2["scenario_pass_rate"] > v1["scenario_pass_rate"]
@@ -591,12 +635,13 @@ def test_eval_benchmark_v2_beats_v1_and_writes_artifacts(tmp_path, monkeypatch):
     assert v2["shadow_crush_grounding_rate"] == 1.0 and v1["shadow_crush_grounding_rate"] == 0.25
     assert v2["color_balance_grounding_rate"] == 1.0 and v1["color_balance_grounding_rate"] == 0.25
     assert v2["local_mask_stack_grounding_rate"] == 1.0 and v1["local_mask_stack_grounding_rate"] == 0.25
+    assert v2["multi_action_convergence_rate"] == 1.0 and v1["multi_action_convergence_rate"] == 0.25
     assert v2["batch_retouch_gate_rate"] == 1.0 and v1["batch_retouch_gate_rate"] == 0.0
     assert set(v2["category_summary"]) == expected_categories
     assert all(row["pass_rate"] == 1.0 for row in v2["category_summary"].values())
     assert (tmp_path / "benchmark.json").is_file() and (tmp_path / "benchmark.md").is_file()
     md = (tmp_path / "benchmark.md").read_text(encoding="utf-8")
-    assert "96 deterministic scenarios across 29 categories" in md
+    assert "101 deterministic scenarios across 30 categories" in md
     assert "| `advisory_restraint` | 4 | 0/4 | 4/4 | +4 |" in md
     assert "| `mcp_session` | 2 | 0/2 | 2/2 | +2 |" in md
     assert "| `preset_guidance` | 3 | 0/3 | 3/3 | +3 |" in md
@@ -612,7 +657,8 @@ def test_eval_benchmark_v2_beats_v1_and_writes_artifacts(tmp_path, monkeypatch):
     assert "| `shadow_crush_grounding` | 4 | 1/4 | 4/4 | +3 |" in md
     assert "| `color_balance_grounding` | 4 | 1/4 | 4/4 | +3 |" in md
     assert "| `local_mask_stack_grounding` | 4 | 1/4 | 4/4 | +3 |" in md
-    assert "| `batch_retouch_gate` | 4 | 0/4 | 4/4 | +4 |" in md
+    assert "| `multi_action_convergence` | 4 | 1/4 | 4/4 | +3 |" in md
+    assert "| `batch_retouch_gate` | 5 | 0/5 | 5/5 | +5 |" in md
 
 
 def test_eval_cli_script_and_mock_follow_up_verdict_alignment(tmp_path):
@@ -625,7 +671,7 @@ def test_eval_cli_script_and_mock_follow_up_verdict_alignment(tmp_path):
         errors="replace",
     )
     assert proc.returncode == 0, proc.stderr
-    assert "96 deterministic scenarios across 29 categories" in proc.stdout
+    assert "101 deterministic scenarios across 30 categories" in proc.stdout
     assert (out_dir / "benchmark.json").is_file() and (out_dir / "benchmark.md").is_file()
 
     # Check trajectory_guard telemetry idempotency, path sanitization, and EN/ZH formatting
@@ -1375,14 +1421,16 @@ def test_telemetry_shadow_grounding_sanitization_formatting_and_otel(monkeypatch
     for mod_name in (
         "coach_grounding.py", "coach_mask_grounding.py", "coach_scoring.py",
         "coach_agent.py", "agent_tools.py", "coach.py", "api_coach.py",
-        "agent_runtime.py", "telemetry.py", "agent_eval.py",
+        "agent_runtime.py", "agent_runtime_grounding.py", "agent_runtime_diagnostics.py", "telemetry.py",
+        "agent_eval_fixtures.py", "agent_eval_grounding.py",
+        "agent_eval_transports.py", "agent_eval_verifiers.py", "agent_eval.py",
     ):
         tree = ast.parse((pkg_dir / mod_name).read_text(encoding="utf-8"), filename=mod_name)
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     assert "PySide6" not in alias.name, f"{mod_name} imports PySide6"
-                    assert not alias.name.endswith("histogram"), f"{mod_name} imports histogram"
+                    assert "histogram" not in alias.name.split("."), f"{mod_name} imports histogram"
             elif isinstance(node, ast.ImportFrom):
                 mod = node.module or ""
                 names = [alias.name for alias in node.names]
@@ -1823,6 +1871,7 @@ def test_grounding_specs_enum_parity_formatting_and_otel_hardening(monkeypatch):
     import pytest
     from photocoach.agent_runtime import replay_run_record
     from photocoach.coach_agent import (
+        BACKDROP_BLEED_KINDS,
         COLOR_BALANCE_KINDS,
         COLOR_CAST_DIRECTIONS,
         CURVE_STATUS_KINDS,
@@ -1835,6 +1884,7 @@ def test_grounding_specs_enum_parity_formatting_and_otel_hardening(monkeypatch):
         GROUNDING_DIAG_PREFIXES,
         GROUNDING_SPECS,
         GROUNDING_SPECS_BY_NAME,
+        _VALID_BACKDROP_BLEED_KINDS,
         _VALID_CLIP_KINDS,
         _VALID_COLOR_BALANCE_KINDS,
         _VALID_COLOR_CAST_DIRECTIONS,
@@ -1862,18 +1912,22 @@ def test_grounding_specs_enum_parity_formatting_and_otel_hardening(monkeypatch):
     assert _VALID_COLOR_BALANCE_KINDS == frozenset(COLOR_BALANCE_KINDS)
     assert _VALID_COLOR_CAST_DIRECTIONS == frozenset(COLOR_CAST_DIRECTIONS)
     assert _VALID_MASK_STACK_KINDS == frozenset(MASK_STACK_KINDS)
+    assert _VALID_BACKDROP_BLEED_KINDS == frozenset(BACKDROP_BLEED_KINDS)
     assert len(GROUNDING_DIAG_PREFIXES) == 10
     for spec in GROUNDING_SPECS:
         assert spec.en_prefix.rstrip() in GROUNDING_DIAG_PREFIXES
         assert spec.zh_prefix in GROUNDING_DIAG_PREFIXES
 
-    # Leaf purity: telemetry.py must never import coach_agent, agent_runtime, PySide6, or histogram.
-    tel_tree = ast.parse(
-        (Path(__file__).resolve().parents[1] / "src" / "photocoach" / "telemetry.py").read_text(encoding="utf-8")
-    )
+    # Leaf purity: telemetry.py must never import coach_agent, agent_runtime*, PySide6, or histogram,
+    # and no src/photocoach module may import private _VALID_* constants from telemetry.
+    src_pkg_dir = Path(__file__).resolve().parents[1] / "src" / "photocoach"
+    tel_tree = ast.parse((src_pkg_dir / "telemetry.py").read_text(encoding="utf-8"))
     forbidden_mods = (
         "coach_grounding", "coach_mask_grounding", "coach_scoring",
-        "coach_agent", "agent_runtime", "PySide6", "histogram",
+        "coach_agent", "agent_runtime", "agent_runtime_grounding", "agent_runtime_diagnostics",
+        "agent_eval", "agent_eval_fixtures", "agent_eval_grounding",
+        "agent_eval_transports", "agent_eval_verifiers",
+        "PySide6", "histogram",
     )
     for node in ast.walk(tel_tree):
         if isinstance(node, ast.ImportFrom):
@@ -1886,6 +1940,12 @@ def test_grounding_specs_enum_parity_formatting_and_otel_hardening(monkeypatch):
             for alias in node.names:
                 for forbidden in forbidden_mods:
                     assert forbidden not in alias.name.split("."), f"telemetry.py imports {alias.name}"
+    for py_path in sorted(src_pkg_dir.glob("*.py")):
+        py_tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=py_path.name)
+        for node in ast.walk(py_tree):
+            if isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[-1] == "telemetry":
+                bad_priv = [alias.name for alias in node.names if alias.name.startswith("_VALID_")]
+                assert not bad_priv, f"{py_path.name} imports private {bad_priv} from telemetry"
 
     # Uniform 0..10_000 int bound & strict non-float int check across clipping, shadow & curve.
     clip_clean = sanitize_grounding_block(GROUNDING_SPECS_BY_NAME["clipping_grounding"], {
@@ -2010,6 +2070,664 @@ def test_grounding_specs_enum_parity_formatting_and_otel_hardening(monkeypatch):
     assert attrs["curve.midtone_max_slope"] == 10_000.0
 
 
+def test_round50_telemetry_conflict_convergence_purity_and_otel(monkeypatch):
+    from dataclasses import dataclass, field
+    from photocoach.coach_actions import ACTION_CONFLICT_CODES
+    from photocoach.telemetry import (
+        _VALID_ACTION_CONFLICT_CODES,
+        _VALID_CONVERGENCE_STATES,
+    )
+
+    assert _VALID_ACTION_CONFLICT_CODES == frozenset(ACTION_CONFLICT_CODES)
+    assert _VALID_CONVERGENCE_STATES == frozenset({
+        "initial", "progressing", "repaired", "regressed",
+        "dropped_prior_edits", "converged", "oscillating",
+    })
+    tel_src = (Path(__file__).resolve().parents[1] / "src" / "photocoach" / "telemetry.py").read_text(encoding="utf-8")
+    assert len(tel_src.splitlines()) <= 2000
+    assert "# noqa" not in tel_src
+
+    diag = summarize_trace_diagnostics({
+        "run_id": "r50-san",
+        "decision": "recommend",
+        "fault_recovery": {
+            "action_conflicts_blocked": 2,
+            "action_conflict_kinds": (
+                ["exposure_curve_conflict", "bogus", "C:/secret.ARW", ["bad"]]
+                + ["exposure_curve_conflict"] * 9 + ["no_op_mask"]
+            ),
+            "partial_reedit_drops": 1,
+            "reedit_convergences": 1,
+            "forced_final_reason": "reedit_converged",
+        },
+    })
+    fr = diag["fault_recovery"]
+    assert fr["action_conflicts_blocked"] == 2
+    assert fr["action_conflict_kinds"] == ["exposure_curve_conflict", "no_op_mask"]
+    assert fr["partial_reedit_drops"] == 1
+    assert fr["reedit_convergences"] == 1
+    txt_en = format_run_diagnostics_text([diag], zh=False)
+    txt_zh = format_run_diagnostics_text([diag], zh=True)
+    assert "action conflicts=2" in txt_en and "re-edit drops=1" in txt_en and "re-edit converged=1" in txt_en
+    assert "re-edit converged" in txt_en
+    assert "参数冲突拦截=2" in txt_zh and "重编遗漏提示=1" in txt_zh and "重编收敛=1" in txt_zh and "强制收敛=重编已收敛" in txt_zh
+
+    recorded: list[tuple[str, dict]] = []
+
+    class _FakeSpanCtx:
+        def __init__(self, name, attributes=None):
+            self._name = name
+            self._attrs = dict(attributes or {})
+
+        def __enter__(self):
+            recorded.append((self._name, self._attrs))
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    fake_trace = types.SimpleNamespace(get_tracer=lambda _n: types.SimpleNamespace(start_as_current_span=_FakeSpanCtx))
+    monkeypatch.setitem(sys.modules, "opentelemetry", types.SimpleNamespace(trace=fake_trace))
+    monkeypatch.setitem(sys.modules, "opentelemetry.trace", fake_trace)
+
+    @dataclass
+    class _Span:
+        node: str
+        name: str
+        status: str = "ok"
+        duration_ms: float = 1.0
+        input_tokens: int | None = None
+        output_tokens: int | None = None
+        detail: dict = field(default_factory=dict)
+
+    assert export_otel_spans("r50-otel", (
+        _Span("trial_render", "propose_and_preview_trial", status="blocked", detail={
+            "error": "action_conflict",
+            "conflict_codes": ["exposure_curve_conflict", "bogus", {}, "exposure_curve_conflict"],
+        }),
+        _Span("trial_render", "empty", detail={"conflict_codes": ["bogus", 7]}),
+        _Span("trial_render", "all_codes", detail={"conflict_codes": list(ACTION_CONFLICT_CODES) * 3}),
+        _Span("reflect", "reedit_converged", detail={"convergence_state": "converged"}),
+        _Span("reflect", "bad_conv", detail={"convergence_state": "bogus"}),
+    )) is True
+    by_name = dict(recorded)
+    assert by_name["photocoach.agent.trial_render.propose_and_preview_trial"]["conflict.codes_count"] == 1
+    assert "conflict.codes_count" not in by_name["photocoach.agent.trial_render.empty"]
+    assert by_name["photocoach.agent.trial_render.all_codes"]["conflict.codes_count"] == len(ACTION_CONFLICT_CODES)
+    assert by_name["photocoach.agent.reflect.reedit_converged"]["convergence.state"] == "converged"
+    assert "convergence.state" not in by_name["photocoach.agent.reflect.bad_conv"]
 
 
+def test_agent_eval_module_split_reexports_dag_purity_and_line_cap():
+    import ast
+    import re
+    import typing
 
+    from photocoach import (
+        agent_eval,
+        agent_eval_fixtures,
+        agent_eval_grounding,
+        agent_eval_transports,
+        agent_eval_verifiers,
+    )
+
+    pkg_dir = Path(__file__).resolve().parents[1] / "src" / "photocoach"
+    split_mods = (
+        agent_eval_fixtures,
+        agent_eval_grounding,
+        agent_eval_transports,
+        agent_eval_verifiers,
+        agent_eval,
+    )
+    split_files = tuple(f"{m.__name__.rsplit('.', 1)[-1]}.py" for m in split_mods)
+    for fname in split_files:
+        text = (pkg_dir / fname).read_text(encoding="utf-8")
+        assert len(text.splitlines()) <= 2000, f"{fname} exceeds 2,000-line soft cap"
+        assert "noqa" not in text.lower(), f"{fname} must not contain noqa comments"
+        assert not re.search(r"\btype\s*:\s*ignore\b", text, re.I), f"{fname} must not contain type: ignore comments"
+
+    def _target_names(target: ast.expr) -> list[str]:
+        if isinstance(target, ast.Name):
+            return [target.id]
+        if isinstance(target, (ast.Tuple, ast.List)):
+            out: list[str] = []
+            for elt in target.elts:
+                out.extend(_target_names(elt))
+            return out
+        return []
+
+    # Duplicate-definition guard across all 5 split modules + public re-export identity on agent_eval.
+    seen_defs: dict[str, str] = {}
+    type_alias_cls = getattr(ast, "TypeAlias", ())
+    for mod in split_mods:
+        mod_short = mod.__name__.rsplit(".", 1)[-1]
+        tree = ast.parse((pkg_dir / f"{mod_short}.py").read_text(encoding="utf-8"))
+        for node in tree.body:
+            names: list[str] = []
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                names = [node.name]
+            elif isinstance(node, ast.Assign):
+                for tgt in node.targets:
+                    names.extend(_target_names(tgt))
+            elif isinstance(node, ast.AnnAssign):
+                names = _target_names(node.target)
+            elif type_alias_cls and isinstance(node, type_alias_cls):
+                names = [node.name.id]
+            for name in names:
+                assert name not in seen_defs, (
+                    f"duplicate definition {name} in {seen_defs[name]} and {mod_short}"
+                )
+                seen_defs[name] = mod_short
+                if mod is not agent_eval and not name.startswith("_"):
+                    assert hasattr(agent_eval, name), f"agent_eval missing re-export {name}"
+                    assert getattr(agent_eval, name) is getattr(mod, name), f"identity mismatch for {name}"
+            if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+                typing.get_type_hints(getattr(mod, node.name))
+
+    compat_priv_names = (
+        "_FULL_RETOUCH_PASS1",
+        "_FULL_RETOUCH_PASS2",
+        "_ISOLATED_SILHOUETTE_MASK",
+        "_UNMASKED_ORB_MASK",
+        "_assert_follow_up_privacy",
+        "_build_scene_linear",
+        "_changes_count",
+        "_corner_fringe_error",
+        "_count_gemini_images",
+        "_extract_tool_response",
+        "_feedback_payload",
+        "_gemini_max_tokens",
+        "_gemini_raw_text",
+        "_gemini_text",
+        "_gemini_tool",
+        "_gemini_tools",
+        "_make_scenarios",
+        "_ollama_eval_final",
+        "_ollama_eval_tool",
+        "_prepare_scenario_run",
+        "_render_scene",
+        "_resolved_radial_isolated",
+        "_scenario_actions",
+        "_steering_anchor_values",
+        "_workflow_doc",
+    )
+    for compat_priv in compat_priv_names:
+        assert hasattr(agent_eval, compat_priv), f"agent_eval missing compatibility symbol {compat_priv}"
+        assert getattr(agent_eval, compat_priv) is getattr(agent_eval_fixtures, compat_priv), (
+            f"identity mismatch for {compat_priv}"
+        )
+
+    # Strict acyclic import DAG and headless purity (no UI, histogram, or dynamic imports).
+    ui_forbidden = {
+        "PySide6", "histogram", "app", "workspace_ui", "coach_view",
+        "preview_view", "theme", "i18n", "batch_ui", "importlib",
+    }
+    lower_forbidden = {
+        "coach_agent", "coach_grounding", "coach_mask_grounding", "coach_scoring",
+        "agent_memory", "presets", "snapshots", "budget", "project", "safe_io",
+    }
+    forbidden_by_file = {
+        "agent_eval_fixtures.py": ui_forbidden | {
+            "agent_runtime", "agent_tools", "batch_retouch",
+            "mcp_server", "telemetry", "coach_agent", "presets", "snapshots", "budget",
+            "project", "safe_io", "agent_eval_grounding", "agent_eval_transports",
+            "agent_eval_verifiers", "agent_eval",
+        },
+        "agent_eval_grounding.py": ui_forbidden | lower_forbidden | {
+            "agent_runtime", "agent_tools", "batch_retouch",
+            "mcp_server", "telemetry", "agent_eval_transports", "agent_eval_verifiers",
+            "agent_eval",
+        },
+        "agent_eval_transports.py": ui_forbidden | lower_forbidden | {
+            "agent_runtime", "agent_tools", "batch_retouch",
+            "mcp_server", "telemetry", "agent_eval_verifiers", "agent_eval",
+        },
+        "agent_eval_verifiers.py": ui_forbidden | {
+            "batch_retouch", "agent_eval",
+        },
+        "agent_eval.py": ui_forbidden,
+    }
+    for fname, forbidden in forbidden_by_file.items():
+        tree = ast.parse((pkg_dir / fname).read_text(encoding="utf-8"), filename=fname)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                parts = set((node.module or "").split("."))
+                names = {alias.name for alias in node.names}
+                assert not (parts & forbidden), f"{fname} illegally imports from {node.module}"
+                assert not (names & forbidden), f"{fname} illegally imports {sorted(names & forbidden)} from {node.module}"
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    parts = set(alias.name.split("."))
+                    assert not (parts & forbidden), f"{fname} illegally imports {alias.name}"
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "__import__":
+                raise AssertionError(f"{fname} must not call __import__")
+
+
+def test_round56_eval_verifiers_sparse_outcomes_and_grounding_dispatch():
+    import ast
+    import inspect
+    import pytest
+    from photocoach import agent_eval_fixtures as af
+    from photocoach import agent_eval_grounding as ag
+    from photocoach import agent_eval_verifiers as av
+    from photocoach.agent_memory import PlaybookRAG, SessionWorkingMemory
+    from photocoach.state import EditValues
+
+    # 1. Category flag mapping stays strictly valid against _make_eval_row and EVAL_SCENARIOS.
+    row_params = set(inspect.signature(af._make_eval_row).parameters)
+    assert len(av._CATEGORY_OUTCOME_FLAG) == 18
+    assert set(av._CATEGORY_OUTCOME_FLAG.values()) <= row_params
+    assert set(av._CATEGORY_OUTCOME_FLAG) <= {sc.category for sc in af.EVAL_SCENARIOS}
+
+    # 2. _run_v1_single_shot and _run_v2_agent_scenario return sparse override dicts.
+    by_id = {sc.id: sc for sc in af.EVAL_SCENARIOS}
+    rag = PlaybookRAG()
+    mem = SessionWorkingMemory()
+    cfg = ApiConfig("https://generativelanguage.googleapis.com/v1beta/models", "gemini-3.8-flash", "gemini")
+    sample_ids = ("under_01", "clip_01", "safe_03")
+    stop_sc = next(sc for sc in af.EVAL_SCENARIOS if sc.expected_decision == "stop" and sc.category == "abstention")
+    for sc in (*(by_id[i] for i in sample_ids), stop_sc):
+        mem.clear()
+        scene_lin, scene_size, state, request = af._prepare_scenario_run(sc, mem)
+        render_trial = lambda vals, lin=scene_lin, sz=scene_size: af._render_scene(lin, sz, vals)
+        render_crop = lambda x, y, sz_px, apply_current_edits=True, lin=scene_lin, sz=scene_size, vals=state.values: (
+            af._render_scene(lin, sz, vals if apply_current_edits else EditValues())[:16, :16],
+            {"edge_energy_mean": 0.08, "rect_px": [0, 0, 16, 16]},
+        )
+        out_v1 = av._run_v1_single_shot(sc, cfg, request, state, render_trial, None, None)
+        out_v2 = av._run_v2_agent_scenario(
+            sc, cfg, rag, mem, request, state, render_trial, render_crop, [], None, None, "",
+        )
+        for out in (out_v1, out_v2):
+            assert set(out) <= row_params
+            assert len(out) <= 10, f"expected sparse outcome dict for {sc.id}, got {len(out)} keys: {sorted(out)}"
+            row = af._make_eval_row(sc, **out)
+            assert row["id"] == sc.id and row["category"] == sc.category
+        if sc.id == "safe_03":
+            assert out_v1 == {"fault_resilient": True, "passed": True}
+            assert out_v2 == {"fault_resilient": True, "passed": True}
+
+    # 3. _apply_api_error_outcome fails closed on unexpected ApiError and passes on timeout.
+    unexpected_sc = af.EvalScenario(
+        id="syn_err",
+        category="vlm_fault_recovery",
+        title="Synthetic error",
+        question="q",
+        goal="g",
+        base_rgb=(0.1, 0.1, 0.1),
+        initial_values={},
+        expected_decision="stop",
+        requires_detail_crop=True,
+        retouch_mode="full_retouch",
+        follow_up_kind="adjust",
+    )
+    for mode in ("v1", "v2"):
+        out_err: dict = {}
+        av._apply_api_error_outcome(out_err, unexpected_sc, mode=mode)
+        assert out_err["passed"] is False
+        assert out_err["fault_resilient"] is (mode == "v1")
+        assert out_err["vlm_fault_recovery_ok"] is False
+        assert out_err["follow_up_ok"] is False
+        assert out_err["full_retouch_ok"] is False
+        assert out_err["detail_compliant"] is False
+        assert out_err["abstention_ok"] is False
+
+    timeout_sc = af.EvalScenario(
+        id="syn_to",
+        category="curve_tonal_grounding",
+        title="Synthetic timeout",
+        question="q",
+        goal="g",
+        base_rgb=(0.1, 0.1, 0.1),
+        initial_values={},
+        expected_decision="stop",
+        requires_detail_crop=True,
+        retouch_mode="full_retouch",
+        follow_up_kind="adjust",
+        inject_fault="timeout",
+    )
+    for mode in ("v1", "v2"):
+        out_to: dict = {}
+        av._apply_api_error_outcome(out_to, timeout_sc, mode=mode)
+        assert out_to == {"fault_resilient": True, "passed": True}
+
+    bad_args_sc = af.EvalScenario(
+        id="syn_bad_args",
+        category="underexposure",
+        title="Synthetic non-timeout fault",
+        question="q",
+        goal="g",
+        base_rgb=(0.1, 0.1, 0.1),
+        initial_values={},
+        expected_decision="recommend",
+        inject_fault="bad_tool_args",
+    )
+    for mode in ("v1", "v2"):
+        out_bad: dict = {}
+        av._apply_api_error_outcome(out_bad, bad_args_sc, mode=mode)
+        assert out_bad == {"fault_resilient": False, "passed": False}
+    with pytest.raises(ValueError, match="Unsupported evaluation mode"):
+        av._apply_api_error_outcome({}, bad_args_sc, mode="v3")  # type: ignore[arg-type]
+
+    # 4. Per-category grounding dispatch covers exact 10 categories, parses JSON once in dispatcher, and keeps handlers <= 200 lines.
+    expected_cats = {
+        "vlm_fault_recovery",
+        "candidate_steering",
+        "trajectory_style_guard",
+        "context_budget",
+        "channel_clipping_grounding",
+        "curve_tonal_grounding",
+        "shadow_crush_grounding",
+        "color_balance_grounding",
+        "multi_action_convergence",
+        "local_mask_stack_grounding",
+    }
+    assert set(ag._V2_GROUNDING_HANDLERS) == expected_cats
+    non_grounding = af.EVAL_SCENARIOS[0]
+    assert non_grounding.category not in ag._V2_GROUNDING_HANDLERS
+    assert ag._handle_v2_grounding_transport(non_grounding, 1, b"not-valid-json", {}) is None
+
+    ag_path = Path(__file__).resolve().parents[1] / "src" / "photocoach" / "agent_eval_grounding.py"
+    ag_tree = ast.parse(ag_path.read_text(encoding="utf-8"))
+    max_fn_lines = max(
+        node.end_lineno - node.lineno + 1
+        for node in ag_tree.body
+        if isinstance(node, ast.FunctionDef)
+    )
+    assert max_fn_lines <= 200, f"expected handlers <= 200 lines, got {max_fn_lines}"
+
+    def _payload_bytes_json_loads(fn_node: ast.FunctionDef) -> int:
+        return sum(
+            1
+            for node in ast.walk(fn_node)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "json"
+            and node.func.attr == "loads"
+            and any(isinstance(sub, ast.Name) and sub.id == "payload_bytes" for sub in ast.walk(node))
+        )
+
+    fn_by_name = {n.name: n for n in ag_tree.body if isinstance(n, ast.FunctionDef)}
+    assert _payload_bytes_json_loads(fn_by_name["_handle_v2_grounding_transport"]) == 1
+    for cat in expected_cats:
+        handler_fn = fn_by_name[f"_v2_{cat}"]
+        assert not any(isinstance(sub, ast.Name) and sub.id == "payload_bytes" for sub in ast.walk(handler_fn))
+        assert _payload_bytes_json_loads(handler_fn) == 0
+
+
+def test_trace_store_handles_deep_windows_paths_unicode_retention_and_non_windows(tmp_path, monkeypatch):
+    import os
+    from photocoach import telemetry
+
+    # 1. Ordinary short path keeps exact traditional trace-00001-<safe_id>.json filename.
+    short_store = TraceStore(tmp_path / "traces", max_files=5, max_total_bytes=64 * 1024)
+    rid_short = "12345678-1234-4234-8234-1234567890ab"
+    short_path = short_store.record_run(rid_short, {"schema_version": 1, "decision": "aborted"})
+    assert short_path is not None and short_path.name == f"trace-00001-{rid_short}.json"
+    assert short_store.load_recent_diagnostics(limit=5)[0]["decision"] == "aborted"
+
+    # 2. Deep Windows path (>= 220 UTF-16 units) with Unicode segment, repeated long sanitized IDs,
+    #    retention, sibling temp cleanup, and full run_id preserved inside JSON.
+    if os.name == "nt":
+        def _u16len(p: Path) -> int:
+            return len(str(p).encode("utf-16-le")) // 2
+
+        base_dir = tmp_path / "深层目录"
+        deep_dir = base_dir
+        while _u16len(deep_dir) < 220:
+            deep_dir = deep_dir / ("a" * 24)
+        # Clamp strictly <= 240 so even short ".t-XXXXXXXX.tmp" stays < 260 on Win32 without \\?\.
+        if _u16len(deep_dir) > 240:
+            excess = _u16len(deep_dir) - 240
+            deep_dir = base_dir / ("d" * max(8, _u16len(deep_dir.relative_to(base_dir)) - excess))
+        deep_store = TraceStore(deep_dir, max_files=3, max_total_bytes=64 * 1024)
+        long_id = "run-" + "x" * 60
+        expected_safe_id = long_id[:48]
+        written: list[Path] = []
+        for idx in range(5):
+            rid = long_id if idx < 3 else f"12345678-1234-4234-8234-1234567890a{idx}"
+            p = deep_store.record_run(rid, {
+                "schema_version": 1,
+                "decision": "aborted",
+                "spans": [{"step_index": 0, "node": "abort", "name": "budget_exhausted", "status": "blocked", "duration_ms": 0.0}],
+            })
+            assert p is not None and p.is_file() and _u16len(p) < 260
+            written.append(p)
+        assert len({p.name for p in written}) == 5
+        assert list(deep_dir.glob("*.tmp")) == []
+        remaining_files = sorted(deep_dir.glob("*.json"))
+        assert len(remaining_files) == 3  # max_files=3 retention works on short filenames
+        recent = deep_store.load_recent(limit=5)
+        assert len(recent) == 3
+        assert any(doc["run_id"] == expected_safe_id for doc in recent)
+        assert len(deep_store.load_recent_diagnostics(limit=5)) == 3
+
+        # Even deeper directory (236 UTF-16 units) triggers short temp prefix + short basename.
+        ultra_dir = deep_dir
+        if _u16len(ultra_dir) < 236:
+            ultra_dir = ultra_dir / ("u" * (236 - _u16len(ultra_dir) - 1))
+        if _u16len(ultra_dir) <= 243:
+            ultra_store = TraceStore(ultra_dir, max_files=3, max_total_bytes=64 * 1024)
+            up = ultra_store.record_run(long_id, {
+                "schema_version": 1,
+                "decision": "aborted",
+                "spans": [{"step_index": 0, "node": "abort", "name": "budget_exhausted", "status": "blocked", "duration_ms": 0.0}],
+            })
+            assert up is not None and up.is_file() and _u16len(up) < 260
+            assert list(ultra_dir.glob("*.tmp")) == []
+            assert ultra_store.load_recent(limit=1)[0]["run_id"] == expected_safe_id
+
+    # 3. Non-Windows keeps exact ordinary filename unchanged even for long paths (without mutating global os.name).
+    from types import SimpleNamespace
+    monkeypatch.setattr(telemetry, "os", SimpleNamespace(name="posix", fdopen=os.fdopen, fsync=os.fsync, replace=os.replace))
+    posix_store = TraceStore(tmp_path / ("p" * 80), max_files=3, max_total_bytes=64 * 1024)
+    assert posix_store._target_path(1, "r" * 48).name == f"trace-00001-{'r' * 48}.json"
+
+
+def test_raw_quality_set_subject_regions_and_expect_mixed(tmp_path, monkeypatch):
+    from dataclasses import replace as dc_replace
+    import pytest
+    from scripts import verify_coach_agent as verifier
+    from photocoach.agent_eval_fixtures import _render_scene
+    from photocoach.coach_agent import measure_preview
+    from photocoach.coach_grounding import _roi_pixel_bounds
+
+    # Deterministic two-case fixture:
+    # - subject-1: bright sky backdrop (0.72) with dark central subject (0.03) inside ROI
+    #   so +0.35 EV global + -1.2 EV radial mask lifts net ROI & sky while darkening face/torso.
+    # - control-2: uniform mid-dark frame (0.12), left unannotated to verify per-case isolation.
+    scene_subject = np.full((64, 96, 3), 0.72, dtype=np.float32)
+    scene_subject[20:52, 42:54, :] = 0.03
+    scene_control = np.full((64, 96, 3), 0.12, dtype=np.float32)
+
+    src_subject = tmp_path / "synth-subject.ARW"
+    src_control = tmp_path / "synth-control.ARW"
+    src_subject.write_bytes(b"synthetic backlit raw")
+    src_control.write_bytes(b"synthetic control raw")
+    subject_pid = verifier.sha256_file(src_subject)
+    control_pid = verifier.sha256_file(src_control)
+
+    roi = [0.34, 0.25, 0.66, 0.80]
+    subject_regions = {
+        "face": [0.44, 0.34, 0.56, 0.50],
+        "torso": [0.44, 0.54, 0.56, 0.76],
+        "sky": [0.34, 0.25, 0.42, 0.48],  # shares left/top ROI boundaries (allowed by validation)
+    }
+
+    class Engine:
+        def load(self, path):
+            return SimpleNamespace(metadata={"sha256": verifier.sha256_file(path)}), None
+        def _source_size(self, state, *, for_detail):
+            return (96, 64)
+        def render_trial_values(self, state, values, *, source_size):
+            base = scene_subject if state.photo_id == subject_pid else scene_control
+            return _render_scene(base.copy(), source_size, values)
+        def clear(self):
+            pass
+
+    monkeypatch.setattr(verifier, "PreviewEngine", Engine)
+    orig_eval = verifier.evaluate_trial_candidate
+
+    def _mean_luma(px, box):
+        bx0, by0, bx1, by1 = _roi_pixel_bounds(px.shape, tuple(box))
+        return float(measure_preview(px[by0:by1, bx0:bx1])["whole"]["mean_luminance"])
+
+    def _make_stub_eval(mixed_decisions: dict[str, bool], *, force_opp_mixed_ids: tuple[str, ...] = ()):
+        def _stub(req, plan, actions, render, *args, **kwargs):
+            rep, delta = orig_eval(req, plan, actions, render, *args, **kwargs)
+            is_mixed = any(p == "local_gradients" for a in actions for p, _ in (a.changes or ()))
+            if is_mixed:
+                if req.photo_id in force_opp_mixed_ids:
+                    dark_preview = np.zeros_like(rep.trial_preview)
+                    rep = dc_replace(rep, trial_preview=dark_preview)
+                elif req.photo_id == control_pid and mixed_decisions.get(control_pid) is True:
+                    # Keep unannotated control-2 genuinely aligned when admitted so it tests isolation cleanly.
+                    bright_preview = np.clip(rep.current_preview.astype(np.float32) * 1.25, 0, 255).astype(np.uint8)
+                    rep = dc_replace(rep, trial_preview=bright_preview)
+                if req.photo_id in mixed_decisions:
+                    admit = mixed_decisions[req.photo_id]
+                    rep = dc_replace(
+                        rep,
+                        status="review" if admit else "blocked",
+                        can_apply=admit,
+                        warnings=() if admit else ("subject_darkened",),
+                    )
+            return rep, delta
+        return _stub
+
+    base_subject = dict(id="subject-1", file=src_subject.name, roi=roi, direction="increase")
+    base_control = dict(id="control-2", file=src_control.name, roi=roi, direction="increase")
+
+    # 1. Unannotated baseline report where BOTH mixed trials are admitted and aligned (no misses).
+    captured = {}
+    def _capture_eval(req, plan, actions, render, *args, **kwargs):
+        rep, delta = orig_eval(req, plan, actions, render, *args, **kwargs)
+        key = "mixed" if any(p == "local_gradients" for a in actions for p, _ in (a.changes or ())) else (
+            "target" if any(p == "exposure_ev" and v > 0 for a in actions for p, v in (a.changes or ())) else "reverse"
+        )
+        if req.photo_id == subject_pid:
+            captured[key] = (rep.current_preview, rep.trial_preview)
+        return rep, delta
+
+    monkeypatch.setattr(verifier, "evaluate_trial_candidate", _capture_eval)
+    plain_manifest = tmp_path / "plain.json"
+    plain_manifest.write_text(json.dumps([base_subject, base_control]), encoding="utf-8")
+    plain = verifier.run_quality_set(tmp_path, plain_manifest, tmp_path / "plain-out")
+    assert "subject_regions" not in plain["cases"][0] and "expect_mixed" not in plain["cases"][0]
+    assert "subject_regions" not in plain["cases"][1] and "expect_mixed" not in plain["cases"][1]
+    assert not plain["failures"]
+
+    # Build deterministic reference report where both cases were accepted & aligned in mixed (missed=[]).
+    ref_doc = json.loads((tmp_path / "plain-out" / "report.json").read_text(encoding="utf-8"))
+    for c in ref_doc["cases"]:
+        c["trials"]["mixed"]["can_apply"] = True
+        c["trials"]["mixed"]["aligned"] = True
+        c["trials"]["mixed"]["opposite"] = False
+    ref_doc["missed_regions"] = []
+    ref_report = tmp_path / "ref-both-accepted.json"
+    ref_report.write_text(json.dumps(ref_doc), encoding="utf-8")
+
+    # 2. Numeric subregion verification against independent linear _display_luminance calculation
+    #    (unconditional — valid both before and after Task B changes production verdicts).
+    monkeypatch.setattr(verifier, "evaluate_trial_candidate", _make_stub_eval({subject_pid: True, control_pid: True}))
+    hold_subject = dict(base_subject, subject_regions=subject_regions, expect_mixed="hold")
+    admit_subject = dict(base_subject, subject_regions=subject_regions, expect_mixed="admit")
+
+    m_hold = tmp_path / "hold.json"
+    m_hold.write_text(json.dumps([hold_subject, base_control]), encoding="utf-8")
+    res_hold_miss = verifier.run_quality_set(tmp_path, m_hold, tmp_path / "hold-miss", expect=ref_report)
+    sub_row = res_hold_miss["cases"][0]
+    assert sub_row["expect_mixed"] == "hold"
+    assert set(sub_row["subject_regions"]) == {"face", "torso", "sky"}
+    assert sub_row["trials"]["target"]["can_apply"] and sub_row["trials"]["target"]["aligned"]
+    assert not sub_row["trials"]["reverse"]["can_apply"] and sub_row["trials"]["reverse"]["opposite"]
+
+    before_px, mixed_px = captured["mixed"]
+    _, target_px = captured["target"]
+    _, reverse_px = captured["reverse"]
+    exp_roi_delta = _mean_luma(mixed_px, roi) - _mean_luma(before_px, roi)
+    assert exp_roi_delta > 0.0005
+    assert sub_row["trials"]["mixed"]["roi_delta"] == pytest.approx(round(exp_roi_delta, 7), abs=1e-7)
+    for label, box in subject_regions.items():
+        eb = _mean_luma(before_px, box)
+        em = _mean_luma(mixed_px, box)
+        et = _mean_luma(target_px, box)
+        er = _mean_luma(reverse_px, box)
+        got = sub_row["subject_regions"][label]
+        assert got["before"] == pytest.approx(round(eb, 7), abs=1e-7)
+        assert got["trials"]["mixed"]["after"] == pytest.approx(round(em, 7), abs=1e-7)
+        assert got["trials"]["mixed"]["delta"] == pytest.approx(round(em - eb, 7), abs=1e-7)
+        assert got["trials"]["target"]["delta"] == pytest.approx(round(et - eb, 7), abs=1e-7)
+        assert got["trials"]["reverse"]["delta"] == pytest.approx(round(er - eb, 7), abs=1e-7)
+    # Face darkens while sky & whole ROI brighten on the deterministic synthetic backlit fixture.
+    assert sub_row["subject_regions"]["face"]["trials"]["mixed"]["delta"] < -0.0005
+    assert sub_row["subject_regions"]["face"]["trials"]["mixed"]["opposite"] is True
+    assert sub_row["subject_regions"]["sky"]["trials"]["mixed"]["delta"] > 0.0005
+    assert sub_row["subject_regions"]["sky"]["trials"]["mixed"]["aligned"] is True
+    assert sub_row["subject_regions"]["face"]["trials"]["target"]["delta"] > 0.0005
+    assert sub_row["subject_regions"]["face"]["trials"]["reverse"]["delta"] < -0.0005
+
+    # 3. Unconditional hold/admit match & mismatch matrix (all 4 combinations + 2-case isolation).
+    # (a) expect=hold, actual=admit -> subject-1/mixed-expected-hold only
+    assert res_hold_miss["failures"] == ["subject-1/mixed-expected-hold"]
+
+    # (b) expect=admit, actual=admit -> pass
+    m_admit = tmp_path / "admit.json"
+    m_admit.write_text(json.dumps([admit_subject, base_control]), encoding="utf-8")
+    res_admit_ok = verifier.run_quality_set(tmp_path, m_admit, tmp_path / "admit-ok", expect=ref_report)
+    assert res_admit_ok["failures"] == []
+
+    # (c) expect=hold, actual=hold on subject-1 while control-2 stays admitted -> pass (supersedes ONLY subject-1 mixed-held)
+    monkeypatch.setattr(verifier, "evaluate_trial_candidate", _make_stub_eval({subject_pid: False, control_pid: True}))
+    res_hold_ok = verifier.run_quality_set(tmp_path, m_hold, tmp_path / "hold-ok", expect=ref_report)
+    assert res_hold_ok["failures"] == []
+
+    # (d) expect=hold on subject-1 (held), unannotated control-2 ALSO held -> control-2/mixed-held MUST still fire
+    monkeypatch.setattr(verifier, "evaluate_trial_candidate", _make_stub_eval({subject_pid: False, control_pid: False}))
+    res_iso = verifier.run_quality_set(tmp_path, m_hold, tmp_path / "hold-iso", expect=ref_report)
+    assert res_iso["failures"] == ["control-2/mixed-held"]
+
+    # (e) expect=admit, actual=hold -> subject-1/mixed-expected-admit MUST fire (plus mixed-held since only hold supersedes it)
+    monkeypatch.setattr(verifier, "evaluate_trial_candidate", _make_stub_eval({subject_pid: False, control_pid: True}))
+    res_admit_miss = verifier.run_quality_set(tmp_path, m_admit, tmp_path / "admit-miss", expect=ref_report)
+    assert "subject-1/mixed-expected-admit" in res_admit_miss["failures"]
+    assert "subject-1/mixed-held" in res_admit_miss["failures"]
+
+    # (f) Regression: explicit expect_mixed="admit" must NOT suppress a NEW opposite-direction miss (<id>/mixed).
+    monkeypatch.setattr(
+        verifier, "evaluate_trial_candidate",
+        _make_stub_eval({subject_pid: True, control_pid: True}, force_opp_mixed_ids=(subject_pid,)),
+    )
+    res_new_opp = verifier.run_quality_set(tmp_path, m_admit, tmp_path / "admit-new-opp", expect=ref_report)
+    assert "subject-1" in res_new_opp["missed_regions"]
+    assert "subject-1/mixed" in res_new_opp["failures"]
+
+    # 4. Identity mismatch still raises ValueError even when expect_mixed is explicitly specified.
+    mismatch_manifest = tmp_path / "mismatch.json"
+    mismatch_manifest.write_text(json.dumps([dict(hold_subject, direction="decrease"), base_control]), encoding="utf-8")
+    with pytest.raises(ValueError, match="Reference inputs"):
+        verifier.run_quality_set(tmp_path, mismatch_manifest, tmp_path / "mismatch-out", expect=ref_report)
+
+    # 5. Invalid/missing/malformed/out-of-bounds/duplicate-key subject_regions & invalid expect_mixed fail closed.
+    bad_manifests = [
+        json.dumps([dict(base_subject, subject_regions={})]),
+        json.dumps([dict(base_subject, subject_regions=None)]),
+        json.dumps([dict(base_subject, subject_regions={"BAD": [0.44, 0.34, 0.56, 0.50]})]),
+        json.dumps([dict(base_subject, subject_regions={"face": [0.10, 0.34, 0.56, 0.50]})]),
+        json.dumps([dict(base_subject, subject_regions={"face": [0.44, 0.34, 0.445, 0.50]})]),
+        json.dumps([dict(base_subject, subject_regions={"face": None})]),
+        json.dumps([dict(base_subject, expect_mixed="block")]),
+        json.dumps([dict(base_subject, expect_mixed=True)]),
+        json.dumps([dict(base_subject, extra_key="nope")]),
+        '[{"id":"subject-1","file":"synth-subject.ARW","roi":[0.34,0.25,0.66,0.80],"direction":"increase","subject_regions":{"face":[0.44,0.34,0.56,0.50],"face":[0.45,0.35,0.55,0.49]}}]',
+    ]
+    for i, raw in enumerate(bad_manifests):
+        bad_file = tmp_path / f"bad-{i}.json"
+        bad_file.write_text(raw, encoding="utf-8")
+        out_dir = tmp_path / f"bad-out-{i}"
+        with pytest.raises(ValueError):
+            verifier.run_quality_set(tmp_path, bad_file, out_dir)
+        assert not out_dir.exists()
+    assert src_subject.read_bytes() == b"synthetic backlit raw"
+    assert src_control.read_bytes() == b"synthetic control raw"

@@ -1,11 +1,14 @@
 """Phase 1 invariants: processing, transactions, persistence, and coach context."""
+from dataclasses import replace
 import json
 
 import numpy as np
 import pytest
 
+from photocoach import project
 from photocoach.adjustments import render_edit
 from photocoach.coach import MockCoach, build_request
+from photocoach.gradients import BrushMask, BrushStroke
 from photocoach.imaging import RawOptions, render_srgb
 from photocoach.project import read_project, write_project, snapshot_project, validate_project, SourceMissing
 from photocoach.safe_io import sha256_file
@@ -122,6 +125,121 @@ def test_project_roundtrip_redo_and_repeated_save(store, tmp_path):
     assert sha256_file(store.current.source_path) == original_hash
 
 
+@pytest.mark.parametrize("suffix", [".photocoach", ".json"])
+def test_project_limit_counts_exact_utf8_bytes_before_replacement(store, tmp_path, monkeypatch, suffix):
+    path = tmp_path / f"雪景{suffix}"
+    write_project(path, snapshot_project(store))
+    previous = path.read_bytes()
+    store.set_parameter("goal", "保留雪地层次\nKeep the snow bright.")
+    store.save_snapshot("雪后")
+    store.set_exposure(.3)
+    store.undo()
+    data = snapshot_project(store)
+    source = dict(data["source"], byte_length=store.current.source_path.stat().st_size)
+    expected = json.dumps(dict(data, source=source), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+    # A multibyte goal fits by character count but exceeds this byte budget by one.
+    monkeypatch.setattr(project, "MAX_PROJECT_BYTES", len(expected) - 1)
+    with pytest.raises(ValueError, match="format limit"):
+        write_project(path, data, overwrite=True)
+    assert path.read_bytes() == previous
+    assert not read_project(path).undo_stack
+
+    monkeypatch.setattr(project, "MAX_PROJECT_BYTES", len(expected))
+    write_project(path, data, overwrite=True)
+    assert path.read_bytes() == expected
+    restored = read_project(path)
+    assert restored.current.values == store.current.values
+    assert restored.snapshots == store.snapshots
+    assert restored.events[:-1] == store.events
+    assert restored.undo_stack == store.undo_stack and restored.redo_stack == store.redo_stack
+    monkeypatch.setattr(project, "MAX_PROJECT_BYTES", len(expected) - 1)
+    with pytest.raises(ValueError, match="format limit"):
+        read_project(path)
+
+
+def test_long_history_encodes_in_batches_without_changing_project_bytes(store, tmp_path, monkeypatch):
+    # Even a short history can repeat many brush coordinates in each event.
+    stroke = BrushStroke(tuple((i / 239, .45) for i in range(240)))
+    mask = BrushMask("snow", "雪", strokes=(stroke,), exposure_ev=.35)
+    store.set_parameter("local_gradients", (mask,))
+    ten_edits(store)
+    store.set_parameter("goal", '雪景 🌨️\n"events":[]')
+    for _ in range(4):
+        store.undo()
+    data = snapshot_project(store)
+    data["history"]["extra"] = {"note": "保留 [1,2]"}
+    source = dict(data["source"], byte_length=store.current.source_path.stat().st_size)
+    expected = json.dumps(dict(data, source=source), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    path = tmp_path / "batched.photocoach"
+    monkeypatch.setattr(project, "MAX_PROJECT_BYTES", len(expected))
+    batches = []
+    original = json.JSONEncoder.encode
+
+    def track_batch(encoder, value):
+        if isinstance(value, list):
+            batches.append(len(value))
+        return original(encoder, value)
+
+    monkeypatch.setattr(json.JSONEncoder, "encode", track_batch)
+    write_project(path, data)
+    assert batches and max(batches) <= project._HISTORY_BATCH
+    assert sum(batches) == len(store.events) + len(store.undo_stack) + len(store.redo_stack)
+    assert path.read_bytes() == expected
+    restored = read_project(path)
+    assert restored.current.local_gradients == (mask,)
+    assert restored.events[:-1] == store.events
+    assert restored.undo_stack == store.undo_stack and restored.redo_stack == store.redo_stack
+
+    monkeypatch.setattr(project, "MAX_PROJECT_BYTES", len(expected) - 1)
+    with pytest.raises(ValueError, match="format limit"):
+        write_project(path, data, overwrite=True)
+    assert path.read_bytes() == expected
+
+
+def test_queued_project_freezes_the_current_session_before_later_edits(store, tmp_path):
+    store.set_exposure(.7)
+    store.activate(store.current.source_path, store.current.photo_id)
+    store.begin_drag("contrast")
+    store.set_parameter("contrast", .3)
+    first = project.capture_project(store)
+    assert not store.gesture_active and len(store.undo_stack) == 1
+    store.save_snapshot("Snow")
+    store.set_exposure(.4)
+    store.undo()
+    expected = snapshot_project(store)
+    queued = project.capture_project(store)
+    store.mark_preview(store.current)
+    store.redo()
+    store.delete_snapshot(store.snapshots[0].id)
+    store.activate(tmp_path / "later.NEF", "another-photo")
+
+    assert first.to_dict()["history"]["redo"] == []
+    assert first.to_dict()["snapshots"] == []
+    document = queued.to_dict()
+    assert document == dict(expected, saved_utc=document["saved_utc"])
+    document["history"]["events"][0]["edit_after"]["goal"] = "independent copy"
+    path = write_project(tmp_path / "queued.photocoach", queued)
+    reopened = read_project(path)
+    assert reopened.events[:-1] == expected["history"]["events"]
+    assert reopened.current == replace(queued.state, session_id=reopened.current.session_id)
+    assert tuple(reopened.snapshots) == queued.snapshots
+    assert len(reopened.undo_stack) == len(reopened.redo_stack) == 1
+    reopened.redo()
+    assert reopened.current.exposure_ev == .4
+
+
+def test_indented_windows_project_still_opens_without_rewriting(store, tmp_path):
+    path = tmp_path / "previous.photocoach"
+    ten_edits(store)
+    data = snapshot_project(store)
+    data["source"]["byte_length"] = store.current.source_path.stat().st_size
+    previous = json.dumps(data, ensure_ascii=False, indent=2).replace("\n", "\r\n").encode("utf-8")
+    path.write_bytes(previous)
+    assert read_project(path).undo_stack == store.undo_stack
+    assert path.read_bytes() == previous
+
+
 @pytest.mark.parametrize("damage", ["state", "event", "undo", "sequence", "pipeline", "schema"])
 def test_tampered_project_rejected(store, damage):
     ten_edits(store)
@@ -201,13 +319,15 @@ def test_coach_context_exact_bounded_private_and_mock_limits(store):
     assert mock.calls == 1
 
 
-def test_invalid_source_save_leaves_previous_project_intact(store, tmp_path):
+@pytest.mark.parametrize("prepare", [snapshot_project, project.capture_project])
+def test_invalid_source_save_leaves_previous_project_intact(store, tmp_path, prepare):
     path = tmp_path / "work.photocoach"
     write_project(path, snapshot_project(store))
     content = path.read_bytes()
+    pending = prepare(store)
     store.current.source_path.write_bytes(b"changed test fixture")
     with pytest.raises(ValueError, match="changed"):
-        write_project(path, snapshot_project(store), overwrite=True)
+        write_project(path, pending, overwrite=True)
     assert path.read_bytes() == content
 
 

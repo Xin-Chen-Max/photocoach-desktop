@@ -11,6 +11,7 @@ from uuid import uuid4
 
 import numpy as np
 
+from .platform_support import native_shortcut_text
 from .state import EDIT_PIPELINE_VERSION, IDENTITY_CURVE, EditState, EditValues
 from .coach_actions import (
     CANDIDATE_STEER_LABELS,
@@ -853,7 +854,7 @@ class MockCoach:
                     f"黑位下限变化 {floor_delta:+.2%}。上述为客观像素统计；若该高反差并非你的主观偏好，建议回调。"
                 )
                 reason = "局部或全局调整幅度偏大导致 SDR 端点裁剪比例上升，缩略预览不能证明 RAW 高光可恢复性。"
-                next_step = "1. 用 Ctrl+Z 撤销或保存快照对比，适当减小本次调整幅度后检查高光与暗部纹理。"
+                next_step = native_shortcut_text("1. 用 Ctrl+Z 撤销或保存快照对比，适当减小本次调整幅度后检查高光与暗部纹理。")
                 watch = "观察最亮纹理与最暗阴影细节；若纹理丢失且不符合目标，立即回调并停止加量。"
             else:
                 verdict = "Mixed / possible overshoot (display ceiling or floor clipping rose by > 2%)."
@@ -863,7 +864,7 @@ class MockCoach:
                     f"changed {floor_delta:+.2%}. These are objective pixel measurements; dial back only if clipping conflicts with your subjective goal."
                 )
                 reason = "End-point clipping increased noticeably relative to the prior advice state, while reduced previews cannot establish RAW recoverability."
-                next_step = "1. Toggle Undo (Ctrl+Z) or Baseline to inspect bright and dark textures; dial back the last step if important detail clipped."
+                next_step = native_shortcut_text("1. Toggle Undo (Ctrl+Z) or Baseline to inspect bright and dark textures; dial back the last step if important detail clipped.")
                 watch = "Inspect brightest highlights and deepest shadows at 100%; stop once texture separation meets your goal."
         elif deltas and (abs(luma_delta) >= 0.002 or pixels_changed):
             decision = "stop"

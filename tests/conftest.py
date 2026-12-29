@@ -1,5 +1,6 @@
 """Keep automatic tests away from the user's real connection settings."""
 
+import os
 import pytest
 
 
@@ -127,6 +128,9 @@ def _cleanup_orphaned_qt_widgets(qt_application_session):
 @pytest.fixture(autouse=True)
 def isolated_user_settings(tmp_path, monkeypatch):
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local-app-data"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))
+    if os.name != "nt":
+        monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.delenv("PHOTOCOACH_API_KEY", raising=False)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)

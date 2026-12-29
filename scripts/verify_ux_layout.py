@@ -5,12 +5,134 @@ import os
 from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import numpy as np
+from PySide6.QtCore import Qt
 from PySide6.QtGui import QFontDatabase
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QScrollArea, QApplication, QDialogButtonBox
 from photocoach.app import MainWindow, configure_appearance
+from photocoach.edit_controls import EditComboBox, SliderValueEdit
+from photocoach.gradients import BrushMask, BrushStroke, RadialGradient
 from photocoach.settings import SettingsStore
 from photocoach.histogram import sampled_histogram
 from photocoach.coach import CoachFeedback
+from photocoach.spots import SpotRemoval
+
+
+def verify_parameter_layout(app, window, output):
+    """Exercise even the hidden mask, brush and spot fields at minimum width."""
+    def settle():
+        for _ in range(5):
+            app.processEvents()
+
+    # After the modeless reader closes, the offscreen platform can leave
+    # QApplication without an active window. Restore focus before sending F2.
+    window.activateWindow()
+    window.resize(1000, 700)
+    window.coach_collapse.setChecked(True)
+    window.editor_splitter.setSizes([660, 320])
+    window.store.apply_changes((
+        ("local_gradients", (RadialGradient("m", "Mask", (.25, .35), (.73, .67)),
+                             BrushMask("b", "Brush", strokes=(BrushStroke(((.2, .4), (.5, .7))),)))),
+        ("spots", (SpotRemoval("s", (.35, .4), (.65, .6)),)),
+    ))
+    window._sync_controls()
+    settle()
+    assert window.isActiveWindow()
+    before = window.store.current
+    fields = {f.slider.parameter: f for f in window.edit_scroll.findChildren(SliderValueEdit)}
+    assert len(fields) == 40 and len(window.edit_scroll.findChildren(EditComboBox)) == 6
+    checks = []
+    for language in ("zh", "en"):
+        window.set_language(language)
+        for key, field in fields.items():
+            window.local_gradients.list.setCurrentIndex(int(key.startswith("local.brush")))
+            window.color_mixer.toggle.setChecked(key.startswith("mixer."))
+            window.color_grading.toggle.setChecked(key.startswith("grading."))
+            for section in window._section_parameters:
+                section.set_expanded(section.isAncestorOf(field))
+            settle()
+            slider, label = field.slider, field.parent()
+            window.edit_scroll.ensureWidgetVisible(field)
+            slider.setFocus()
+            QTest.keyClick(slider, Qt.Key.Key_F2)
+            for mode in ("range", "error"):
+                if mode == "error":
+                    QTest.keyClicks(field, "99999")
+                    QTest.keyClick(field, Qt.Key.Key_Return)
+                    assert field.property("invalid"), key
+                settle()
+                assert field.hasFocus() and label.limits.isVisible(), key
+                assert label.name.width() >= label.name.sizeHint().width(), key
+                assert label.limits.width() >= label.limits.sizeHint().width(), key
+                assert window.width() == 1000 and window.edit_scroll.horizontalScrollBar().maximum() == 0, key
+                checks.append(dict(parameter=key, language=language, mode=mode, dpr=window.devicePixelRatioF()))
+            QTest.keyClick(field, Qt.Key.Key_Escape)
+            assert slider.hasFocus() and window.store.current is before, key
+    (output / "report-parameters.json").write_text(json.dumps(checks, indent=2), encoding="utf-8")
+
+
+def verify_editing_controls(app, window, output, report):
+    """Check both languages under width pressure without changing the test edit."""
+    current = window.store.current
+    window.store.mark_preview(current)
+    window.activateWindow()
+
+    def settle():
+        for _ in range(5):
+            app.processEvents()
+
+    def capture(content):
+        name = f"{width}x{height}-{language}-{content}.png"
+        assert window.grab().save(str(output / name))
+        report.append({"logical_window": [width, height], "dpr": window.devicePixelRatioF(),
+                       "content": content, "language": language, "screenshot": name})
+
+    for language in ("zh", "en"):
+        window.set_language(language)
+        for width, height in ((1000, 700), (1280, 800), (1920, 1080)):
+            window.resize(width, height)
+            window.coach_collapse.setChecked(width == 1000)
+            settle()
+            window.edit_scroll.verticalScrollBar().setValue(0)
+            label = window.exposure_label
+            window.exposure_slider.setFocus()
+            QTest.keyClick(window.exposure_slider, Qt.Key.Key_F2)
+            QTest.keyClicks(label.value, "-0.35")
+            settle()
+            assert label.value.hasFocus() and label.limits.isVisible()
+            assert label.name.width() >= label.name.sizeHint().width()
+            assert label.limits.width() >= label.limits.sizeHint().width()
+            assert window.edit_scroll.horizontalScrollBar().maximum() == 0
+            capture("precision-entry")
+            QTest.keyClick(label.value, Qt.Key.Key_Escape)
+            assert window.exposure_slider.hasFocus()
+            if width == 1000:
+                window.coach_collapse.click()
+                settle()
+                assert window.width() == 1000 and not window.tabs.isVisible()
+                assert window.coach_panel.isVisible() and window.preview.width() > 550
+                capture("compact-coach")
+            before = window.preview.width()
+            panes = window.editor_splitter.sizes(), window.workspace_splitter.sizes()
+            window.preview.setFocus()
+            QTest.keyClick(window.preview, Qt.Key.Key_F)
+            settle()
+            assert window.focus_button.isChecked() and window.preview.width() >= before + 300
+            assert not window.tabs.isVisible() and not window.coach_panel.isVisible()
+            capture("focus-view")
+            QTest.keyClick(window.preview, Qt.Key.Key_Escape)
+            settle()
+            assert panes == (window.editor_splitter.sizes(), window.workspace_splitter.sizes())
+            window.show_home()
+            settle()
+            assert window.home.resume.caption.isVisible() and window.home.resume.hasFocus()
+            assert window.home.resume.caption.text().endswith(".ARW")
+            assert window.home.scroll.verticalScrollBar().maximum() == 0
+            capture("resume-editing")
+            window.home.resume.click()
+            settle()
+            assert window.store.current is current and window.editor_page.isVisible()
+            window.coach_collapse.setChecked(True)
 
 
 def main():
@@ -23,6 +145,31 @@ def main():
     QFontDatabase.addApplicationFont("C:/Windows/Fonts/msyh.ttc")
     configure_appearance(app)
     window = MainWindow(settings_store=SettingsStore(args.output / "unused-settings.json"))
+    report = []
+    window.show()
+    for lang in ("zh", "en"):
+        window.set_language(lang)
+        for width, height in ((1000, 700), (1280, 800), (1920, 1080)):
+            window.resize(width, height)
+            for compare in (False, True):
+                home = window.home
+                home.sample.compare.setChecked(compare)
+                for _ in range(5):
+                    app.processEvents()
+                assert home.isVisible() and not window.editor_page.isVisible()
+                assert not home.sample.before.isNull() and home.sample.before != home.sample.after
+                assert home.sample.lesson.isVisible() == compare
+                if compare:
+                    assert home.sample.instruction.width() >= home.sample.instruction.sizeHint().width()
+                assert home.scroll.horizontalScrollBar().maximum() == home.scroll.verticalScrollBar().maximum() == 0
+                for action in (home.open_raw, home.project, home.batch):
+                    assert action.height() >= 52 and action.name.text() == action.accessibleName()
+                assert window.store.current is None and not window._active and not window._network_active
+                name = f"{width}x{height}-{lang}-home{'-compare' if compare else ''}.png"
+                assert window.grab().save(str(args.output / name))
+                report.append({"logical_window": [width, height], "dpr": window.devicePixelRatioF(),
+                               "content": "home", "language": lang, "comparison": compare, "screenshot": name})
+    window.home.sample.compare.setChecked(False)
     window.store.activate(Path("Long filename landscape photograph - PhotoCoach UX verification.ARW"), "synthetic")
     window.filename.setText(window.store.current.source_path.name)
     window._set_controls(True)
@@ -41,8 +188,7 @@ def main():
     # This check is layout only; full-detail processing has its own real-RAW verifier.
     window._view_changed = lambda: None
     window.preview.viewChanged.disconnect()
-    report = []
-    window.show()
+    verify_editing_controls(app, window, args.output, report)
     for width,height in ((1280,800),(1920,1080)):
         window.resize(width,height)
         for expanded, content in ((False,"empty"),(True,"empty"),(True,"long"),(False,"long")):
@@ -51,7 +197,7 @@ def main():
             panel_height = window.coach_panel.height()
             goal, question = window.goal.text(), window.question.text()
             if content == "empty":
-                window.coach_text.setPlainText("Set a goal, then ask about the current edit.")
+                window.coach_text.show_ready()
             else:
                 current = window.store.current
                 window.coach_text.show_feedback(CoachFeedback(
@@ -211,8 +357,8 @@ def main():
         window.wb_mode.setCurrentIndex(1)
         window.gains[0].setValue(4)
         window.balance_sliders[0].setValue(200)
-        window.wb_hint.setText("White balance draft is outside supported sensor gain limits. Reduce Warmth or Tint, then Apply.")
-        window.apply_wb.setEnabled(False)
+        window.balance_sliders[1].setValue(400)
+        assert window._wb_draft_error and not window.apply_wb.isEnabled()
         window.wb_mode.setFocus()
         for _ in range(3): app.processEvents()
         window.edit_scroll.ensureWidgetVisible(window.apply_wb)
@@ -222,6 +368,7 @@ def main():
         name=f"{width}x{height}-wb-error-focus-disabled.png"
         assert window.grab().save(str(args.output/name))
         report.append({"logical_window":[width,height],"dpr":window.devicePixelRatioF(),"content":"error-focus-disabled","screenshot":name})
+    verify_parameter_layout(app, window, args.output)
     assert window.api_budget.attempts == window.coach.calls == 0
     (args.output / "report.json").write_text(json.dumps(report,indent=2),encoding="utf-8")
     window._close_approved=True

@@ -43,6 +43,9 @@ from .coach_grounding import (
     SKIN_SHIFT_WARN_AB as SKIN_SHIFT_WARN_AB,
     _CLIP_KIND_THRESHOLD as _CLIP_KIND_THRESHOLD,
     _NEAR_BLACK_CRUSH_THRESHOLD as _NEAR_BLACK_CRUSH_THRESHOLD,
+    _display_luminance,
+    _encoded_bimodal_foreground_split,
+    _encoded_preview_luma,
     _finite_float as _finite_float,
     _is_benign_exposure_skin_shift as _is_benign_exposure_skin_shift,
     _pixels as _pixels,
@@ -50,6 +53,7 @@ from .coach_grounding import (
     _roi_pixel_bounds as _roi_pixel_bounds,
     analyze_rgb_curve as analyze_rgb_curve,
     has_creative_color_grade_goal as has_creative_color_grade_goal,
+    has_dark_foreground_override_goal as has_dark_foreground_override_goal,
     has_faded_matte_goal as has_faded_matte_goal,
     has_moody_shadow_goal as has_moody_shadow_goal,
     has_neutral_balance_protect_goal as has_neutral_balance_protect_goal,
@@ -62,6 +66,7 @@ from .coach_grounding import (
     shadow_crush_telemetry as shadow_crush_telemetry,
 )
 from .coach_mask_grounding import (
+    BACKDROP_BLEED_KINDS as BACKDROP_BLEED_KINDS,
     MASK_BACKDROP_LIFT_WARN as MASK_BACKDROP_LIFT_WARN,
     MASK_BACKDROP_P90_LIFT_WARN as MASK_BACKDROP_P90_LIFT_WARN,
     MASK_BACKDROP_RATIO_LIFT_WARN as MASK_BACKDROP_RATIO_LIFT_WARN,
@@ -81,10 +86,12 @@ from .coach_mask_grounding import (
 from .coach_scoring import (
     AgentPlan as AgentPlan,
     AgentReport as AgentReport,
+    SelectedRegionForegroundConflict as SelectedRegionForegroundConflict,
     CheckResult as CheckResult,
     Finding as Finding,
     MAX_TRIAL_CANDIDATES as MAX_TRIAL_CANDIDATES,
     METRICS as METRICS,
+    NEAR_DUPLICATE_DISTANCE as NEAR_DUPLICATE_DISTANCE,
     PLAN_SCHEMA as PLAN_SCHEMA,
     TrialCandidate as TrialCandidate,
     TrialLedger as TrialLedger,
@@ -95,10 +102,15 @@ from .coach_scoring import (
     _aligned as _aligned,
     action_policy as action_policy,
     build_reflexion_prompt_summary as build_reflexion_prompt_summary,
+    candidate_edit_distance as candidate_edit_distance,
+    candidate_rank_key as candidate_rank_key,
     compare_trial_candidates as compare_trial_candidates,
+    find_near_duplicate as find_near_duplicate,
     parse_plan as parse_plan,
+    rank_diverse_candidates as rank_diverse_candidates,
     region_label as region_label,
     score_trial_candidate as score_trial_candidate,
+    select_diversity_eviction_index as select_diversity_eviction_index,
 )
 from .gradients import RadialGradient
 from .state import EditValues
@@ -204,12 +216,13 @@ def evaluate_trial_candidate(request, plan: AgentPlan, actions, render: Callable
     if not actions:
         report = AgentReport("no_edit", trace=("observe", "diagnose", plan.decision))
         return report, {"can_apply": False, "failed_checks": [], "warnings": [], "reason": "no_edit"}
-    notice = action_policy(plan, actions, request.goal, getattr(request, "question", ""))
+    baseline = EditValues.from_dict(request.parameters)
+    notice = action_policy(plan, actions, request.goal, getattr(request, "question", ""), baseline=baseline)
     if notice or len(actions) != 1:
         msg_en = notice or "Only one trial transaction is supported."
-        report = AgentReport("blocked", notices=((msg_en, "本轮需补充依据或缩减为一组可撤销的试调。"),))
+        msg_zh = notice if not notice.isascii() else "本轮需补充依据或缩减为一组可撤销的试调。"
+        report = AgentReport("blocked", notices=((msg_en, msg_zh),), warnings=(msg_en,))
         return _blocked_report(report, {"can_apply": False, "failed_checks": ["policy"], "warnings": [msg_en], "reason": msg_en})
-    baseline = EditValues.from_dict(request.parameters)
     action, = actions
     changes = action.changes or ((action.parameter, action.new_value),)
     candidate = replace(baseline, **dict(changes))
@@ -236,7 +249,7 @@ def evaluate_trial_candidate(request, plan: AgentPlan, actions, render: Callable
             msg_en = "Inspect high-contrast corners at 100%. These reduced previews cannot verify lateral chromatic aberration."
             msg_zh = "请在 100% 视图检查高反差边角。缩略预览不能验证横向色差校正效果。"
             failed_gate = ["ca_requires_100pct"]
-        report = AgentReport("blocked", notices=((msg_en, msg_zh),))
+        report = AgentReport("blocked", notices=((msg_en, msg_zh),), warnings=(msg_en,))
         return _blocked_report(report, {"can_apply": False, "failed_checks": failed_gate,
                                         "warnings": [msg_en], "reason": msg_en})
     trace = ("observe", "diagnose", "recommend", "render_trial", "verify", "await_user")
@@ -251,7 +264,7 @@ def evaluate_trial_candidate(request, plan: AgentPlan, actions, render: Callable
         msg_en = "The trial could not be rendered. No edit was applied; inspect manually or analyze again."
         report = AgentReport("blocked", trace=trace[:4], notices=((
             msg_en,
-            "无法生成试调。本轮未修改照片；请手动检查或重新分析。"),))
+            "无法生成试调。本轮未修改照片；请手动检查或重新分析。"),), warnings=(msg_en,))
         return _blocked_report(report, {"can_apply": False, "failed_checks": ["render_error"], "warnings": [msg_en], "reason": msg_en})
     for pixels in (before, after):
         pixels.setflags(write=False)
@@ -472,14 +485,69 @@ def evaluate_trial_candidate(request, plan: AgentPlan, actions, render: Callable
                 notices.append((en, zh))
 
     roi_clipping_doc: dict[str, Any] | None = None
+    roi_direction: dict[str, Any] | None = None
+    foreground_conflict: SelectedRegionForegroundConflict | None = None
     roi_shadow_crush_doc: dict[str, Any] | None = None
     raw_roi = getattr(request, "roi", None)
     if same_geometry and raw_roi is not None:
-        from .coach import validate_coach_roi
+        from .coach import nearest_grid_region, validate_coach_roi
 
         roi = validate_coach_roi(raw_roi)
         if roi is not None:
             x0, y0, x1, y1 = _roi_pixel_bounds(before.shape, roi)
+            region = nearest_grid_region(roi)
+            direction = next((r.check.direction for r in results if r.verdict == "observed"
+                              and r.check.region == region and r.check.metric == "mean_luminance"
+                              and r.check.direction in ("increase", "decrease")), None)
+            if direction:
+                # A grid cell can move as requested while the marked subject moves the other way.
+                before_roi_px = before[y0:y1, x0:x1]
+                after_roi_px = after[y0:y1, x0:x1]
+                before_lin = _display_luminance(before_roi_px)
+                after_lin = _display_luminance(after_roi_px)
+                start = float(before_lin.mean())
+                end = float(after_lin.mean())
+                box_delta = end - start
+                opposite = box_delta * (1 if direction == "increase" else -1) < -.0005
+                roi_direction = dict(direction=direction, before=round(start, 7), after=round(end, 7),
+                                     opposite=opposite)
+                if opposite:
+                    failed = True
+                    failed_checks.append("selected_region_direction")
+                    notices.append((
+                        f"The selected region moved against the grid check ({start:.4f} → {end:.4f}). Review the local light.",
+                        f"选区亮度与网格检查方向相反（{start:.4f} → {end:.4f}），请检查局部光线。",
+                    ))
+                elif (
+                    direction == "increase"
+                    and box_delta > 0.0005
+                    and not has_dark_foreground_override_goal(request.goal, getattr(request, "question", ""))
+                ):
+                    split = _encoded_bimodal_foreground_split(_encoded_preview_luma(before_roi_px))
+                    if split is not None and split["fg_mask"].any():
+                        fg_mask = split["fg_mask"]
+                        fg_before = float(before_lin[fg_mask].mean())
+                        fg_after = float(after_lin[fg_mask].mean())
+                        fg_delta = fg_after - fg_before
+                        if fg_delta < -0.0005:
+                            failed = True
+                            failed_checks.append("selected_region_foreground_direction")
+                            foreground_conflict = SelectedRegionForegroundConflict(
+                                box_before=start,
+                                box_after=end,
+                                box_delta=box_delta,
+                                fg_before=fg_before,
+                                fg_after=fg_after,
+                                fg_delta=fg_delta,
+                                fg_fraction=split["fg_fraction"],
+                                p50=split["p50"],
+                                p85=split["p85"],
+                                fg_split=split["fg_split"],
+                            )
+                            notices.append((
+                                "Selected region brightened overall, while its dark foreground darkened. Check whether the subject got darker.",
+                                "选区整体变亮，但暗部变暗。请检查人物是否更暗了。",
+                            ))
             roi_left = measure_channel_clipping(before[y0:y1, x0:x1])
             roi_right = measure_channel_clipping(after[y0:y1, x0:x1])
             roi_all_delta = roi_right["all_channels_ceiling_fraction"] - roi_left["all_channels_ceiling_fraction"]
@@ -1191,6 +1259,10 @@ def evaluate_trial_candidate(request, plan: AgentPlan, actions, render: Callable
         "failed_checks": failed_checks,
         "warnings": warnings,
     }
+    if roi_direction is not None:
+        metrics_delta["roi_direction"] = roi_direction
+    if foreground_conflict is not None:
+        metrics_delta["selected_region_foreground_conflict"] = foreground_conflict.to_dict()
     if roi_clipping_doc is not None:
         metrics_delta["roi_clipping"] = roi_clipping_doc
     if roi_shadow_crush_doc is not None:
@@ -1206,7 +1278,9 @@ def evaluate_trial_candidate(request, plan: AgentPlan, actions, render: Callable
     if roi_mask_stack_doc is not None:
         metrics_delta["roi_mask_stack"] = roi_mask_stack_doc
     prelim_report = AgentReport("blocked" if failed else "review", not failed,
-                                tuple(results), tuple(notices), trace, before, after)
+                                tuple(results), tuple(notices), trace, before, after,
+                                warnings=tuple(warnings),
+                                foreground_conflict=foreground_conflict)
     trial_score = score_trial_candidate(
         prelim_report,
         metrics_delta,
@@ -1214,7 +1288,8 @@ def evaluate_trial_candidate(request, plan: AgentPlan, actions, render: Callable
         goal=request.goal,
         question=getattr(request, "question", ""),
     )
-    report = replace(prelim_report, score=trial_score)
+    report = replace(prelim_report, score=trial_score, roi=getattr(request, "roi", None),
+                     source_size=request.source_size, detail_inspected=allow_detail, corner_inspected=ca_allowed)
     metrics_delta["score"] = trial_score.to_dict()
     return report, metrics_delta
 

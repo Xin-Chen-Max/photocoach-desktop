@@ -64,9 +64,11 @@ def render_result(state):
 
 
 def test_visual_identity_assets_and_main_window_surface(application, tmp_path):
+    from photocoach.platform_support import window_icon_filename
     icon_path = Path(desktop.__file__).with_name("assets") / "PhotoCoach.ico"
     assert icon_path.is_file()
     icon = QIcon(str(icon_path))
+    expected_icon = QIcon(str(icon_path.with_name(window_icon_filename())))
     assert not icon.isNull()
     assert icon.availableSizes()
     assert not QImage(str(icon_path.with_suffix(".png"))).isNull()
@@ -82,10 +84,14 @@ def test_visual_identity_assets_and_main_window_surface(application, tmp_path):
         view.show()
         application.processEvents()
         assert not view.windowIcon().isNull()
-        assert view.windowIcon().availableSizes() == icon.availableSizes()
+        assert view.windowIcon().availableSizes() == expected_icon.availableSizes()
         assert view.centralWidget().objectName() == "appBody"
         assert view.findChild(type(view.preview), "photoCanvas") is view.preview
         assert view.findChild(type(view.workspace_splitter), "workspaceSplitter") is view.workspace_splitter
+        assert view.pages.currentWidget() is view.home and view.home.open_raw.hasFocus()
+        view.store.activate(tmp_path / "sample.NEF", "toolbar-focus")
+        view._set_controls(True)
+        assert view.pages.currentWidget() is view.editor_page and view.preview.isVisible()
         view.open_button.setFocus()
         assert view.open_button.hasFocus()
         assert view.coach_collapse.text() == "Open coach"
@@ -119,6 +125,7 @@ def test_visual_identity_assets_and_main_window_surface(application, tmp_path):
         assert view.api_budget.attempts == 0
     finally:
         if view is not None:
+            view._close_approved = True
             view.close()
             view.deleteLater()
         application.setStyleSheet(previous[0])
@@ -629,6 +636,9 @@ def test_api_uses_separate_worker_and_stale_results_are_discarded(window, applic
         window._update_network_progress()
         assert "Waiting for response headers" in window.coach_hint.text()
         assert "30s total connection limit" in window.coach_hint.text()
+        window._network_progress[0].set_attempt_timeout(2.5)
+        window._update_network_progress()
+        assert "2.5s total connection limit" in window.coach_hint.text()
         if outcome == "edit":
             window.exposure_slider.setValue(40)
             # This completes while the network worker is still blocked.
@@ -1497,7 +1507,7 @@ def test_selective_coach_subset_live_preview_parity_single_undo_and_policy_guard
     assert subset_action is not None
     expected_subset_values = replace(baseline_values, **dict(subset_action.changes))
     direct_subset_px = window.engine.render_trial_values(state, expected_subset_values, source_size=(w, h))
-    cached_subset_px = window.coach_response._subset_preview_cache[(id(fb), kept_ids)]
+    cached_subset_px = window.coach_response._subset_preview_cache[(id(fb), kept_ids)].trial_preview
     assert np.array_equal(cached_subset_px, direct_subset_px)
     assert not np.array_equal(cached_subset_px, full_px)
 
@@ -1514,7 +1524,7 @@ def test_selective_coach_subset_live_preview_parity_single_undo_and_policy_guard
     assert applied_vals.composition == baseline_values.composition
     assert applied_vals.spots == baseline_values.spots
     assert applied_vals.goal == baseline_values.goal
-    assert window.coach_response.apply_button.text() == "Applied (3/5) ✓"
+    assert window.coach_response.apply_button.text() == "Applied (3/5)"
     assert not window.coach_response.apply_button.isEnabled()
     assert "Edit or question changed." not in window.coach_text.toPlainText()
     assert "Applied 3/5 selected" in window.coach_summary.text()
@@ -1563,11 +1573,291 @@ def test_selective_coach_subset_live_preview_parity_single_undo_and_policy_guard
     assert window.store.current.values == baseline_values
 
 
+def _trial_with_three_items(window):
+    from photocoach.coach import CoachFeedback
+    from photocoach.coach_actions import compose_action_subset, resolve_actions
+    from photocoach.coach_agent import AgentPlan, AgentReport, Finding, VerificationCheck
+
+    state = window.store.current
+    actions = resolve_actions([
+        {"operation": "set", "parameter": name, "value": value}
+        for name, value in (("exposure_ev", 0.35), ("contrast", 0.1), ("highlights", -0.2))
+    ], state.values)
+    plan = AgentPlan("recommend", "Lift midtones.", (
+        Finding("center", "Dim foreground.", "Test a lift.", "technical", "medium"),
+    ), (VerificationCheck("center", "visual", "visual", "Check texture."),), "Reduced preview.")
+    report = AgentReport("review", True, current_preview=np.full((32, 48, 3), 80, np.uint8),
+                         trial_preview=np.full((32, 48, 3), 160, np.uint8))
+    feedback = CoachFeedback(state.photo_id, state.session_id, state.revision, "Light", "Dim", "Compare",
+                             "Stop", ("Observed",), actions=actions, agent_plan=plan, agent_report=report)
+    window.coach_text.show_feedback(feedback)
+    return feedback
+
+
+def test_subset_checks_exact_pixels_before_apply_or_explicit_override(window, application, monkeypatch):
+    from dataclasses import replace
+    from photocoach.coach import build_request
+    from photocoach.coach_agent import VerificationCheck, check_trial
+
+    fb = _trial_with_three_items(window)
+    state = window.store.current
+    before = fb.agent_report.current_preview
+    request = build_request(state, state, [], before, before, source_size=(48, 32), roi=(.1, .1, .7, .7))
+    plan = replace(fb.agent_plan, checks=(VerificationCheck("center", "mean_luminance", "increase", "Lift center."),))
+    renders = []
+
+    def render(values):
+        renders.append(values)
+        return np.full_like(before, 80 + (50 if values.exposure_ev else 0) - (25 if values.contrast else 0))
+
+    full = check_trial(request, replace(fb, agent_plan=plan), render)
+    assert full.agent_report.can_apply
+    window.coach_text.show_feedback(full)
+    monkeypatch.setattr(window.engine, "render_trial_values", lambda s, v, **kw: render(v))
+    monkeypatch.setattr(window.engine, "render", render_result)
+    panel = window.coach_response
+    panel.open_trial()
+    exposure, contrast, highlights = panel.selected_action_item_ids()
+    renders.clear()
+    panel.set_action_item_selected(exposure, False)
+    spin_until(application, lambda: window._active is None)
+    assert not panel.apply_button.isEnabled() and not panel.reader_apply.isEnabled()
+    assert panel.trial_apply.isEnabled() and "anyway" in panel.trial_apply.text().lower()
+    assert "Expected change not observed" in panel.trial_report.toPlainText()
+    assert not window._apply_coach_subset_suggestion(0, (contrast, highlights), False)
+    assert window.store.current == state and not window.store.undo_stack
+
+    panel.select_all_action_items()
+    assert panel.apply_button.isEnabled() and "Expected change observed" in panel.trial_report.toPlainText()
+    panel.set_action_item_selected(contrast, False)
+    spin_until(application, lambda: window._active is None)
+    assert panel.apply_button.isEnabled() and panel.reader_apply.isEnabled()
+    assert "anyway" not in panel.trial_apply.text().lower()
+    assert panel.selection_report().roi == request.roi
+    assert panel.selection_report().checks[0].after > full.agent_report.checks[0].after
+    panel.select_all_action_items()
+    panel.set_action_item_selected(exposure, False)
+    panel.set_language("zh")
+    assert len(renders) == 2 and not panel.apply_button.isEnabled()
+    assert "未观察到预期变化" in panel.trial_report.toPlainText() and "仍要" in panel.trial_apply.text()
+    assert not window._apply_coach_subset_suggestion(0, (exposure, highlights), True)
+    panel.trial_apply.click()
+    assert window.store.current.exposure_ev == 0 and window.store.current.contrast == .1
+    assert len(window.store.undo_stack) == 1
+    window.undo()
+    assert window.store.current.values == state.values
+
+
+@pytest.mark.parametrize("first", ["reference", "subset"])
+def test_trial_reference_and_subset_use_independent_jobs_and_guard_apply(window, application, monkeypatch, first):
+    fb = _trial_with_three_items(window)
+    state = window.store.current
+    panel = window.coach_response
+    panel.open_trial()
+    started, release = threading.Event(), threading.Event()
+    renders = []
+
+    def render(kind, value, cancel):
+        renders.append((kind, cancel))
+        if kind == first and not started.is_set():
+            started.set()
+            assert release.wait(5)
+        return np.full((32, 48, 3), value, np.uint8)
+
+    def reference(s, *, ref_mode, cancel):
+        return render("reference", 55, cancel), {"compare_source": ref_mode}
+
+    def subset(s, values, *, source_size, cancel):
+        return render("subset", 123 if values.contrast == 0 else 141, cancel)
+
+    monkeypatch.setattr(window.engine, "render_trial_reference", reference)
+    monkeypatch.setattr(window.engine, "render_trial_values", subset)
+    monkeypatch.setattr(window.engine, "render", render_result)
+    a, b, c = panel.selected_action_item_ids()
+    combo = panel.trial_before_source
+    try:
+        if first == "reference":
+            combo.setCurrentIndex(combo.findData("camera_as_shot"))
+        else:
+            panel.set_action_item_selected(c, False)
+        spin_until(application, started.is_set)
+        if first == "reference":
+            panel.set_action_item_selected(c, False)
+        else:
+            combo.setCurrentIndex(combo.findData("camera_as_shot"))
+        assert not renders[0][1].is_set()
+        panel.set_action_item_selected(b, False)
+        assert renders[0][1].is_set() == (first == "subset")
+        assert not any(btn.isEnabled() for btn in (panel.apply_button, panel.reader_apply, panel.trial_apply))
+        assert not window._apply_coach_subset_suggestion(0, (a,), False)
+        assert not window._apply_coach_subset_suggestion(0, (a,), True)
+        assert not window._apply_coach_suggestion()
+        panel.set_language("zh")
+        assert window.store.current == state and not window.store.undo_stack
+    finally:
+        release.set()
+    spin_until(application, lambda: window._active is None)
+    assert not panel._trial_before_ref_pending and not panel._subset_preview_pending_ids
+    assert len(renders) == (2 if first == "reference" else 3)
+    assert (id(fb), (a, b)) not in panel._subset_preview_cache
+    assert panel.trial_compare._before.pixelColor(4, 4).red() == 55
+    assert panel.trial_compare._trial.pixelColor(4, 4).red() == 123
+    assert all(btn.isEnabled() for btn in (panel.apply_button, panel.reader_apply, panel.trial_apply))
+    assert not window._apply_coach_subset_suggestion(0, (b,), False)
+    panel.trial_apply.click()
+    assert window.store.current.exposure_ev == 0.35 and window.store.current.contrast == 0
+    assert len(window.store.undo_stack) == 1
+    window.undo()
+    assert window.store.current.values == state.values
+
+
+def test_trial_close_reopen_retries_reference_and_failed_subset(window, application, monkeypatch):
+    _trial_with_three_items(window)
+    panel = window.coach_response
+    panel.open_trial()
+    started, release = threading.Event(), threading.Event()
+    attempts = []
+
+    def reference(s, *, ref_mode, cancel):
+        attempts.append(ref_mode)
+        if len(attempts) == 1:
+            started.set()
+            assert release.wait(5)
+        return np.full((32, 48, 3), 55, np.uint8), {"compare_source": ref_mode}
+
+    def fail(*args, **kwargs):
+        raise ValueError("preview unavailable")
+
+    monkeypatch.setattr(window.engine, "render_trial_reference", reference)
+    monkeypatch.setattr(window.engine, "render_trial_values", fail)
+    combo = panel.trial_before_source
+    try:
+        combo.setCurrentIndex(combo.findData("raw_baseline"))
+        spin_until(application, started.is_set)
+        panel.trial.hide()
+        assert panel._trial_before_ref_pending is None
+    finally:
+        release.set()
+    spin_until(application, lambda: window._active is None)
+    assert not panel._trial_before_ref_cache
+    panel.open_trial()
+    spin_until(application, lambda: window._active is None)
+    assert attempts == ["raw_baseline", "raw_baseline"]
+    assert "RAW baseline" in panel.trial_titles[0].text()
+    ids = panel.selected_action_item_ids()
+    panel.set_action_item_selected(ids[1], False)
+    spin_until(application, lambda: window._active is None)
+    assert "preview unavailable" in panel.trial_subset_status.toolTip()
+    assert "Preview failed" in panel.trial_titles[1].text()
+    assert not panel.apply_button.isEnabled() and not panel.trial_apply.isEnabled()
+    assert not window._apply_coach_subset_suggestion(0, panel.selected_action_item_ids(), False)
+    panel.trial.hide()
+    monkeypatch.setattr(window.engine, "render_trial_values", lambda *a, **k: np.full((32, 48, 3), 121, np.uint8))
+    panel.open_trial()
+    spin_until(application, lambda: window._active is None)
+    assert panel.trial_apply.isEnabled() and panel.trial_compare._trial.pixelColor(4, 4).red() == 121
+    panel.clear_action_items()
+    assert panel.trial_compare._trial.pixelColor(4, 4).red() == 80
+    panel.select_all_action_items()
+    assert panel.trial_apply.isEnabled()
+
+
+@pytest.mark.parametrize("change", ["new_answer", "reopen_photo", "edit"])
+def test_sidebar_subset_ignores_old_result_after_session_or_answer_changes(window, application, monkeypatch, change):
+    old = _trial_with_three_items(window)
+    panel = window.coach_response
+    state = window.store.current
+    started, release = threading.Event(), threading.Event()
+    cancellations = []
+
+    def subset(s, values, *, source_size, cancel):
+        cancellations.append(cancel)
+        if len(cancellations) == 1:
+            started.set()
+            assert release.wait(5)
+            if change == "new_answer":
+                raise ValueError("superseded failure")
+            return np.full((32, 48, 3), 99, np.uint8)
+        return np.full((32, 48, 3), 147, np.uint8)
+
+    monkeypatch.setattr(window.engine, "render_trial_values", subset)
+    monkeypatch.setattr(window.engine, "render", render_result)
+    ids = panel.selected_action_item_ids()
+    try:
+        panel.set_action_item_selected(ids[-1], False)
+        spin_until(application, started.is_set)
+        assert not panel.trial.isVisible() and not panel.apply_button.isEnabled()
+        if change == "reopen_photo":
+            monkeypatch.setattr(window.engine, "load", lambda path: (
+                SimpleNamespace(source_path=path, metadata={"photo_id": state.photo_id, "visible_size": [6, 4]}),
+                np.zeros((4, 6, 3), np.uint8)))
+            window.open_raw(state.source_path)
+        elif change == "edit":
+            window.exposure_slider.setValue(25)
+        else:
+            _trial_with_three_items(window)
+            panel.set_action_item_selected(ids[-1], False)
+        assert cancellations[0].is_set()
+    finally:
+        release.set()
+    spin_until(application, lambda: window._active is None and not window._render_timer.isActive())
+    assert (id(old), ids[:-1]) not in panel._subset_preview_cache
+    if change == "new_answer":
+        assert not panel._subset_preview_error
+        assert panel.apply_button.isEnabled()
+        panel.open_trial()
+        assert panel.trial_compare._trial.pixelColor(1, 1).red() == 147
+        assert len(cancellations) == 2
+    else:
+        if change == "reopen_photo":
+            assert window.store.current.session_id != state.session_id
+        assert not panel.apply_button.isEnabled()
+        assert not window._apply_coach_subset_suggestion(0, ids[:-1], True)
+
+
+def test_export_resumes_both_trial_previews_for_current_selection(window, application, monkeypatch):
+    _trial_with_three_items(window)
+    panel = window.coach_response
+    panel.open_trial()
+    started, release = threading.Event(), threading.Event()
+    attempts = []
+
+    def subset(s, values, *, source_size, cancel):
+        attempts.append(cancel)
+        if len(attempts) == 1:
+            started.set()
+            assert release.wait(5)
+        return np.full((32, 48, 3), 101 + len(attempts), np.uint8)
+
+    monkeypatch.setattr(window.engine, "render_trial_values", subset)
+    monkeypatch.setattr(window.engine, "render_trial_reference", lambda *a, **k: (
+        np.full((32, 48, 3), 52, np.uint8), {"compare_source": "raw_baseline"}))
+    ids = panel.selected_action_item_ids()
+    try:
+        panel.set_action_item_selected(ids[0], False)
+        spin_until(application, started.is_set)
+        combo = panel.trial_before_source
+        combo.setCurrentIndex(combo.findData("raw_baseline"))
+        window._freeze_output("Synthetic export")
+        window._queue(desktop.Job("export", window._generation, lambda: Path("synthetic.jpg"), window.store.current))
+        assert attempts[0].is_set() and not panel.trial_apply.isEnabled()
+        assert panel._trial_before_ref_pending is None and panel._subset_preview_pending_ids is None
+    finally:
+        release.set()
+    spin_until(application, lambda: window._active is None)
+    assert len(attempts) == 2 and not attempts[-1].is_set()
+    assert not panel._trial_previews_paused and not window._exporting
+    assert panel.selected_action_item_ids() == ids[1:]
+    assert panel.trial_compare._before.pixelColor(1, 1).red() == 52
+    assert panel.trial_compare._trial.pixelColor(1, 1).red() == 103
+    assert panel.trial_apply.isEnabled() and not window.store.undo_stack
+
+
 def test_main_window_multi_candidate_switch_subset_apply_and_single_undo(window, application, monkeypatch):
     from dataclasses import replace
 
     from photocoach.coach import CoachFeedback
-    from photocoach.coach_actions import resolve_actions
+    from photocoach.coach_actions import compose_action_subset, resolve_actions
     from photocoach.coach_agent import AgentPlan, AgentReport, Finding, TrialCandidate, VerificationCheck, score_trial_candidate
     from photocoach.imaging import DecodedPhoto
     from photocoach.project import snapshot_project, validate_project
@@ -2309,7 +2599,7 @@ def test_round35_mainwindow_refine_candidate_end_to_end_and_send_review(window, 
     from photocoach.api_coach import ApiConfig, request_context
     from photocoach.budget import SessionBudget
     from photocoach.coach import CoachFeedback, build_request
-    from photocoach.coach_actions import resolve_actions
+    from photocoach.coach_actions import compose_action_subset, resolve_actions
     from photocoach.coach_agent import AgentPlan, AgentReport, TrialCandidate, TrialScore
     from photocoach.coach_ui import SendReviewDialog
     from photocoach.i18n import set_global_language
@@ -2457,12 +2747,48 @@ def test_round35_mainwindow_refine_candidate_end_to_end_and_send_review(window, 
         application.processEvents()
 
 
+def test_coach_style_history_undo_redo_and_clear(window, tmp_path, monkeypatch):
+    from photocoach.agent_memory import StyleMemoryStore
+    from photocoach.coach_actions import compose_action_subset, resolve_actions
+
+    monkeypatch.setattr(window.engine, "render", render_result)
+    path = tmp_path / "opt-in.json"
+    memory = window.style_memory = StyleMemoryStore(path)
+    memory.set_enabled(True)
+    memory.add_preference("Prefers gentle contrast.")
+    original = path.read_bytes()
+    for key in ("shadows", "exposure_ev"):
+        action, = resolve_actions([dict(operation="add", parameter=key, value=.25)], window.store.current.values)
+        assert window.apply_coach_action(action)
+        if key == "shadows":
+            first = path.read_bytes()
+    second = path.read_bytes()
+    assert memory.style_profile()["sample_count"] == 2 and "EV" in memory.prompt_snippet()
+    window.change_parameter("contrast", .1, sync=True)
+    window.undo()
+    assert path.read_bytes() == second
+    window.undo()
+    assert path.read_bytes() == first and "EV" not in memory.prompt_snippet()
+    window.undo()
+    assert path.read_bytes() == original and StyleMemoryStore(path).style_profile()["sample_count"] == 0
+    window.redo()
+    assert path.read_bytes() == first
+    window.redo()
+    assert path.read_bytes() == second
+    window.undo()
+    memory.clear()
+    window.redo()
+    assert not memory.preferences() and memory.style_profile()["sample_count"] == 0
+    assert not StyleMemoryStore(path).prompt_snippet()
+
+
 def test_round36_mainwindow_forwards_trajectory_digest_and_opt_in_style_profile(window, application, monkeypatch):
+    import json
     from photocoach import app as desktop
     from photocoach.agent_runtime import AgentRuntime as RealAgentRuntime
     from photocoach.api_coach import ApiCoach, ApiConfig, FEEDBACK_FIELDS
     from photocoach.coach import build_request
-    from photocoach.coach_ui import ApiSettings
+    from photocoach.coach_ui import ApiSettings, SendReviewDialog
     from photocoach.state import EditValues
 
     captured_kwargs: list[dict] = []
@@ -2475,22 +2801,20 @@ def test_round36_mainwindow_forwards_trajectory_digest_and_opt_in_style_profile(
             })
             super().__init__(adapter, registry, **kwargs)
 
-    class AcceptReview:
-        include_before = type("C", (), {"isChecked": lambda self: False})()
-        skip_session = type("C", (), {"isChecked": lambda self: False})()
-        def __init__(self, *args):
-            pass
+    reviewed = []
+    sent = []
+
+    class AcceptReview(SendReviewDialog):
         def exec(self):
             from PySide6.QtWidgets import QDialog
+            self.turn_policy_combo.setCurrentIndex(self.turn_policy_combo.findData("custom"))
+            self.agent_max_turns.setValue(3)
+            self.agent_max_trials.setValue(2)
+            self.details_button.setChecked(True)
+            self.include_before.setChecked(False)
+            text = self.context.toPlainText()
+            reviewed.append((json.JSONDecoder().raw_decode(text)[0], text))
             return QDialog.DialogCode.Accepted
-        def selected_max_turns(self):
-            return 3
-        def selected_turn_policy(self):
-            return "custom"
-        def selected_max_trials(self):
-            return 2
-        def deleteLater(self):
-            pass
 
     px = np.full((64, 96, 3), 100, dtype=np.uint8)
     state = window.store.activate(Path("tests/fixtures/synthetic-r36.ARW"), "c" * 64)
@@ -2512,6 +2836,7 @@ def test_round36_mainwindow_forwards_trajectory_digest_and_opt_in_style_profile(
     window.question.setText("Should I push exposure higher?")
 
     def transport(cfg, key, payload_bytes, cancel):
+        sent.append(json.loads(payload_bytes))
         doc = {f: "Stabilized trajectory." for f in FEEDBACK_FIELDS}
         doc["actions"] = []
         doc["workflow"] = {
@@ -2543,3 +2868,712 @@ def test_round36_mainwindow_forwards_trajectory_digest_and_opt_in_style_profile(
     window.review_api_request(req, job2)
     spin_until(application, lambda: len(captured_kwargs) == 2 and not window._coach_busy())
     assert captured_kwargs[1]["style_profile"] is None
+    assert len(reviewed) == len(sent) == 2
+    for index, (context, text) in enumerate(reviewed):
+        outgoing = sent[index]
+        assert context == json.loads(outgoing["contents"][0]["parts"][0]["text"])
+        assert text.endswith(outgoing["systemInstruction"]["parts"][0]["text"])
+        assert ("user_style_preferences" in context) == (index == 0)
+        assert "session_edit_trajectory" in context and "playbook_hints" in context
+
+
+def test_mainwindow_budget_exhausted_turn2_and_wrapped_turn1_surface_actionable_diagnostics(window, application, monkeypatch, tmp_path):
+    from photocoach.agent_runtime import AgentRuntime, RunBudget, replay_run_record
+    from photocoach.agent_tools import build_default_tool_registry
+    from photocoach.api_coach import ApiCoach, ApiConfig, ApiError
+    from photocoach.budget import BudgetExceeded, SessionBudget
+    from photocoach.coach import build_request
+    from photocoach.i18n import set_global_language
+    from photocoach.settings import ApiSettings
+
+    state = window.store.activate(tmp_path / "synthetic-r49.ARW", "d" * 64)
+    window.store.mark_preview(state)
+    window._set_controls(True)
+    window.api_settings = ApiSettings(
+        ApiConfig("https://generativelanguage.googleapis.com/v1beta/models", "gemini-3.8-flash", "gemini"),
+        {"call_limit": 2},
+        key_source="saved",
+    )
+    window.coach_mode.setCurrentIndex(1)
+    window.coach_collapse.setChecked(False)
+    window.resize(1280, 800)
+    window.show()
+    px = np.full((32, 48, 3), 100, dtype=np.uint8)
+    req = build_request(state, state, [], px, px, question="Review highlights cleanly.")
+    job = desktop.Job("api_prepare", window._generation, lambda: None, state, window._coach_generation, coach_request=req)
+
+    # 1. Real AgentRuntime Turn-2 BudgetExceeded (with Turn-1 tokens) -> _network_done -> TraceStore + replay_run_record
+    def tool_turn_resp(cfg_, key_, payload_, cancel_):
+        import json as _json
+        return 200, _json.dumps({
+            "candidates": [{
+                "finishReason": "STOP",
+                "content": {"parts": [{"functionCall": {"name": "analyze_color_zones", "args": {"region": "whole"}}}]},
+            }],
+            "usageMetadata": {"promptTokenCount": 120, "candidatesTokenCount": 45},
+        }).encode()
+
+    rt_budget = SessionBudget(call_limit=1)
+    rt = AgentRuntime(
+        ApiCoach(window.api_settings.config, "k", transport=tool_turn_resp),
+        build_default_tool_registry(),
+        run_budget=RunBudget(max_llm_turns=3, max_trial_renders=2),
+        session_budget=rt_budget,
+    )
+    with pytest.raises(BudgetExceeded) as rt_exc:
+        rt.run(req, state=state)
+    err = rt_exc.value
+    assert isinstance(err.trace_record, dict)
+    assert replay_run_record(err.trace_record)["valid"] is True
+
+    ticket = window.api_budget.reserve()
+    window._network_active = (None, job, threading.Event(), ticket)
+    window._network_budget = window.api_budget
+    try:
+        window._network_done(None, err)
+        application.processEvents()
+        assert window.coach_text._notice_kind == "budget"
+        assert window.coach_response.diagnostics_button.isVisible()
+        assert window.coach_response.budget_settings_button.isVisible()
+        assert "Budget limit reached" in window.coach_summary.toolTip()
+        assert "Session request limit reached" in window.coach_text.toPlainText()
+        assert "Analysis failed or returned invalid feedback" not in window.coach_text.toPlainText()
+
+        recent = window.trace_store.load_recent_diagnostics(limit=4)
+        assert len(recent) == 1 and recent[0]["decision"] == "aborted"
+        assert recent[0]["total_input_tokens"] == 120
+        window.coach_response.diagnostics_button.click()
+        application.processEvents()
+        assert window.coach_response.reader.isVisible() and window.coach_response.diagnostics_visible
+        diag_text = window.coach_response.reader_diagnostics_view.toPlainText()
+        assert "Stopped early (Not completed)" in diag_text and "gemini-3.8-flash" in diag_text
+        window.set_language("zh")
+        application.processEvents()
+        diag_zh = window.coach_response.reader_diagnostics_view.toPlainText()
+        assert "当前会话请求次数已达上限" in diag_zh
+        assert "Session request limit reached" not in diag_zh
+        window.coach_response.reader.hide()
+
+        # Bilingual switch updates notice, buttons, and summary live
+        assert window.coach_response.diagnostics_button.text() == "运行诊断…"
+        assert window.coach_response.budget_settings_button.text() == "调整预算…"
+        assert "当前会话请求次数已达上限" in window.coach_text.toPlainText()
+        assert "预算已满" in window.coach_summary.toolTip()
+        window.set_language("en")
+        application.processEvents()
+
+        # 2. Wrapped Turn-1 ApiError("rate_limit") from BudgetExceeded is classified as budget, not provider 429
+        ticket2 = window.api_budget.reserve()
+        job2 = desktop.Job("api_prepare", window._generation, lambda: None, state, window._coach_generation, coach_request=req)
+        window._network_active = (None, job2, threading.Event(), ticket2)
+        window._network_budget = window.api_budget
+        wrapped = ApiError("rate_limit")
+        wrapped.__cause__ = BudgetExceeded("Session request limit reached (failed and in-flight calls count).")
+        window._network_done(None, wrapped)
+        application.processEvents()
+        assert window.coach_text._notice_kind == "budget"
+        assert "Session request limit reached" in window.coach_text.toPlainText()
+        assert "wait a moment" not in window.coach_text.toPlainText()
+        assert window.coach_response.budget_settings_button.isVisible()
+
+        # 3. Genuine provider HTTP 429 stays provider rate_limit without budget button
+        window.api_budget.configure(call_limit=5)
+        ticket3 = window.api_budget.reserve()
+        job3 = desktop.Job("api_prepare", window._generation, lambda: None, state, window._coach_generation, coach_request=req)
+        window._network_active = (None, job3, threading.Event(), ticket3)
+        window._network_budget = window.api_budget
+        window._network_done(None, ApiError("rate_limit"))
+        application.processEvents()
+        assert window.coach_text._notice_kind == "error"
+        assert "Rate limit reached" in window.coach_text.toPlainText()
+        assert not window.coach_response.budget_settings_button.isVisible()
+
+        # 4. Pre-send blocked_reason shows localized budget notice & updates coach_summary
+        window.api_budget.configure(call_limit=window.api_budget.attempts)
+        window.set_language("zh")
+        job4 = desktop.Job("api_prepare", window._generation, lambda: None, state, window._coach_generation, coach_request=req)
+        window.review_api_request(req, job4)
+        application.processEvents()
+        assert window.coach_text._notice_kind == "budget"
+        assert "当前会话请求次数已达上限" in window.coach_text.toPlainText()
+        assert "会话预算已满" in window.coach_summary.toolTip()
+        assert window.coach_response.budget_settings_button.isVisible()
+
+        # 5. _open_coach_budget_settings routes Ollama to open_local_models vs Cloud to configure_api
+        routed: list[str] = []
+        monkeypatch.setattr(window, "configure_api", lambda: routed.append("cloud"))
+        monkeypatch.setattr(window, "open_local_models", lambda: routed.append("ollama"))
+        window._open_coach_budget_settings()
+        window.api_settings = ApiSettings(ApiConfig("http://127.0.0.1:11434/api/chat", "qwen3.6:27b", "ollama"), {}, key_source="session")
+        window._open_coach_budget_settings()
+        assert routed == ["cloud", "ollama"]
+    finally:
+        set_global_language("en")
+        window.coach_response.reader.close()
+
+
+def test_round52_mainwindow_detail_error_clears_refining_and_drops_stale_full_size(window, application, monkeypatch):
+    from photocoach.preview import DetailRequest
+
+    # 1. Detail failure at Fit clears _refining_preview so subsequent Fit _view_changed falls back to Quick Preview.
+    render_calls = []
+    detail_calls = []
+
+    def ok_render(state):
+        render_calls.append(state.revision)
+        return np.full((200, 300, 3), state.revision, dtype=np.uint8), 0.001, {"visible_size": [300, 200], "photo_id": "photo-a"}
+
+    def fail_detail(state, request):
+        detail_calls.append(state.revision)
+        raise MemoryError("Full detail exceeds the linear cache budget.")
+
+    window.preview.configure_photo((300, 200))
+    window.preview.display(np.zeros((200, 300, 3), dtype=np.uint8))
+    window.store.mark_preview(window.store.current)
+    # Simulate an earlier successful detail render in this session so _formal_preview_session is armed.
+    window._formal_preview_session = (window.store.current.photo_id, window.store.current.session_id)
+    monkeypatch.setattr(window.engine, "render", ok_render)
+    monkeypatch.setattr(window.engine, "detail", fail_detail)
+    monkeypatch.setattr(
+        window.engine,
+        "adjusting",
+        lambda state, request: (np.full((200, 300, 3), state.revision, dtype=np.uint8), 0.001, {}),
+    )
+    monkeypatch.setattr(window.preview, "needs_detail", lambda: False)
+
+    window._begin_parameter_gesture("exposure_ev")
+    window.change_exposure(25)
+    window._render_timer.stop()
+    window.request_preview(interactive=True)
+    spin_until(application, lambda: window._active is None)
+    window._finish_gesture()
+    spin_until(application, lambda: window._active is None and not window._pending and not window._pending_detail)
+    assert window.preview.quality == "Detail unavailable"
+    assert window._refining_preview is False
+    assert window._formal_preview_session is None
+    assert detail_calls == [window.store.current.revision]
+
+    window._view_changed()
+    spin_until(application, lambda: window._active is None and not window._detail_timer.isActive())
+    assert detail_calls == [window.store.current.revision]
+    assert render_calls == [window.store.current.revision]
+    assert window.preview.quality == "Quick preview"
+    assert window.store.preview_revision == window.store.current.revision
+
+    # 2. Active detail job with mismatched full_size is discarded without advancing preview_revision / _formal_preview_session.
+    prev_rev = window.store.preview_revision
+    prev_formal = window._formal_preview_session
+    prev_binding = window._final_frame_binding
+    stale_req = DetailRequest(window.preview.view_generation, (999, 888), (0, 0, 999, 888), 1, (999, 888))
+    window.change_exposure(50)
+    window._render_timer.stop()
+    window._queue(desktop.Job(
+        "detail",
+        window._generation,
+        lambda: (np.full((200, 300, 3), 99, dtype=np.uint8), 0.001, {"visible_size": [999, 888], "photo_id": "photo-a"}),
+        window.store.current,
+        view_request=stale_req,
+    ))
+    spin_until(application, lambda: window._active is None)
+    assert window.store.preview_revision == prev_rev
+    assert window._formal_preview_session == prev_formal
+    assert window._final_frame_binding == prev_binding
+
+    # 2b. Even if display_detail returns False on a matching-size request, _done must not advance state or overlay notice.
+    prev_notice = window.view_notice.text()
+    valid_req = window.preview.detail_request()
+    with monkeypatch.context() as mp:
+        mp.setattr(window.preview, "display_detail", lambda _px, _req: False)
+        window._queue(desktop.Job(
+            "detail",
+            window._generation,
+            lambda: (np.full((200, 300, 3), 42, dtype=np.uint8), 0.001, {"visible_size": [300, 200], "photo_id": "photo-a", "overlay_error": "ignored"}),
+            window.store.current,
+            view_request=valid_req,
+        ))
+        spin_until(application, lambda: window._active is None)
+    assert window.store.preview_revision == prev_rev
+    assert window._formal_preview_session == prev_formal
+    assert window._final_frame_binding == prev_binding
+    assert window.view_notice.text() == prev_notice
+
+    # 3. Pending adjusting job with mismatched full_size is pruned in drain without executing.
+    ran_stale = []
+    blocker_started = threading.Event()
+    blocker_release = threading.Event()
+
+    def hold_worker():
+        blocker_started.set()
+        assert blocker_release.wait(5)
+
+    try:
+        window._queue(desktop.Job("test", window._generation, hold_worker))
+        spin_until(application, blocker_started.is_set)
+        window._pending = desktop.Job(
+            "adjusting",
+            window._generation,
+            lambda: ran_stale.append(True),
+            window.store.current,
+            view_request=stale_req,
+        )
+    finally:
+        blocker_release.set()
+    spin_until(application, lambda: window._active is None and window._pending is None)
+    assert ran_stale == []
+
+
+def test_mainwindow_foreground_conflict_override_confirmation_subset_and_stale(window, application, monkeypatch, tmp_path):
+    from dataclasses import replace
+    from PySide6.QtWidgets import QMessageBox
+    from photocoach.agent_memory import StyleMemoryStore
+    from photocoach.coach import CoachFeedback, build_request
+    from photocoach.coach_actions import compose_action_subset, resolve_actions
+    from photocoach.coach_agent import (
+        AgentPlan,
+        Finding,
+        TrialCandidate,
+        TrialLedger,
+        VerificationCheck,
+        evaluate_trial_candidate,
+    )
+
+    state = window.store.activate(tmp_path / "fg-ui.ARW", "e" * 64)
+    window.store.mark_preview(state)
+    window._set_controls(True)
+    window.resize(1280, 800)
+    window.show()
+    # Prevent teardown closeEvent->_allow_discard static QMessageBox.warning and async render errors in offscreen Qt.
+    monkeypatch.setattr(window, "_allow_discard", lambda *a, **k: True)
+    window.style_memory = StyleMemoryStore(tmp_path / "style.json")
+    window.style_memory.set_enabled(True)
+
+    base_px = np.full((60, 60, 3), 220, dtype=np.uint8)
+    base_px[15:35, 15:45, :] = 40
+    conflict_px = base_px.copy()
+    conflict_px[35:45, 15:45, :] = 250
+    conflict_px[15:35, 15:45, :] = 35
+    clean_px = np.clip(base_px.astype(np.int16) + 18, 0, 255).astype(np.uint8)
+    monkeypatch.setattr(
+        window.engine,
+        "render_trial_values",
+        lambda st, values, **kw: base_px if values == st.values else clean_px,
+    )
+    monkeypatch.setattr(window.engine, "_source_size", lambda st, **kw: (60, 60))
+
+    roi = (0.25, 0.25, 0.75, 0.75)
+    window.preview.set_coach_roi(roi)
+    window.question.setText("Lift the subject")
+    req = build_request(state, state, [], base_px, base_px, question="Lift the subject", source_size=(60, 60), roi=roi)
+    plan = AgentPlan(
+        "recommend", "Lift center.",
+        (Finding("center", "Dark foreground.", "Adjust.", "technical", "high"),),
+        (VerificationCheck("center", "mean_luminance", "increase", "Lift center."),),
+        "UI conflict test.",
+    )
+    mixed_actions = resolve_actions([
+        {"operation": "add", "parameter": "exposure_ev", "value": 0.35},
+        {"operation": "create_mask", "kind": "radial", "name": "Dark mask", "start": [0.25, 0.25], "end": [0.75, 0.75], "exposure_ev": -1.2, "warmth": 0.0, "highlights": 0.0, "shadows": 0.0, "inverted": False, "angle": 0.0, "feather": 0.55},
+    ], state.values, (60, 60))
+    conflict_rep, conflict_delta = evaluate_trial_candidate(req, plan, mixed_actions, lambda v: base_px if v == state.values else conflict_px)
+    assert not conflict_rep.can_apply and conflict_rep.foreground_conflict is not None
+    # Unrelated blocked report (no foreground_conflict) for no-prompt verification
+    no_fg_rep = replace(conflict_rep, foreground_conflict=None)
+
+    ledger = TrialLedger()
+    ledger.record(TrialCandidate(1, mixed_actions, plan, conflict_rep, conflict_delta, conflict_rep.score, rendered=True))
+    feedback = CoachFeedback(
+        photo_id=state.photo_id,
+        session_id=state.session_id,
+        state_version=state.revision,
+        main_change="exposure +0.35, mask",
+        reason="test",
+        next_step_or_stop="review",
+        observe_and_stop_when="check subject",
+        evidence=("Observed: dark foreground.",),
+        source="offline",
+        answer="Check the dark foreground.",
+        question=req.question,
+        actions=mixed_actions,
+        agent_plan=plan,
+        agent_report=conflict_rep,
+        trial_candidates=ledger.candidates,
+    )
+    window.coach_text.show_feedback(feedback)
+    application.processEvents()
+
+    # 1. Ordinary Apply & reader Apply stay disabled; trial button offers explicit override text.
+    assert not window.coach_response.apply_button.isEnabled()
+    assert not window.coach_response.reader_apply.isEnabled()
+    assert window.coach_response.trial_button.isEnabled()
+    window.coach_response.open_trial()
+    application.processEvents()
+    assert window.coach_response.trial_apply.isEnabled()
+    assert "Apply anyway" in window.coach_response.trial_apply.text()
+    window.set_language("zh")
+    application.processEvents()
+    assert "仍要应用" in window.coach_response.trial_apply.text()
+    window.set_language("en")
+    application.processEvents()
+
+    # Helper to stub QMessageBox.exec with deterministic action & optional nested mutation.
+    seen_dialogs = []
+
+    def _run_dialog_stub(action: str, on_exec=None):
+        def _fake_exec(self):
+            seen_dialogs.append((self.windowTitle(), self.text(), self.informativeText(), self.defaultButton() is self._cancel_button))
+            if on_exec is not None:
+                on_exec(self)
+            self.setResult(0)
+            if action == "apply":
+                self._clicked = self._apply_button
+                self.clickedButton = lambda: self._apply_button
+            else:
+                self._clicked = self._cancel_button
+                self.clickedButton = lambda: self._cancel_button
+            return 0
+        monkeypatch.setattr(QMessageBox, "exec", _fake_exec)
+
+    # 2. Clicking Cancel leaves state, history, style memory intact and keeps trial preview visible.
+    orig_undo = len(window.store.undo_stack)
+    orig_samples = window.style_memory.style_profile().get("sample_count", 0)
+    _run_dialog_stub("cancel")
+    window.coach_response.trial_apply.click()
+    application.processEvents()
+    assert len(seen_dialogs) == 1 and seen_dialogs[-1][3] is True  # Cancel is default!
+    assert window.store.current.values == state.values
+    assert len(window.store.undo_stack) == orig_undo
+    assert window.style_memory.style_profile().get("sample_count", 0) == orig_samples
+    assert window.coach_response.trial.isVisible()
+
+    # 3. Direct call with allow_previewed_override=True CANNOT bypass the conflict prompt!
+    _run_dialog_stub("cancel")
+    assert window._apply_coach_suggestion(0, allow_previewed_override=True) is False
+    assert len(seen_dialogs) == 2
+    assert window.store.current.values == state.values
+
+    # 4. Active ROI mismatch BEFORE prompting blocks without opening the modal.
+    before_mismatch = len(seen_dialogs)
+    window.preview.set_coach_roi((0.10, 0.10, 0.40, 0.40))
+    assert window._apply_coach_suggestion(0, allow_previewed_override=True) is False
+    assert len(seen_dialogs) == before_mismatch
+    window.preview.set_coach_roi(roi)
+
+    # 4b. Stale confirmation after nested mutation during modal exec() applies NOTHING
+    #     (including switching away and back on ROI, selection, and question!).
+    _run_dialog_stub("apply", on_exec=lambda _d: window.question.setText("Changed question"))
+    assert window._apply_coach_suggestion(0, allow_previewed_override=True) is False
+    assert len(seen_dialogs) == 3
+    assert window.store.current.values == state.values
+    window.question.setText(req.question)
+    window.coach_text.show_feedback(feedback)
+    application.processEvents()
+
+    # Switching ROI away and back during modal exec() must still be rejected.
+    def _flip_roi(_d):
+        window.preview.set_coach_roi((0.10, 0.10, 0.40, 0.40))
+        window.preview.set_coach_roi(roi)
+
+    _run_dialog_stub("apply", on_exec=_flip_roi)
+    assert window._apply_coach_suggestion(0, allow_previewed_override=True) is False
+    assert len(seen_dialogs) == 4
+    assert window.store.current.values == state.values
+
+    # Toggling action item selection away and back during modal exec() must still be rejected.
+    items = window.coach_response._action_items
+    assert len(items) == 2
+    mask_id = next(it.id for it in items if "mask" in it.id or it.group == "local_masks")
+    exp_id = next(it.id for it in items if it.id != mask_id)
+
+    def _flip_selection(_d):
+        window.coach_response.set_action_item_selected(mask_id, False)
+        window.coach_response.set_action_item_selected(mask_id, True)
+
+    _run_dialog_stub("apply", on_exec=_flip_selection)
+    assert window._apply_coach_suggestion(0, allow_previewed_override=True) is False
+    assert len(seen_dialogs) == 5
+    assert window.store.current.values == state.values
+
+    # 5. Subset toggle both directions using compose_action_subset: drop mask -> clean report
+    #    enables ordinary Apply without prompt; re-add mask -> conflict returns!
+    window.coach_response.set_action_item_selected(mask_id, False)
+    exp_subset = compose_action_subset(mixed_actions[0], (exp_id,), state.values)
+    assert exp_subset is not None
+    clean_sub_rep, _ = evaluate_trial_candidate(req, plan, (exp_subset,), lambda v: base_px if v == state.values else clean_px)
+    assert clean_sub_rep.can_apply and clean_sub_rep.foreground_conflict is None
+    window.coach_response.set_trial_subset_preview(feedback, (exp_id,), clean_sub_rep)
+    assert window.coach_response.apply_button.isEnabled()
+    window.coach_response.set_action_item_selected(mask_id, True)
+    window.coach_response.set_trial_subset_preview(feedback, (exp_id, mask_id), conflict_rep)
+    assert not window.coach_response.apply_button.isEnabled()
+
+    # 6. Affirmative confirmation applies exact selection as ONE undoable edit; one Undo restores!
+    _run_dialog_stub("apply")
+    assert window._apply_coach_suggestion(0, allow_previewed_override=True) is True
+    assert len(seen_dialogs) == 6
+    assert len(window.store.undo_stack) == orig_undo + 1
+    assert window.store.current.values.exposure_ev == pytest.approx(0.35)
+    window.undo()
+    assert window.store.current.values == state.values
+
+    # 7. Unrelated existing override (foreground_conflict is None) triggers NO new confirmation prompt.
+    no_fg_fb = replace(feedback, agent_report=no_fg_rep, trial_candidates=())
+    state2 = window.store.activate(tmp_path / "fg-ui-2.ARW", "f" * 64)
+    window.store.mark_preview(state2)
+    no_fg_fb = replace(no_fg_fb, photo_id=state2.photo_id, session_id=state2.session_id, state_version=state2.revision)
+    window.coach_text.show_feedback(no_fg_fb)
+    application.processEvents()
+    before_count = len(seen_dialogs)
+    assert window._apply_coach_suggestion(0, allow_previewed_override=True) is True
+    assert len(seen_dialogs) == before_count
+
+
+def test_mainwindow_foreground_conflict_two_candidates_switch_away_and_back(window, application, monkeypatch, tmp_path):
+    """With two distinct trial_index candidates, switching 1 -> 2 -> 1 during the modal rejects the stale confirmation."""
+    from PySide6.QtWidgets import QMessageBox
+    from photocoach.agent_memory import StyleMemoryStore
+    from photocoach.coach import CoachFeedback, build_request
+    from photocoach.coach_actions import resolve_actions
+    from photocoach.coach_agent import (
+        AgentPlan,
+        Finding,
+        TrialCandidate,
+        TrialLedger,
+        VerificationCheck,
+        evaluate_trial_candidate,
+    )
+
+    state = window.store.activate(tmp_path / "fg-two-cand.ARW", "a" * 64)
+    window.store.mark_preview(state)
+    window._set_controls(True)
+    window.resize(1280, 800)
+    window.show()
+    monkeypatch.setattr(window, "_allow_discard", lambda *a, **k: True)
+    window.style_memory = StyleMemoryStore(tmp_path / "style-two.json")
+    window.style_memory.set_enabled(True)
+
+    base_px = np.full((60, 60, 3), 220, dtype=np.uint8)
+    base_px[15:35, 15:45, :] = 40
+    conflict_px = base_px.copy()
+    conflict_px[35:45, 15:45, :] = 250
+    conflict_px[15:35, 15:45, :] = 35
+    clean_px = np.clip(base_px.astype(np.int16) + 18, 0, 255).astype(np.uint8)
+    roi = (0.25, 0.25, 0.75, 0.75)
+    window.preview.set_coach_roi(roi)
+    window.question.setText("Lift the subject")
+    monkeypatch.setattr(window.engine, "_source_size", lambda st, **kw: (60, 60))
+    monkeypatch.setattr(window.engine, "render_trial_values", lambda st, values, **kw: base_px if values == st.values else clean_px)
+
+    req = build_request(state, state, [], base_px, base_px, question="Lift the subject", source_size=(60, 60), roi=roi)
+    plan = AgentPlan(
+        "recommend", "Lift center.",
+        (Finding("center", "Dark foreground.", "Adjust.", "technical", "high"),),
+        (VerificationCheck("center", "mean_luminance", "increase", "Lift center."),),
+        "Two-candidate stale confirmation test.",
+    )
+    act1 = resolve_actions([{"operation": "add", "parameter": "exposure_ev", "value": 0.35}], state.values, (60, 60))
+    act2 = resolve_actions([{"operation": "add", "parameter": "exposure_ev", "value": 0.20}], state.values, (60, 60))
+    rep1, d1 = evaluate_trial_candidate(req, plan, act1, lambda v: base_px if v == state.values else conflict_px)
+    rep2, d2 = evaluate_trial_candidate(req, plan, act2, lambda v: base_px if v == state.values else clean_px)
+    assert not rep1.can_apply and rep1.foreground_conflict is not None
+    assert rep2.can_apply and rep2.foreground_conflict is None
+
+    ledger = TrialLedger()
+    ledger.record(TrialCandidate(1, act1, plan, rep1, d1, rep1.score, rendered=True))
+    ledger.record(TrialCandidate(2, act2, plan, rep2, d2, rep2.score, rendered=True))
+    fb = CoachFeedback(
+        photo_id=state.photo_id,
+        session_id=state.session_id,
+        state_version=state.revision,
+        main_change="exposure +0.35",
+        reason="test",
+        next_step_or_stop="review",
+        observe_and_stop_when="check subject",
+        evidence=("Observed: dark foreground.",),
+        source="offline",
+        answer="Two candidates ready.",
+        question=req.question,
+        actions=act1,
+        agent_plan=plan,
+        agent_report=rep1,
+        trial_candidates=ledger.candidates,
+    )
+    window.coach_text.show_feedback(fb)
+    application.processEvents()
+    window.coach_response.open_trial()
+    application.processEvents()
+    window.coach_response.select_trial_candidate(1)
+    application.processEvents()
+    assert window.coach_response.selected_trial_action()[2] == 1
+    assert not window.coach_response.apply_button.isEnabled()
+    assert window.coach_response.trial_apply.isEnabled()
+
+    seen = []
+    orig_undo = len(window.store.undo_stack)
+    orig_samples = window.style_memory.style_profile().get("sample_count", 0)
+
+    def _switch_away_and_back(self):
+        seen.append(self.windowTitle())
+        window.coach_response.select_trial_candidate(2)
+        window.coach_response.select_trial_candidate(1)
+        self.setResult(0)
+        self.clickedButton = lambda: self._apply_button
+        return 0
+
+    monkeypatch.setattr(QMessageBox, "exec", _switch_away_and_back)
+    window.coach_response.trial_apply.click()
+    application.processEvents()
+
+    assert len(seen) == 1
+    assert window.coach_response.selected_trial_action()[2] == 1
+    assert window.store.current.values == state.values
+    assert len(window.store.undo_stack) == orig_undo
+    assert window.style_memory.style_profile().get("sample_count", 0) == orig_samples
+
+
+def test_mainwindow_foreground_conflict_async_subset_toggle_cancel_and_apply(window, application, monkeypatch, tmp_path):
+    """Full 3-item plan passes; unchecking one item triggers real async subset re-eval, conflict prompt, cancel, and exact subset apply."""
+    from PySide6.QtWidgets import QMessageBox
+    from photocoach.agent_memory import StyleMemoryStore
+    from photocoach.coach import CoachFeedback, build_request
+    from photocoach.coach_actions import resolve_actions
+    from photocoach.coach_agent import (
+        AgentPlan,
+        Finding,
+        TrialCandidate,
+        TrialLedger,
+        VerificationCheck,
+        evaluate_trial_candidate,
+    )
+
+    state = window.store.activate(tmp_path / "fg-async-sub.ARW", "b" * 64)
+    window.store.mark_preview(state)
+    window._set_controls(True)
+    window.resize(1280, 800)
+    window.show()
+    monkeypatch.setattr(window, "_allow_discard", lambda *a, **k: True)
+    window.style_memory = StyleMemoryStore(tmp_path / "style-async.json")
+    window.style_memory.set_enabled(True)
+
+    base_px = np.full((60, 60, 3), 220, dtype=np.uint8)
+    base_px[15:35, 15:45, :] = 40
+    clean_px = np.clip(base_px.astype(np.int16) + 18, 0, 255).astype(np.uint8)
+    conflict_px = base_px.copy()
+    conflict_px[35:45, 15:45, :] = 250
+    conflict_px[15:35, 15:45, :] = 35
+    roi = (0.25, 0.25, 0.75, 0.75)
+    window.preview.set_coach_roi(roi)
+    window.question.setText("Lift the subject")
+
+    def _stub_render(st, values, **kw):
+        if values == st.values:
+            return base_px
+        # Dropping shadows while keeping exposure + radial mask produces the conflicted preview.
+        if values.shadows == 0.0 and len(values.local_gradients) == 1:
+            return conflict_px
+        return clean_px
+
+    monkeypatch.setattr(window.engine, "_source_size", lambda st, **kw: (60, 60))
+    monkeypatch.setattr(window.engine, "render_trial_values", _stub_render)
+
+    req = build_request(state, state, [], base_px, base_px, question="Lift the subject", source_size=(60, 60), roi=roi)
+    plan = AgentPlan(
+        "recommend", "Lift center.",
+        (Finding("center", "Dark foreground.", "Adjust.", "technical", "high"),),
+        (VerificationCheck("center", "mean_luminance", "increase", "Lift center."),),
+        "Real async subset conflict test.",
+    )
+    full_actions = resolve_actions([
+        {"operation": "add", "parameter": "exposure_ev", "value": 0.35},
+        {"operation": "add", "parameter": "shadows", "value": 0.20},
+        {"operation": "create_mask", "kind": "radial", "name": "Dark mask", "start": [0.25, 0.25], "end": [0.75, 0.75], "exposure_ev": -1.2, "warmth": 0.0, "highlights": 0.0, "shadows": 0.0, "inverted": False, "angle": 0.0, "feather": 0.55},
+    ], state.values, (60, 60))
+    full_rep, full_delta = evaluate_trial_candidate(req, plan, full_actions, lambda v: _stub_render(state, v))
+    assert full_rep.can_apply and full_rep.foreground_conflict is None
+
+    ledger = TrialLedger()
+    ledger.record(TrialCandidate(1, full_actions, plan, full_rep, full_delta, full_rep.score, rendered=True))
+    fb = CoachFeedback(
+        photo_id=state.photo_id,
+        session_id=state.session_id,
+        state_version=state.revision,
+        main_change="exposure +0.35, shadows +0.20, mask",
+        reason="test",
+        next_step_or_stop="review",
+        observe_and_stop_when="check subject",
+        evidence=("Observed: dark foreground.",),
+        source="offline",
+        answer="Full plan passes.",
+        question=req.question,
+        actions=full_actions,
+        agent_plan=plan,
+        agent_report=full_rep,
+        trial_candidates=ledger.candidates,
+    )
+    window.coach_text.show_feedback(fb)
+    application.processEvents()
+    window.coach_response.open_trial()
+    application.processEvents()
+    assert window.coach_response.apply_button.isEnabled()
+
+    items = window.coach_response._action_items
+    assert len(items) == 3
+    shadows_id = next(it.id for it in items if it.path == "shadows")
+    kept_ids = tuple(it.id for it in items if it.id != shadows_id)
+
+    # Toggle shadows OFF through the real checkbox / selection handler -> triggers real async worker!
+    window.coach_response.set_action_item_selected(shadows_id, False)
+    spin_until(
+        application,
+        lambda: (
+            window._active is None
+            and window.coach_response._subset_preview_pending_ids is None
+            and (id(fb), kept_ids) in window.coach_response._subset_preview_cache
+        ),
+    )
+    application.processEvents()
+
+    sub_rep = window.coach_response.selection_report()
+    assert sub_rep is not None and not sub_rep.can_apply and sub_rep.foreground_conflict is not None
+    assert not window.coach_response.apply_button.isEnabled()
+    assert not window.coach_response.reader_apply.isEnabled()
+    assert window.coach_response.trial_apply.isEnabled()
+    assert window.coach_response.trial_apply.text() == "Apply selected anyway (2/3)"
+
+    orig_undo = len(window.store.undo_stack)
+    orig_samples = window.style_memory.style_profile().get("sample_count", 0)
+    dialogs = []
+
+    def _stub_modal(choice: str):
+        def _fake_exec(self):
+            dialogs.append((self.windowTitle(), self.defaultButton() is self._cancel_button))
+            self.setResult(0)
+            btn = self._apply_button if choice == "apply" else self._cancel_button
+            self.clickedButton = lambda: btn
+            return 0
+        monkeypatch.setattr(QMessageBox, "exec", _fake_exec)
+
+    # Cancel leaves trial preview open and causes zero history/style mutation.
+    _stub_modal("cancel")
+    window.coach_response.trial_apply.click()
+    application.processEvents()
+    assert len(dialogs) == 1 and dialogs[-1][1] is True
+    assert window.coach_response.trial.isVisible()
+    assert window.store.current.values == state.values
+    assert len(window.store.undo_stack) == orig_undo
+    assert window.style_memory.style_profile().get("sample_count", 0) == orig_samples
+
+    # Affirmative confirm applies ONLY the exact 2 selected items (exposure + mask; shadows remains 0.0).
+    _stub_modal("apply")
+    window.coach_response.trial_apply.click()
+    application.processEvents()
+    assert len(dialogs) == 2
+    assert len(window.store.undo_stack) == orig_undo + 1
+    applied = window.store.current.values
+    assert applied.exposure_ev == pytest.approx(0.35)
+    assert len(applied.local_gradients) == 1
+    assert applied.shadows == pytest.approx(0.0)
+    assert not window.coach_response.trial.isVisible()
+
+    # One Undo restores everything cleanly.
+    window.undo()
+    assert window.store.current.values == state.values

@@ -11,10 +11,12 @@ from uuid import uuid4
 
 
 class BudgetExceeded(RuntimeError):
-    pass
+    def __init__(self, message: str = "", *, trace_record: dict | None = None):
+        super().__init__(message)
+        self.trace_record = trace_record
 
 
-def _money(value, name, *, positive=False):
+def validate_usd(value, name, *, positive=False) -> Decimal | None:
     if value is None:
         return None
     if isinstance(value, bool) or not isinstance(value, (str, int, float, Decimal)):
@@ -42,6 +44,7 @@ class _Attempt:
     settled: bool = False
     success: bool = False
     cost: Decimal | None = None
+    claimed_by_run: bool = False
 
     @property
     def allocation(self):
@@ -78,7 +81,7 @@ class SessionBudget:
             values = {key: settings.get(key, getattr(self, key, None)) for key in self._FIELDS}
             values["call_limit"] = None if values["call_limit"] is None else _count(values["call_limit"], "call_limit")
             for key in self._FIELDS - {"call_limit"}:
-                values[key] = _money(values[key], key, positive=key == "reserve_usd")
+                values[key] = validate_usd(values[key], key, positive=key == "reserve_usd")
             if values["budget_usd"] is not None and values["reserve_usd"] is None:
                 raise ValueError("A dollar cap requires a positive per-call reservation")
             if (values["input_usd_per_million"] is None) != (values["output_usd_per_million"] is None):
@@ -184,3 +187,67 @@ class SessionBudget:
     def is_settled(self, ticket: str) -> bool:
         with self._lock:
             return ticket in self._attempts and self._attempts[ticket].settled
+
+    def settle_unclaimed(self, ticket: str) -> None:
+        """Close an unused GUI reservation if preparation ended before dispatch."""
+        with self._lock:
+            attempt = self._attempts.get(ticket)
+            if attempt is not None and not attempt.settled and not attempt.claimed_by_run:
+                self.settle(ticket, success=False)
+
+
+class RunAllocation:
+    """Apply an optional per-run limit to the same attempts as the session ledger."""
+
+    def __init__(self, session: SessionBudget | None, limit: Decimal | None):
+        self.session = session
+        self.limit = validate_usd(limit, "max_run_usd")
+        self._attempts: list[_Attempt] = []
+
+    def _shortfall(self, count: int, reservation: Decimal | None) -> str | None:
+        if self.limit is None:
+            return None
+        if reservation is None:
+            return "A run dollar limit requires a positive per-call reservation."
+        # A ticket keeps its original rate and reservation even if settings change.
+        used = sum((attempt.allocation for attempt in self._attempts), Decimal(0))
+        if used + count * reservation > self.limit:
+            return "Run dollar allocation limit reached. Actual provider charges may differ."
+        return None
+
+    def can_fit(self, count: int) -> bool:
+        session = self.session
+        if session is None:
+            return self.limit is None
+        with session._lock:
+            return session.can_authorize_turns(count) is None and self._shortfall(count, session.reserve_usd) is None
+
+    def reserve(self, initial_ticket: str | None = None) -> str | None:
+        """Attach a GUI reservation once or reserve a new attempt before dispatch."""
+        session = self.session
+        if session is None:
+            reason = self._shortfall(1, None)
+            if reason:
+                raise BudgetExceeded(reason)
+            if initial_ticket is not None:
+                raise ValueError("An initial ticket requires its session budget.")
+            return None
+        with session._lock:
+            if initial_ticket is not None:
+                attempt = session._attempts.get(initial_ticket)
+                if attempt is None or attempt.settled or attempt.claimed_by_run:
+                    raise ValueError("Unknown or already used budget ticket")
+                reason = self._shortfall(1, attempt.reservation)
+                if reason:
+                    session.settle(initial_ticket, success=False)
+                    raise BudgetExceeded(reason)
+                ticket = initial_ticket
+            else:
+                reason = self._shortfall(1, session.reserve_usd)
+                if reason:
+                    raise BudgetExceeded(reason)
+                ticket = session.reserve()
+            session._attempts[ticket].claimed_by_run = True
+            if self.limit is not None:
+                self._attempts.append(session._attempts[ticket])
+            return ticket

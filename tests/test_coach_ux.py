@@ -161,7 +161,7 @@ def test_reply_has_one_apply_entry_and_same_fixed_targets_in_reader(window, monk
         assert window.coach_response.reader_output._actions is feedback.actions
     assert window._apply_coach_suggestion()
     assert not window._apply_coach_suggestion()
-    assert window.coach_response.apply_button.text() == "Applied ✓"
+    assert window.coach_response.apply_button.text() == "Applied"
     assert "Analyze again before applying" not in window.coach_text.toPlainText()
     assert len(window.store.undo_stack) == 1
     window.undo()

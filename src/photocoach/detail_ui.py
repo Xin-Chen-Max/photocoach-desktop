@@ -56,10 +56,10 @@ class DetailEditor(QWidget):
         self.sliders: dict[str, EditSlider] = {}
         self.labels: dict[str, ParameterLabel] = {}
         for name, title, _tip_en, _tip_zh in DETAIL_SLIDERS:
-            label = ParameterLabel()
             slider = EditSlider(Qt.Orientation.Horizontal)
             slider.setAccessibleName(title)
             slider.setRange(0, 100)
+            label = ParameterLabel(slider=slider, parameter=f"detail.{name}", decimals=0)
             slider.sliderPressed.connect(self.gestureStarted)
             slider.sliderReleased.connect(self.gestureEnded)
             slider.valueChanged.connect(lambda value, name=name: self._change(name, value))
@@ -95,6 +95,11 @@ class DetailEditor(QWidget):
 
     def set_values(self, values: DetailControls) -> None:
         self.values = values
+        if values.masking and not values.sharpening:
+            note = "先提高锐化，边缘蒙版才会生效。" if self._lang == "zh" else "Raise Sharpening to use Edge masking."
+        else:
+            note = "在 100% 视图下检查锐化与降噪。" if self._lang == "zh" else "Check sharpening and noise at 100%."
+        self.note.setText(note)
         titles = {name: title for name, title, _tip_en, _tip_zh in DETAIL_SLIDERS}
         for name, slider in self.sliders.items():
             value = getattr(values, name)
@@ -106,11 +111,6 @@ class DetailEditor(QWidget):
     def set_language(self, lang: str) -> None:
         self._lang = "zh" if str(lang).lower().startswith("zh") else "en"
         zh = self._lang == "zh"
-        self.note.setText(
-            "在 100% 视图下检查 · 明度锐化与彩色降噪"
-            if zh
-            else "Inspect at 100% · Luminance USM and color NR"
-        )
         self.note.setToolTip(
             "细节控件在编码亮度与对立色度通道运行，并带 20 像素条带重叠边界，确保 100% 预览与导出完全一致。"
             if zh

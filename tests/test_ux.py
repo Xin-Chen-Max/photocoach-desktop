@@ -140,6 +140,113 @@ def test_drafts_comparison_navigation_and_noop_history_do_not_edit_or_call_ai(wi
     assert window.coach.calls == window.api_budget.attempts == 0
 
 
+def test_history_keeps_position_during_drag_and_appends_one_row_on_release(window):
+    store = window.store
+    for i in range(1, 106):
+        store.set_exposure(i / 100)
+    window._sync_controls()
+    window.tabs.setCurrentIndex(1)
+    QApplication.processEvents()
+    rows = window.history_list
+    assert rows.count() == 100
+    assert rows.item(0).text().startswith("7 · ")
+    rows.setCurrentRow(15)
+    scroll = rows.verticalScrollBar()
+    scroll.setValue(9)
+    assert scroll.maximum() > 9
+    selected = rows.currentItem()
+    changes = []
+    rows.model().modelReset.connect(lambda: changes.append("reset"))
+    rows.model().rowsInserted.connect(lambda _, first, last: changes.append((first, last)))
+    window._refresh_history()
+    slider = window.exposure_slider
+    slider.setSliderDown(True)
+    slider.setValue(120)
+    slider.setValue(130)
+    assert not changes
+    assert rows.currentItem() is selected and scroll.value() == 9
+    assert window.history_summary.text().startswith(f"{len(store.events)} ")
+    assert len(store.undo_stack) == 105
+    slider.setSliderDown(False)
+    assert changes == [(99, 99)]
+    assert rows.count() == 100 and rows.item(14) is selected
+    assert rows.item(0).text().startswith("8 · ")
+    assert rows.item(99).toolTip().endswith("gesture · exposure_ev")
+    assert len(store.undo_stack) == 106
+    window.undo()
+    assert rows.item(99).toolTip().endswith("undo · all")
+    assert window.redo_button.isEnabled()
+    window.redo()
+    assert rows.item(99).toolTip().endswith("redo · all")
+    assert not window.redo_button.isEnabled()
+
+
+def test_history_rebuilds_for_language_photo_and_replaced_store(window):
+    window.change_exposure(40)
+    rows = window.history_list
+    window.set_language("zh")
+    try:
+        assert rows.count() == 2 and "打开照片" in rows.item(0).text()
+        assert "曝光" in rows.item(1).text()
+        window.store.activate(Path("next.NEF"), "photo-b")
+        window._sync_controls()
+        assert rows.count() == 1 and rows.item(0).text().startswith("3 · ")
+        assert window.history_summary.text().startswith("1 条审计事件")
+    finally:
+        window.set_language("en")
+    assert rows.item(0).text().endswith("Opened photo")
+    window.store = type(window.store)()
+    window.store.activate(Path("other.ARW"), "photo-c")
+    window.store.set_exposure(0.2)
+    window.store.undo()
+    window._sync_controls()
+    assert rows.count() == 3
+    assert rows.item(0).text().startswith("1 · ") and rows.item(2).text().endswith("Undo")
+
+
+def test_project_save_serializes_off_gui_and_tracks_only_captured_snapshots(window, tmp_path, monkeypatch):
+    import threading
+    import time
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QFileDialog
+    from photocoach.project import read_project
+    from photocoach.safe_io import sha256_file
+    from photocoach.state import HistoryEntry
+
+    source = tmp_path / "synthetic.NEF"
+    source.write_bytes(b"synthetic save input")
+    dest = tmp_path / "edit.photocoach"
+    store = window.store
+    store.activate(source, sha256_file(source))
+    store.set_exposure(.5)
+    store.mark_preview(store.current)
+    store.save_snapshot("First")
+    window._sync_controls()
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a: (str(dest), ""))
+    gui = threading.get_ident()
+    threads = []
+    original = HistoryEntry.to_dict
+
+    def record_thread(entry):
+        threads.append(threading.get_ident())
+        return original(entry)
+
+    monkeypatch.setattr(HistoryEntry, "to_dict", record_thread)
+    window.save_project_button.click()
+    assert window._exporting and not window.save_project_button.isEnabled()
+    # A late snapshot changes the document without changing the edit revision.
+    store.save_snapshot("Later")
+    deadline = time.monotonic() + 5
+    while window._exporting and time.monotonic() < deadline:
+        QTest.qWait(10)
+    assert not window._exporting and window.save_project_button.isEnabled()
+    assert window._project_path == dest and store.dirty and window.unsaved_label.isVisible()
+    assert threads and gui not in threads
+    saved = read_project(dest)
+    assert [s.name for s in saved.snapshots] == ["First"]
+    assert saved.undo_stack == store.undo_stack
+
+
 def test_toolbar_states_and_diagnostics(window):
     window.preview.set_quality("Loading detail")
     assert window.detail_busy.isVisible() and window.detail_busy.maximum() == 0

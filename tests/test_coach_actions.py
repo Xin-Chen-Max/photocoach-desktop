@@ -14,10 +14,18 @@ from PySide6.QtWidgets import QApplication
 from photocoach.app import MainWindow
 from photocoach.coach import CoachFeedback, MockCoach, build_request
 from photocoach.coach_actions import (
+    ACTION_CONFLICT_CODES,
+    CoachActionValueError,
     LIGHTING_RECIPE_META,
+    compose_action_subset,
+    detect_action_conflicts,
+    format_action_conflict_guidance,
     resolve_actions, analyze_scene_lighting,
     make_lighting_action,
+    values_after_action,
 )
+from photocoach.color_grading import ColorGrading, ColorWheel
+from photocoach.presets import builtin_presets
 from photocoach.detail import CAMERA_RAW_DETAIL
 from photocoach.gradients import LinearGradient, RadialGradient
 from photocoach.imaging import sha256_file
@@ -177,7 +185,7 @@ def test_audit_fixes_reader_preview_slider_focus_and_bilingual_status(tmp_path):
     assert window.coach_response.reader_output._actions == window.coach_text._actions
     window.coach_response.reader.close()
 
-    # 2. FocusOut eventFilter closes gesture on detail/lens/radial-angle sliders
+    # 2. FocusOut closes gesture on detail/lens/radial-angle sliders
     for slider, param in (
         (window.detail_editor.sliders["sharpening"], "detail"),
         (window.lens_editor.sliders["distortion"], "lens_corrections"),
@@ -186,7 +194,7 @@ def test_audit_fixes_reader_preview_slider_focus_and_bilingual_status(tmp_path):
         window._begin_parameter_gesture(param)
         assert window.store.gesture_active
         slider.setSliderDown(True)
-        window.eventFilter(slider, QFocusEvent(QEvent.Type.FocusOut))
+        QApplication.sendEvent(slider, QFocusEvent(QEvent.Type.FocusOut))
         assert not slider.isSliderDown()
         assert not window.store.gesture_active
 
@@ -665,3 +673,582 @@ def test_round35_adversarial_style_drift_edge_cases():
     assert anchor_lin is not None
     noop_lf = replace(anchor_lin.local_gradients[0], id="new_l", luma_feather=0.05)
     assert candidate_style_drift("tighter_mask", base, anchor_lin, replace(anchor_lin, local_gradients=(noop_lf,)))["within_scope"] is False
+
+
+def test_order_independent_mask_staging_and_duplicate_control_errors():
+    base_mask = LinearGradient(
+        "m1", "Shadow Band", (0.1, 0.8), (0.9, 0.2),
+        exposure_ev=0.20, luma_min=0.0, luma_max=0.25, luma_feather=0.08,
+    )
+    base = EditValues(base_rendering="natural_v1", local_gradients=(base_mask,))
+
+    # luma_min raised above old luma_max BEFORE luma_max is raised succeeds atomically.
+    reordered = [
+        {"operation": "set", "parameter": "local_gradients.m1.luma_min", "value": 0.55},
+        {"operation": "set", "parameter": "local_gradients.m1.luma_max", "value": 0.95},
+    ]
+    resolved, = resolve_actions(reordered, base)
+    after = values_after_action(base, resolved)
+    assert after is not None and after.local_gradients[0].luma_min == 0.55 and after.local_gradients[0].luma_max == 0.95
+
+    # Inverted combined pair is still rejected.
+    with pytest.raises(CoachActionValueError) as exc_inv:
+        resolve_actions([
+            {"operation": "set", "parameter": "local_gradients.m1.luma_min", "value": 0.85},
+            {"operation": "set", "parameter": "local_gradients.m1.luma_max", "value": 0.40},
+        ], base)
+    assert exc_inv.value.reason == "out_of_range" or "luma" in str(exc_inv.value).lower()
+
+    # compose_action_subset also stages patch_mask fields atomically across orderings.
+    from photocoach.coach_actions import extract_action_items
+    subset_items = extract_action_items(resolved, base)
+    subset_act = compose_action_subset(resolved, [it.id for it in subset_items], base)
+    assert subset_act is not None
+    subset_after = values_after_action(base, subset_act)
+    assert subset_after is not None and subset_after.local_gradients[0].luma_min == 0.55 and subset_after.local_gradients[0].luma_max == 0.95
+
+    # Duplicate set_curve / set_wb raise CoachActionValueError(reason="duplicate_control").
+    with pytest.raises(CoachActionValueError) as exc_curve:
+        resolve_actions([
+            {"operation": "set_curve", "points": [[0.0, 0.0], [0.5, 0.55], [1.0, 1.0]]},
+            {"operation": "set_curve", "points": [[0.0, 0.0], [0.5, 0.45], [1.0, 1.0]]},
+        ], base)
+    assert exc_curve.value.reason == "duplicate_control" and str(exc_curve.value) == "Conflicting actions."
+
+    with pytest.raises(CoachActionValueError) as exc_wb:
+        resolve_actions([
+            {"operation": "set_wb", "mode": "camera", "gains": [1.0, 1.0, 1.0]},
+            {"operation": "set_wb", "mode": "custom", "gains": [1.1, 1.0, 0.9]},
+        ], base)
+    assert exc_wb.value.reason == "duplicate_control" and str(exc_wb.value) == "Conflicting actions."
+
+
+def test_detect_action_conflicts_all_rules_and_zero_false_positives():
+    from photocoach.agent_eval import _FULL_RETOUCH_PASS2
+
+    base = EditValues(base_rendering="natural_v1")
+
+    def _codes(raw_actions, start=base):
+        act, = resolve_actions(raw_actions, start)
+        cand = values_after_action(start, act)
+        assert cand is not None
+        return {c.code: c for c in detect_action_conflicts(raw_actions, start, cand)}
+
+    # 1. exposure_curve_conflict
+    c1 = _codes([
+        {"operation": "set", "parameter": "exposure_ev", "value": 0.85},
+        {"operation": "set_curve", "points": [[0.0, 0.0], [0.25, 0.16], [0.50, 0.34], [0.75, 0.58], [1.0, 1.0]]},
+    ])
+    assert c1["exposure_curve_conflict"].severity == "block"
+
+    # 2. contrast_curve_conflict
+    c2 = _codes([
+        {"operation": "set", "parameter": "contrast", "value": 0.55},
+        {"operation": "set_curve", "points": [[0.0, 0.0], [0.25, 0.35], [0.75, 0.65], [1.0, 1.0]]},
+    ])
+    assert c2["contrast_curve_conflict"].severity == "block"
+
+    # 3. monochrome_color_conflict
+    c3 = _codes([
+        {"operation": "set", "parameter": "saturation", "value": 0.0},
+        {"operation": "set", "parameter": "vibrance", "value": 0.35},
+    ])
+    assert c3["monochrome_color_conflict"].severity == "block"
+
+    # 4. dead_color_wheel_hue
+    c4 = _codes([
+        {"operation": "set", "parameter": "color_grading.shadows.hue", "value": 215.0},
+    ])
+    assert c4["dead_color_wheel_hue"].severity == "block"
+
+    # 5. tone_slider_opposition
+    c5 = _codes([
+        {"operation": "set", "parameter": "exposure_ev", "value": 0.95},
+        {"operation": "set", "parameter": "highlights", "value": -0.65},
+        {"operation": "set", "parameter": "shadows", "value": -0.55},
+    ])
+    assert c5["tone_slider_opposition"].severity == "block"
+
+    # 6. wb_grading_conflict: moderate warns, severe blocks
+    c6_warn = _codes([
+        {"operation": "set_wb", "mode": "custom", "gains": [1.32, 1.0, 0.72]},
+        {"operation": "set", "parameter": "color_grading.midtones.hue", "value": 210.0},
+        {"operation": "set", "parameter": "color_grading.midtones.saturation", "value": 0.45},
+    ])
+    assert c6_warn["wb_grading_conflict"].severity == "warn"
+    c6_block = _codes([
+        {"operation": "set_wb", "mode": "custom", "gains": [1.55, 1.0, 0.66]},
+        {"operation": "set", "parameter": "color_grading.midtones.hue", "value": 210.0},
+        {"operation": "set", "parameter": "color_grading.midtones.saturation", "value": 0.62},
+    ])
+    assert c6_block["wb_grading_conflict"].severity == "block"
+
+    # 7. local_mask_self_cancel
+    c7 = _codes([
+        {
+            "operation": "create_mask", "kind": "radial", "name": "Key +",
+            "start": [0.25, 0.20], "end": [0.75, 0.80], "exposure_ev": 0.70,
+            "warmth": 0.0, "highlights": 0.0, "shadows": 0.0, "inverted": False,
+            "angle": 0.0, "feather": 0.80, "luma_min": 0.0, "luma_max": 1.0,
+            "luma_feather": 0.15, "edge_aware": False,
+        },
+        {
+            "operation": "create_mask", "kind": "radial", "name": "Key -",
+            "start": [0.26, 0.21], "end": [0.74, 0.79], "exposure_ev": -0.65,
+            "warmth": 0.0, "highlights": 0.0, "shadows": 0.0, "inverted": False,
+            "angle": 0.0, "feather": 0.80, "luma_min": 0.0, "luma_max": 1.0,
+            "luma_feather": 0.15, "edge_aware": False,
+        },
+    ])
+    assert c7["local_mask_self_cancel"].severity == "block"
+
+    # 8. no_op_mask
+    c8 = _codes([
+        {
+            "operation": "create_mask", "kind": "radial", "name": "Empty",
+            "start": [0.25, 0.20], "end": [0.75, 0.80], "exposure_ev": 0.0,
+            "warmth": 0.0, "highlights": 0.0, "shadows": 0.0, "inverted": False,
+            "angle": 0.0, "feather": 0.80, "luma_min": 0.0, "luma_max": 1.0,
+            "luma_feather": 0.15, "edge_aware": False,
+        },
+    ])
+    assert c8["no_op_mask"].severity == "block"
+
+    assert set(ACTION_CONFLICT_CODES) == {
+        "exposure_curve_conflict", "contrast_curve_conflict", "monochrome_color_conflict",
+        "dead_color_wheel_hue", "tone_slider_opposition", "wb_grading_conflict",
+        "local_mask_self_cancel", "no_op_mask",
+    }
+
+    # Guidance deduplicates and respects <= 420 char bound.
+    all_conflicts = tuple(list(c1.values()) + list(c2.values()) + list(c3.values()) + list(c4.values()) + list(c5.values()) + list(c6_block.values()) + list(c7.values()) + list(c8.values()) + list(c1.values()))
+    guidance = format_action_conflict_guidance(all_conflicts)
+    assert 0 < len(guidance) <= 420
+
+    # Zero false positives across all 5 built-in presets, split-toned B&W, neutral hue reset,
+    # non-overlapping opposing masks, inverted ambient falloff pair, and _FULL_RETOUCH_PASS2.
+    for preset in builtin_presets():
+        assert detect_action_conflicts(None, base, preset.values) == (), preset.name
+    assert _codes([
+        {"operation": "set", "parameter": "saturation", "value": 0.0},
+        {"operation": "set", "parameter": "color_grading.shadows.hue", "value": 215.0},
+        {"operation": "set", "parameter": "color_grading.shadows.saturation", "value": 0.18},
+    ]) == {}
+    graded_base = replace(base, color_grading=ColorGrading(shadows=ColorWheel(215.0, 0.25, 0.0)))
+    assert _codes([
+        {"operation": "set", "parameter": "color_grading.shadows.hue", "value": 0.0},
+        {"operation": "set", "parameter": "color_grading.shadows.saturation", "value": 0.0},
+    ], start=graded_base) == {}
+    assert _codes([
+        {
+            "operation": "create_mask", "kind": "radial", "name": "Left +",
+            "start": [0.05, 0.20], "end": [0.35, 0.80], "exposure_ev": 0.55,
+            "warmth": 0.0, "highlights": 0.0, "shadows": 0.0, "inverted": False,
+            "angle": 0.0, "feather": 0.70, "luma_min": 0.0, "luma_max": 1.0,
+            "luma_feather": 0.15, "edge_aware": False,
+        },
+        {
+            "operation": "create_mask", "kind": "radial", "name": "Right -",
+            "start": [0.65, 0.20], "end": [0.95, 0.80], "exposure_ev": -0.55,
+            "warmth": 0.0, "highlights": 0.0, "shadows": 0.0, "inverted": False,
+            "angle": 0.0, "feather": 0.70, "luma_min": 0.0, "luma_max": 1.0,
+            "luma_feather": 0.15, "edge_aware": False,
+        },
+    ]) == {}
+    assert _codes([
+        {
+            "operation": "create_mask", "kind": "radial", "name": "Subject Key",
+            "start": [0.25, 0.20], "end": [0.75, 0.80], "exposure_ev": 0.45,
+            "warmth": 0.0, "highlights": 0.0, "shadows": 0.0, "inverted": False,
+            "angle": 0.0, "feather": 0.85, "luma_min": 0.0, "luma_max": 1.0,
+            "luma_feather": 0.15, "edge_aware": False,
+        },
+        {
+            "operation": "create_mask", "kind": "radial", "name": "Ambient Falloff",
+            "start": [0.25, 0.20], "end": [0.75, 0.80], "exposure_ev": -0.40,
+            "warmth": 0.0, "highlights": 0.0, "shadows": 0.0, "inverted": True,
+            "angle": 0.0, "feather": 0.85, "luma_min": 0.0, "luma_max": 1.0,
+            "luma_feather": 0.15, "edge_aware": False,
+        },
+    ]) == {}
+    assert _codes(_FULL_RETOUCH_PASS2) == {}
+
+    # Review regressions: cross-axis WB+grading stays warn, dead hue reset to 0 allowed,
+    # compose_action_subset preserves key order when patch_mask precedes a scalar action,
+    # and resolve_actions attributes combined luma_min/luma_max error to the luma action index.
+    cross_axis = _codes([
+        {"operation": "set_wb", "mode": "custom", "gains": [1.30, 1.0, 0.62]},
+        {"operation": "set", "parameter": "color_grading.midtones.hue", "value": 300.0},
+        {"operation": "set", "parameter": "color_grading.midtones.saturation", "value": 0.60},
+    ])
+    assert cross_axis["wb_grading_conflict"].severity == "warn"
+    dead_hue_base = replace(base, color_grading=ColorGrading(shadows=ColorWheel(215.0, 0.0, 0.0)))
+    assert _codes([{"operation": "set", "parameter": "color_grading.shadows.hue", "value": 0.0}], start=dead_hue_base) == {}
+
+    from photocoach.coach_actions import extract_action_items
+    m_base = EditValues(
+        base_rendering="natural_v1",
+        local_gradients=(LinearGradient("m1", "M1", (0.1, 0.8), (0.9, 0.2), exposure_ev=0.2, luma_min=0.0, luma_max=0.25),),
+    )
+    mixed_raw = [
+        {"operation": "set", "parameter": "local_gradients.m1.luma_min", "value": 0.55},
+        {"operation": "set", "parameter": "exposure_ev", "value": 0.20},
+        {"operation": "set", "parameter": "local_gradients.m1.luma_max", "value": 0.95},
+    ]
+    mixed_act, = resolve_actions(mixed_raw, m_base)
+    mixed_items = extract_action_items(mixed_act, m_base)
+    recomp = compose_action_subset(mixed_act, [it.id for it in mixed_items], m_base)
+    assert recomp == mixed_act and recomp.id == mixed_act.id
+    with pytest.raises(CoachActionValueError) as exc_attr:
+        resolve_actions([
+            {"operation": "set", "parameter": "local_gradients.m1.luma_min", "value": 0.90},
+            {"operation": "set", "parameter": "local_gradients.m1.exposure_ev", "value": 0.50},
+        ], m_base)
+    assert exc_attr.value.path == "actions[0].value"
+
+
+def test_detect_action_conflicts_reversed_linear_chromatic_multipair_and_recipes():
+    from photocoach.coach_actions import build_overhead_spotlight_actions
+    from photocoach.composition import Composition
+    from photocoach.gradients import BrushMask, BrushStroke, RenderGeometry, gradient_weight
+
+    base = EditValues(base_rendering="natural_v1")
+    geo_sq = RenderGeometry.full((100, 100), Composition(), (100, 100))
+    geo_32 = RenderGeometry.full((150, 100), Composition(), (150, 100))
+
+    def _mask_spec(
+        kind: str,
+        name: str,
+        start: list[float],
+        end: list[float],
+        *,
+        inverted: bool = False,
+        exposure_ev: float = 0.0,
+        highlights: float = 0.0,
+        shadows: float = 0.0,
+        warmth: float = 0.0,
+        feather: float | None = None,
+        luma_min: float = 0.0,
+        luma_max: float = 1.0,
+        luma_feather: float = 0.15,
+        edge_aware: bool = False,
+    ) -> dict:
+        if feather is None:
+            feather = 0.80 if kind == "radial" else 0.0
+        return {
+            "operation": "create_mask",
+            "kind": kind,
+            "name": name,
+            "start": start,
+            "end": end,
+            "exposure_ev": exposure_ev,
+            "highlights": highlights,
+            "shadows": shadows,
+            "warmth": warmth,
+            "inverted": inverted,
+            "angle": 0.0,
+            "feather": feather,
+            "luma_min": luma_min,
+            "luma_max": luma_max,
+            "luma_feather": luma_feather,
+            "edge_aware": edge_aware,
+        }
+
+    def _conflicts(raw_actions, start=base):
+        act, = resolve_actions(raw_actions, start)
+        cand = values_after_action(start, act)
+        assert cand is not None
+        return detect_action_conflicts(raw_actions, start, cand), cand
+
+    # 1. Physics parity: reversed+inverted vertical, horizontal, diagonal twins + jitter
+    for label, s, e in (
+        ("vert", [0.50, 0.10], [0.50, 0.60]),
+        ("horiz", [0.15, 0.50], [0.75, 0.50]),
+        ("diag", [0.15, 0.20], [0.80, 0.75]),
+    ):
+        g1 = LinearGradient(f"{label}1", f"{label} A", tuple(s), tuple(e), inverted=False, exposure_ev=0.55)
+        g2 = LinearGradient(f"{label}2", f"{label} B", tuple(e), tuple(s), inverted=True, exposure_ev=-0.55)
+        for geo in (geo_sq, geo_32):
+            np.testing.assert_allclose(gradient_weight(g1, geo), gradient_weight(g2, geo), atol=1e-6)
+        found, _ = _conflicts([
+            _mask_spec("linear", f"{label} A", s, e, inverted=False, exposure_ev=0.55),
+            _mask_spec("linear", f"{label} B", e, s, inverted=True, exposure_ev=-0.55),
+        ])
+        assert len(found) == 1 and found[0].code == "local_mask_self_cancel"
+        assert "align linear endpoints" in found[0].repair_hint
+
+    jitter_found, _ = _conflicts([
+        _mask_spec("linear", "Diag A", [0.15, 0.20], [0.80, 0.75], inverted=False, exposure_ev=0.55),
+        _mask_spec("linear", "Diag B", [0.78, 0.77], [0.17, 0.18], inverted=True, exposure_ev=-0.55),
+    ])
+    assert len(jitter_found) == 1 and jitter_found[0].code == "local_mask_self_cancel"
+
+    # Axis-aligned translated identical linear bands (vertical + horizontal)
+    for label, s1, e1, s2, e2 in (
+        ("vband", [0.20, 0.04], [0.20, 0.48], [0.80, 0.48], [0.80, 0.04]),
+        ("hband", [0.10, 0.20], [0.55, 0.20], [0.55, 0.85], [0.10, 0.85]),
+    ):
+        g1 = LinearGradient(f"{label}1", f"{label} A", tuple(s1), tuple(e1), inverted=False, exposure_ev=0.50)
+        g2 = LinearGradient(f"{label}2", f"{label} B", tuple(s2), tuple(e2), inverted=True, exposure_ev=-0.50)
+        for geo in (geo_sq, geo_32):
+            np.testing.assert_allclose(gradient_weight(g1, geo), gradient_weight(g2, geo), atol=1e-6)
+        found, _ = _conflicts([
+            _mask_spec("linear", f"{label} A", s1, e1, inverted=False, exposure_ev=0.50),
+            _mask_spec("linear", f"{label} B", s2, e2, inverted=True, exposure_ev=-0.50),
+        ])
+        assert len(found) == 1 and found[0].code == "local_mask_self_cancel"
+
+    # Complementary same-endpoints inverted LinearGradient split (incl. short len=0.08 transition)
+    for s, e in (([0.50, 0.10], [0.50, 0.60]), ([0.50, 0.46], [0.50, 0.54])):
+        g1 = LinearGradient("cs1", "Comp A", tuple(s), tuple(e), inverted=False, exposure_ev=0.55)
+        g2 = LinearGradient("cs2", "Comp B", tuple(s), tuple(e), inverted=True, exposure_ev=-0.55)
+        np.testing.assert_allclose(gradient_weight(g1, geo_32) + gradient_weight(g2, geo_32), 1.0, atol=1e-6)
+        found, _ = _conflicts([
+            _mask_spec("linear", "Comp A", s, e, inverted=False, exposure_ev=0.55),
+            _mask_spec("linear", "Comp B", s, e, inverted=True, exposure_ev=-0.55),
+        ])
+        assert found == ()
+
+    # Far perpendicularly shifted diagonal linear masks differ on 3:2 and must not false-positive
+    d1 = LinearGradient("dp1", "Diag 1", (0.50, 0.00), (1.00, 0.50), inverted=False, exposure_ev=0.60)
+    d2 = LinearGradient("dp2", "Diag 2", (0.00, 0.50), (0.50, 1.00), inverted=False, exposure_ev=-0.60)
+    assert float(np.abs(gradient_weight(d1, geo_32) - gradient_weight(d2, geo_32)).max()) > 0.2
+    found_dp, _ = _conflicts([
+        _mask_spec("linear", "Diag 1", [0.50, 0.00], [1.00, 0.50], exposure_ev=0.60),
+        _mask_spec("linear", "Diag 2", [0.00, 0.50], [0.50, 1.00], exposure_ev=-0.60),
+    ])
+    assert found_dp == ()
+
+    # 2. Chromatic & tonal axes (warmth, highlights, shadows, multi-axis) and below-threshold pass
+    for field_name, val, token in (
+        ("warmth", 0.30, "warmth"),
+        ("highlights", 0.35, "highlights"),
+        ("shadows", 0.35, "shadows"),
+    ):
+        found, _ = _conflicts([
+            _mask_spec("radial", "Axis +", [0.25, 0.20], [0.75, 0.80], **{field_name: val}),
+            _mask_spec("radial", "Axis -", [0.26, 0.21], [0.74, 0.79], **{field_name: -val}),
+        ])
+        assert len(found) == 1 and found[0].code == "local_mask_self_cancel"
+        assert token in found[0].message
+
+    multi_axis, _ = _conflicts([
+        _mask_spec("radial", "Dual +", [0.25, 0.20], [0.75, 0.80], exposure_ev=0.60, warmth=0.40),
+        _mask_spec("radial", "Dual -", [0.26, 0.21], [0.74, 0.79], exposure_ev=-0.60, warmth=-0.40),
+    ])
+    assert len(multi_axis) == 1 and multi_axis[0].code == "local_mask_self_cancel"
+    assert "EV" in multi_axis[0].message and "warmth" in multi_axis[0].message
+
+    for field_name, val in (("warmth", 0.25), ("highlights", 0.30), ("shadows", 0.30)):
+        below, _ = _conflicts([
+            _mask_spec("radial", "Sub +", [0.25, 0.20], [0.75, 0.80], **{field_name: val}),
+            _mask_spec("radial", "Sub -", [0.26, 0.21], [0.74, 0.79], **{field_name: -val}),
+        ])
+        assert below == ()
+
+    # 3. Multi-pair reporting across a 4-mask proposal (no early break)
+    multi_pairs, _ = _conflicts([
+        _mask_spec("radial", "Rad Warm +", [0.05, 0.15], [0.40, 0.85], warmth=0.45),
+        _mask_spec("radial", "Rad Warm -", [0.06, 0.16], [0.39, 0.84], warmth=-0.45),
+        _mask_spec("linear", "Lin Top +", [0.50, 0.10], [0.50, 0.55], inverted=False, exposure_ev=0.60),
+        _mask_spec("linear", "Lin Top -", [0.50, 0.55], [0.50, 0.10], inverted=True, exposure_ev=-0.60),
+    ])
+    assert len(multi_pairs) == 2
+    assert all(c.code == "local_mask_self_cancel" for c in multi_pairs)
+    combined_msg = " ".join(c.message for c in multi_pairs)
+    for name in ("Rad Warm +", "Rad Warm -", "Lin Top +", "Lin Top -"):
+        assert name in combined_msg
+    assert 0 < len(format_action_conflict_guidance(multi_pairs)) <= 420
+
+    # 4. Patched existing masks, untouched pre-existing conflicts, zeroing existing mask, narrow luma
+    m_base = EditValues(
+        base_rendering="natural_v1",
+        local_gradients=(
+            RadialGradient("pm1", "Existing +", (0.25, 0.20), (0.75, 0.80), warmth=0.40, feather=0.80),
+            RadialGradient("pm2", "Existing Neutral", (0.26, 0.21), (0.74, 0.79), warmth=0.10, feather=0.80),
+        ),
+    )
+    patched, _ = _conflicts(
+        [{"operation": "set", "parameter": "local_gradients.pm2.warmth", "value": -0.40}],
+        start=m_base,
+    )
+    assert len(patched) == 1 and patched[0].code == "local_mask_self_cancel"
+
+    # Patching via raw_actions=None (EditValues diff) also detects patched mask cancellation
+    patched_cand = replace(
+        m_base,
+        local_gradients=(
+            m_base.local_gradients[0],
+            replace(m_base.local_gradients[1], warmth=-0.40),
+        ),
+    )
+    diff_found = detect_action_conflicts(None, m_base, patched_cand)
+    assert len(diff_found) == 1 and diff_found[0].code == "local_mask_self_cancel"
+
+    # Untouched pre-existing cancelling masks do not fire on an unrelated scalar edit
+    pre_cancel = EditValues(
+        base_rendering="natural_v1",
+        local_gradients=(
+            RadialGradient("pc1", "Old +", (0.25, 0.20), (0.75, 0.80), warmth=0.40, feather=0.80),
+            RadialGradient("pc2", "Old -", (0.26, 0.21), (0.74, 0.79), warmth=-0.40, feather=0.80),
+        ),
+    )
+    unrelated, _ = _conflicts([{"operation": "set", "parameter": "contrast", "value": 0.15}], start=pre_cancel)
+    assert unrelated == ()
+
+    # Patching an existing mask's sole non-zero field to 0.0 must NOT emit no_op_mask
+    zeroed, _ = _conflicts(
+        [{"operation": "set", "parameter": "local_gradients.pm2.warmth", "value": 0.0}],
+        start=m_base,
+    )
+    assert zeroed == ()
+
+    # Narrow identical luma-range cancelling masks block; modest boundary overlap allowed
+    narrow_luma, _ = _conflicts([
+        _mask_spec("radial", "Dark +", [0.25, 0.20], [0.75, 0.80], exposure_ev=0.55, luma_min=0.0, luma_max=0.20),
+        _mask_spec("radial", "Dark -", [0.26, 0.21], [0.74, 0.79], exposure_ev=-0.55, luma_min=0.0, luma_max=0.20),
+    ])
+    assert len(narrow_luma) == 1 and narrow_luma[0].code == "local_mask_self_cancel"
+    modest_luma, _ = _conflicts([
+        _mask_spec("radial", "Low +", [0.25, 0.20], [0.75, 0.80], exposure_ev=0.55, luma_min=0.0, luma_max=0.50),
+        _mask_spec("radial", "High -", [0.26, 0.21], [0.74, 0.79], exposure_ev=-0.55, luma_min=0.35, luma_max=1.0),
+    ])
+    assert modest_luma == ()
+
+    # 5. Zero false positives across presets, all 7 lighting recipes, combined sky+fg, spotlight rigs, and BrushMask
+    for preset in builtin_presets():
+        assert detect_action_conflicts(None, base, preset.values) == (), preset.name
+
+    syn = np.zeros((120, 160, 3), dtype=np.uint8)
+    syn[:45] = (180, 190, 210)
+    syn[45:] = (55, 65, 50)
+    syn[55:95, 55:105] = (35, 30, 28)
+    for rid, _, _ in LIGHTING_RECIPE_META:
+        for preview in (None, syn):
+            act = make_lighting_action(rid, base, preview=preview)
+            ev = values_after_action(base, act)
+            assert ev is not None
+            assert detect_action_conflicts(None, base, ev) == (), f"{rid} preview={preview is not None}"
+
+    sky_ev = values_after_action(base, make_lighting_action("sky_filter", base))
+    assert sky_ev is not None
+    sky_fg_ev = values_after_action(sky_ev, make_lighting_action("foreground_fill", sky_ev))
+    assert sky_fg_ev is not None
+    assert detect_action_conflicts(None, base, sky_fg_ev) == ()
+
+    for sil in (False, True):
+        rig = build_overhead_spotlight_actions(
+            (0.32, 0.38, 0.68, 0.76), (0.20, 0.14),
+            is_dark_subject=True, recipe="spotlight",
+            sky_backed_silhouette=sil,
+            subject_luma_p85=0.18 if sil else 0.28,
+            backdrop_luma_p25=0.72 if sil else 0.35,
+        )
+        assert _conflicts(rig)[0] == ()
+
+    brush_base = EditValues(
+        base_rendering="natural_v1",
+        local_gradients=(
+            BrushMask("br1", "Brush +", strokes=(BrushStroke(((0.4, 0.4), (0.6, 0.6))),), exposure_ev=0.60),
+        ),
+    )
+    brush_cand = replace(
+        brush_base,
+        local_gradients=(
+            brush_base.local_gradients[0],
+            BrushMask("br2", "Brush -", strokes=(BrushStroke(((0.4, 0.4), (0.6, 0.6))),), exposure_ev=-0.60),
+        ),
+    )
+    assert detect_action_conflicts(None, brush_base, brush_cand) == ()
+
+    # 6. Adversarial review regressions:
+    # (a) Short linear mask at 31.7 deg mismatch must NOT trigger local_mask_self_cancel.
+    short_ang_found, _ = _conflicts([
+        _mask_spec("linear", "Short A", [0.50, 0.30], [0.50, 0.50], exposure_ev=0.50),
+        _mask_spec("linear", "Short B", [0.50, 0.30], [0.605, 0.470], exposure_ev=-0.50),
+    ])
+    assert short_ang_found == ()
+
+    # (b) Opposite-tilt translated vertical masks & 6x width mismatch must NOT trigger.
+    opp_tilt, _ = _conflicts([
+        _mask_spec("linear", "Tilt A", [0.00, 0.20], [0.01196, 0.59982], exposure_ev=0.50),
+        _mask_spec("linear", "Tilt B", [1.00, 0.29], [0.98804, 0.68982], exposure_ev=-0.50),
+    ])
+    assert opp_tilt == ()
+    width_mismatch, _ = _conflicts([
+        _mask_spec("linear", "Thin", [0.20, 0.50], [0.20, 0.54], exposure_ev=0.50),
+        _mask_spec("linear", "Wide", [0.80, 0.40], [0.80, 0.64], exposure_ev=-0.50),
+    ])
+    assert width_mismatch == ()
+
+    # (c) Point-width & adjacent narrow feathered luma windows block cleanly.
+    point_luma, _ = _conflicts([
+        _mask_spec("radial", "Pt +", [0.25, 0.20], [0.75, 0.80], exposure_ev=0.60, luma_min=0.50, luma_max=0.50, luma_feather=0.15),
+        _mask_spec("radial", "Pt -", [0.25, 0.20], [0.75, 0.80], exposure_ev=-0.60, luma_min=0.50, luma_max=0.50, luma_feather=0.15),
+    ])
+    assert len(point_luma) == 1 and point_luma[0].code == "local_mask_self_cancel"
+    adj_narrow, _ = _conflicts([
+        _mask_spec("radial", "Adj +", [0.25, 0.20], [0.75, 0.80], exposure_ev=0.60, luma_min=0.40, luma_max=0.45, luma_feather=0.15),
+        _mask_spec("radial", "Adj -", [0.25, 0.20], [0.75, 0.80], exposure_ev=-0.60, luma_min=0.46, luma_max=0.51, luma_feather=0.15),
+    ])
+    assert len(adj_narrow) == 1 and adj_narrow[0].code == "local_mask_self_cancel"
+
+    # (d) Below-threshold exposure, chromatic LinearGradient, mixed-code guidance non-truncation,
+    # and sky_filter + foreground_fill on synthetic scene.
+    sub_ev, _ = _conflicts([
+        _mask_spec("radial", "SubEV +", [0.25, 0.20], [0.75, 0.80], exposure_ev=0.30),
+        _mask_spec("radial", "SubEV -", [0.26, 0.21], [0.74, 0.79], exposure_ev=-0.30),
+    ])
+    assert sub_ev == ()
+    lin_warm, _ = _conflicts([
+        _mask_spec("linear", "LW +", [0.15, 0.20], [0.75, 0.20], warmth=0.35),
+        _mask_spec("linear", "LW -", [0.75, 0.20], [0.15, 0.20], inverted=True, warmth=-0.35),
+    ])
+    assert len(lin_warm) == 1 and lin_warm[0].code == "local_mask_self_cancel" and "warmth" in lin_warm[0].message
+
+    mixed_guidance_found, _ = _conflicts([
+        {"operation": "set", "parameter": "exposure_ev", "value": 0.85},
+        {"operation": "set_curve", "points": [[0.0, 0.0], [0.25, 0.16], [0.50, 0.34], [0.75, 0.58], [1.0, 1.0]]},
+        {"operation": "set", "parameter": "saturation", "value": 0.0},
+        {"operation": "set", "parameter": "vibrance", "value": 0.35},
+        _mask_spec("radial", "RW +", [0.05, 0.15], [0.40, 0.85], warmth=0.45),
+        _mask_spec("radial", "RW -", [0.06, 0.16], [0.39, 0.84], warmth=-0.45),
+        _mask_spec("linear", "LT +", [0.50, 0.10], [0.50, 0.55], inverted=False, exposure_ev=0.60),
+        _mask_spec("linear", "LT -", [0.50, 0.55], [0.50, 0.10], inverted=True, exposure_ev=-0.60),
+    ])
+    mixed_guidance = format_action_conflict_guidance(mixed_guidance_found)
+    assert len(mixed_guidance) <= 420 and not mixed_guidance.endswith("...")
+    assert "split-toned monochrome" in mixed_guidance and "align linear endpoints" in mixed_guidance
+
+    sky_syn = values_after_action(base, make_lighting_action("sky_filter", base, preview=syn))
+    assert sky_syn is not None
+    sky_fg_syn = values_after_action(sky_syn, make_lighting_action("foreground_fill", sky_syn, preview=syn))
+    assert sky_fg_syn is not None
+    assert detect_action_conflicts(None, base, sky_fg_syn) == ()
+
+    # (e) Patching luma_min/luma_max into overlap and enabling a dormant conflicting mask both fire.
+    luma_patch_base = EditValues(
+        base_rendering="natural_v1",
+        local_gradients=(
+            RadialGradient("lp1", "Band A", (0.25, 0.20), (0.75, 0.80), exposure_ev=0.60, luma_min=0.0, luma_max=0.35, feather=0.80),
+            RadialGradient("lp2", "Band B", (0.25, 0.20), (0.75, 0.80), exposure_ev=-0.60, luma_min=0.65, luma_max=1.0, feather=0.80),
+        ),
+    )
+    luma_patched, _ = _conflicts([
+        {"operation": "set", "parameter": "local_gradients.lp2.luma_min", "value": 0.10},
+        {"operation": "set", "parameter": "local_gradients.lp2.luma_max", "value": 0.50},
+    ], start=luma_patch_base)
+    assert len(luma_patched) == 1 and luma_patched[0].code == "local_mask_self_cancel"
+
+    dormant_base = EditValues(
+        base_rendering="natural_v1",
+        local_gradients=(
+            RadialGradient("dm1", "On", (0.25, 0.20), (0.75, 0.80), exposure_ev=0.60, enabled=True, feather=0.80),
+            RadialGradient("dm2", "Off", (0.25, 0.20), (0.75, 0.80), exposure_ev=-0.60, enabled=False, feather=0.80),
+        ),
+    )
+    enabled_cand = replace(
+        dormant_base,
+        local_gradients=(dormant_base.local_gradients[0], replace(dormant_base.local_gradients[1], enabled=True)),
+    )
+    assert len(detect_action_conflicts(None, dormant_base, enabled_cand)) == 1

@@ -57,6 +57,40 @@ def renderer(values):
     return quantize_srgb(render_edit(linear, values))
 
 
+@pytest.mark.parametrize("direction,sign", [("increase", 1), ("decrease", -1)])
+@pytest.mark.parametrize("scope", ["opposite", "same", "unchanged", "other_cell", "whole", "no_box"])
+def test_selected_region_checks_the_exact_box_when_grid_passes(direction, sign, scope):
+    from photocoach.coach_agent import evaluate_trial_candidate
+    from photocoach.coach_scoring import build_reflexion_prompt_summary
+
+    _, req = setup_request()
+    roi = None if scope == "no_box" else (.45, .45, .55, .55)
+    req = replace(req, roi=roi)
+    region = {"whole": "whole", "other_cell": "top_left"}.get(scope, "center")
+    plan = workflow(checks=[dict(region=region, metric="mean_luminance",
+                                 direction=direction, expectation="Check this area.")])
+    fb = feedback_for(req, plan=plan)
+    before = np.full_like(req.current_preview, 100)
+    after = np.full_like(before, 100 + sign * 20)
+    if scope != "same":
+        after[43:53, 64:80] = 100 if scope == "unchanged" else 100 - sign * 20
+    report, delta = evaluate_trial_candidate(
+        req, fb.agent_plan, fb.actions, lambda v: after if v.exposure_ev else before)
+    assert report.checks[0].verdict == "observed"
+    assert report.can_apply == (scope != "opposite")
+    if scope in ("other_cell", "whole", "no_box"):
+        assert "roi_direction" not in delta
+    else:
+        assert delta["roi_direction"]["opposite"] == (scope == "opposite")
+        assert delta["roi_direction"]["direction"] == direction
+        assert delta["roi_direction"]["before"] == pytest.approx(.127438, abs=1e-6)
+    if scope == "opposite":
+        assert delta["failed_checks"] == ["selected_region_direction"]
+        repair = build_reflexion_prompt_summary(report, delta)
+        assert repair["needs_repair"] and "selected region" in repair["instruction"]
+        assert any("选区" in zh for _, zh in report.notices)
+
+
 def test_measurements_are_linear_display_evidence_with_correct_regions():
     image = np.full((9, 9, 3), 128, dtype=np.uint8)
     image[:3, :3] = [255, 0, 0]
@@ -120,6 +154,88 @@ def test_workflow_contract_shared_by_all_transports_without_key_or_path_disclosu
     assert result.feedback.agent_plan.decision == "recommend"
     assert result.feedback.actions[0].new_value == .35
     assert result.feedback.agent_report is None  # Transport cannot claim local checks happened.
+
+
+@pytest.mark.parametrize(("field", "instruction", "locked", "label"), [
+    ("question", "只调阴影来提亮画面，不要改曝光。", "exposure_ev", "曝光"),
+    ("goal", "Keep the global exposure unchanged. Lift shadows.", "exposure_ev", "exposure"),
+    ("question", "提亮暗部，但请勿更改全局曝光量！", "exposure_ev", "曝光"),
+    ("question", "Lock the exposure slider.", "exposure_ev", "exposure"),
+    ("goal", "请保持对比度不变，提亮阴影。", "contrast", "对比度"),
+    ("question", "Please don’t adjust highlights or whites.", "whites", "whites"),
+    ("question", "曝光和高光都别动。", "highlights", "高光"),
+    ("question", "不要调高光。", "highlights", "高光"),
+    ("goal", "Leave the blacks alone.", "blacks", "blacks"),
+    ("question", "不要调整自然饱和度", "vibrance", "自然饱和度"),
+    ("goal", "Do not touch saturation.", "saturation", "saturation"),
+    ("goal", "别动白平衡", "raw_options", "白平衡"),
+    ("question", "Do not touch exposure or white balance.", "raw_options", "white balance"),
+])
+def test_explicit_edit_limit_blocks_whole_proposal_before_render(field, instruction, locked, label):
+    _, request = setup_request()
+    request = replace(request, **{field: instruction + ". private-tag"})
+    forbidden = (dict(operation="set_wb", mode="custom", gains=[1.1, 1., .95])
+                 if locked == "raw_options" else dict(operation="add", parameter=locked, value=.1))
+    items = [dict(operation="add", parameter="shadows", value=.35), forbidden]
+    fields = {name: "Try both adjustments." for name in api.FEEDBACK_FIELDS}
+    fields.update(actions=items, workflow=workflow(objective="Apply both changes together."))
+    parsed = api._parse_response(api.ApiConfig(model="test"), request, encoded_response("responses", fields)).feedback
+    assert not parsed.actions and label in parsed.action_notice.lower()
+    assert "private-tag" not in parsed.action_notice
+    assert parsed.answer == fields["answer"]
+
+    checked = check_trial(request, feedback_for(request, items=items), lambda _: pytest.fail("forbidden render"))
+    assert not checked.agent_report.can_apply and checked.agent_report.trial_preview is None
+    assert checked.agent_report.status == "blocked"
+    assert parsed.action_notice in checked.agent_report.notices[0]
+
+
+@pytest.mark.parametrize(("question", "start", "end", "blocked"), [
+    ("不要提亮阴影", -.5, -.2, True),
+    ("不要提亮阴影", -.2, -.5, False),
+    ("不要调高阴影", -.5, -.2, True),
+    ("不要调低阴影", .5, .2, True),
+    ("不要调低阴影", .2, .5, False),
+    ("Don't lower shadows.", .5, .2, True),
+    ("Don't lower shadows.", .2, .5, False),
+    ("Do not change shadows too much.", .2, .23, False),
+    ("Lift shadows without overexposing highlights.", .2, .5, False),
+    ("不要让阴影变得不自然。", .2, .5, False),
+    ("不要改曝光。", .2, .5, False),
+    ("保持阴影不变。", .2, .2, False),
+])
+def test_explicit_edit_limit_checks_actual_delta_not_model_prose(question, start, end, blocked):
+    _, request = setup_request()
+    request = replace(request, question=question, parameters=dict(request.parameters, shadows=start))
+    fields = {name: "Do not change shadows." for name in api.FEEDBACK_FIELDS}
+    fields.update(actions=[dict(operation="set", parameter="shadows", value=end),
+                           dict(operation="add", parameter="contrast", value=.1)],
+                  workflow=workflow(objective="Do not change shadows."))
+    fb = api._parse_response(api.ApiConfig(model="test"), request, encoded_response("responses", fields)).feedback
+    assert bool(fb.action_notice) is blocked
+    assert bool(fb.actions) is not blocked
+
+
+@pytest.mark.parametrize(("instruction", "target"), [
+    ("Do not change global exposure.", "local_gradients"),
+    ("不要改自然饱和度。", "saturation"),
+    ("不要改饱和度。", "vibrance"),
+    ("不要过曝。", "exposure_ev"),
+    ("Don't change exposure too much.", "exposure_ev"),
+    ("Do not change the sky exposure.", "exposure_ev"),
+])
+def test_explicit_edit_limit_does_not_expand_to_unrelated_controls(instruction, target):
+    _, request = setup_request()
+    request = replace(request, goal=instruction)
+    if target == "local_gradients":
+        item = dict(operation="create_mask", kind="radial", name="Subject", start=[.2, .2], end=[.8, .8],
+                    exposure_ev=.3, warmth=0., highlights=0., shadows=0., inverted=False, angle=0., feather=.8)
+    else:
+        item = dict(operation="add", parameter=target, value=.1)
+    fields = {name: "Try one adjustment." for name in api.FEEDBACK_FIELDS}
+    fields.update(actions=[item], workflow=workflow())
+    fb = api._parse_response(api.ApiConfig(model="test"), request, encoded_response("responses", fields)).feedback
+    assert not fb.action_notice and fb.actions[0].parameter == target
 
 
 @pytest.mark.parametrize("decision", ["stop", "inspect", "clarify"])
@@ -268,6 +384,30 @@ def window(tmp_path, monkeypatch):
     view.close()
     delete(view)
     QApplication.instance().processEvents()
+
+
+@pytest.mark.parametrize(("language", "instruction", "heading"), [
+    ("zh", "不要改曝光。", "原建议 · 仅供参考"),
+    ("en", "Don't adjust exposure.", "Original suggestion · reference only"),
+])
+def test_explicit_edit_limit_is_visible_before_advice_and_cannot_be_overridden(window, language, instruction, heading):
+    window.set_language(language)
+    state = window.store.current
+    pixels = np.full((96, 144, 3), 80, np.uint8)
+    window.question.setText(instruction)
+    window.coach_text.set_question_draft(instruction)
+    request = build_request(state, state, window.store.events, pixels, pixels, question=instruction)
+    fields = {name: "Apply the exposure adjustment." for name in api.FEEDBACK_FIELDS}
+    fields.update(actions=[dict(operation="add", parameter="exposure_ev", value=.35)], workflow=workflow())
+    fb = api._parse_response(api.ApiConfig(model="test"), request, encoded_response("responses", fields)).feedback
+    window.coach_text.show_feedback(fb)
+    text = window.coach_text.toPlainText()
+    assert text.index(fb.action_notice) < text.index(heading)
+    copied = window.coach_text.response_text()
+    assert copied.index(fb.action_notice) < copied.index("ORIGINAL SUGGESTION")
+    assert not window.coach_response.apply_button.isEnabled()
+    assert not window._apply_coach_suggestion() and not window._apply_coach_suggestion(allow_previewed_override=True)
+    assert window.store.current == state and not window.store.undo_stack
 
 
 def test_apply_boundary_requires_checked_trial_and_is_idempotent(window):
@@ -1654,6 +1794,7 @@ def test_local_mask_stack_grounding_and_replay():
     from photocoach.coach import validate_coach_roi
     from photocoach.coach_actions import build_overhead_spotlight_actions
     from photocoach.coach_agent import (
+        BACKDROP_BLEED_KINDS,
         MASK_STACK_ISSUE_KINDS,
         MASK_STACK_KINDS,
         AgentReport,
@@ -1674,6 +1815,7 @@ def test_local_mask_stack_grounding_and_replay():
 
     assert len(dataclasses.fields(TrialScore)) == 13
     assert "isolated_stack" in MASK_STACK_KINDS
+    assert BACKDROP_BLEED_KINDS == ("none", "bright_backdrop", "low_luma_backdrop", "both")
     assert set(MASK_STACK_ISSUE_KINDS) == {
         "stack_overfill",
         "backdrop_halo_bleed",
@@ -1935,3 +2077,457 @@ def test_coach_agent_module_split_reexports_dag_purity_and_line_cap():
                 for alias in node.names:
                     parts = set(alias.name.split("."))
                     assert not (parts & forbidden), f"{fname} illegally imports {alias.name}"
+
+
+def test_candidate_rank_key_edit_distance_and_diversity_ledger():
+    from photocoach.coach_actions import resolve_actions
+    from photocoach.coach_agent import (
+        NEAR_DUPLICATE_DISTANCE,
+        AgentPlan,
+        AgentReport,
+        CheckResult,
+        TrialCandidate,
+        TrialLedger,
+        TrialScore,
+        VerificationCheck,
+        build_reflexion_prompt_summary,
+        candidate_edit_distance,
+        candidate_rank_key,
+        compare_trial_candidates,
+        rank_diverse_candidates,
+    )
+    from photocoach.state import EditValues
+
+    base = EditValues(base_rendering="natural_v1")
+    plan = AgentPlan("recommend", "Balance exposure", (), (), "Review pixels")
+    obs_check = CheckResult(VerificationCheck("center", "mean_luminance", "increase", "Brighter"), 0.1, 0.2, "observed")
+    vis_check = CheckResult(VerificationCheck("whole", "visual", "visual", "Check"), None, None, "visual")
+
+    def make_cand(idx, actions, *, total=84.0, warnings=0, penalties=(0.0, 0.0, 0.0, 0.0), can_apply=True, observed=True):
+        rep = AgentReport("review" if can_apply else "blocked", can_apply, checks=(obs_check if observed else vis_check,))
+        sc = TrialScore(
+            total=total, checks_score=80.0,
+            clipping_penalty=penalties[0], halo_penalty=penalties[1],
+            goal_alignment=4.0, passed_checks=1, total_checks=1,
+            warnings_count=warnings, failed_checks_count=0 if can_apply else 1,
+            curve_penalty=penalties[2], color_balance_penalty=penalties[3],
+        )
+        return TrialCandidate(idx, actions, plan, rep, {}, sc, action_label=f"Pass {idx}", rendered=True)
+
+    # 1) Multi-factor tie-breaking: fewer warnings -> lower penalties -> more observed checks -> newer index
+    a_warn = make_cand(1, (), total=84.0, warnings=1, penalties=(0.0, 0.0, 0.0, 0.0))
+    a_pen = make_cand(2, (), total=84.0, warnings=0, penalties=(2.0, 0.0, 0.0, 0.0))
+    a_vis = make_cand(3, (), total=84.0, warnings=0, penalties=(0.0, 0.0, 0.0, 0.0), observed=False)
+    a_clean = make_cand(4, (), total=84.0, warnings=0, penalties=(0.0, 0.0, 0.0, 0.0), observed=True)
+    a_clean_newer = make_cand(5, (), total=84.0, warnings=0, penalties=(0.0, 0.0, 0.0, 0.0), observed=True)
+    assert candidate_rank_key(a_clean_newer) > candidate_rank_key(a_clean)
+    assert candidate_rank_key(a_clean) > candidate_rank_key(a_vis)
+    assert candidate_rank_key(a_vis) > candidate_rank_key(a_pen)
+    assert candidate_rank_key(a_pen) > candidate_rank_key(a_warn)
+    # Empty actions return None edit distance (preserves legacy tests)
+    assert candidate_edit_distance(a_clean, a_clean_newer) is None
+
+    # 2) Edit distance across scalars and masks (ignoring random mask UUID/name)
+    act_exp_30 = resolve_actions([{"operation": "set", "parameter": "exposure_ev", "value": 0.30}], base, (100, 100))
+    act_exp_32 = resolve_actions([{"operation": "set", "parameter": "exposure_ev", "value": 0.32}], base, (100, 100))
+    act_shadows = resolve_actions([{"operation": "set", "parameter": "shadows", "value": 0.35}], base, (100, 100))
+    act_mask_a = resolve_actions([{"operation": "create_mask", "kind": "radial", "name": "A", "start": [0.2, 0.2], "end": [0.8, 0.8], "exposure_ev": 0.4, "highlights": 0.0, "shadows": 0.2, "warmth": 0.0, "inverted": False, "angle": 0.0, "feather": 0.6}], base, (100, 100))
+    act_mask_b = resolve_actions([{"operation": "create_mask", "kind": "radial", "name": "B", "start": [0.2, 0.2], "end": [0.8, 0.8], "exposure_ev": 0.4, "highlights": 0.0, "shadows": 0.2, "warmth": 0.0, "inverted": False, "angle": 0.0, "feather": 0.6}], base, (100, 100))
+    act_curve = resolve_actions([{"operation": "set_curve", "points": [[0.0, 0.0], [0.5, 0.62], [1.0, 1.0]]}], base, (100, 100))
+
+    c_30 = make_cand(1, act_exp_30, total=90.0)
+    c_32 = make_cand(2, act_exp_32, total=89.5)
+    c_sh = make_cand(3, act_shadows, total=84.0)
+    c_ma = make_cand(4, act_mask_a, total=86.0)
+    c_mb = make_cand(5, act_mask_b, total=85.5)
+    c_cv = make_cand(6, act_curve, total=83.0)
+
+    assert candidate_edit_distance(c_ma, c_mb) == 0.0
+    act_mask_rot = resolve_actions([{"operation": "create_mask", "kind": "radial", "name": "R", "start": [0.2, 0.2], "end": [0.8, 0.8], "exposure_ev": 0.4, "highlights": 0.0, "shadows": 0.2, "warmth": 0.0, "inverted": False, "angle": 60.0, "feather": 0.6}], base, (100, 100))
+    act_lin_base = resolve_actions([{"operation": "create_mask", "kind": "linear", "name": "L1", "start": [0.1, 0.1], "end": [0.9, 0.9], "exposure_ev": 0.4, "highlights": 0.0, "shadows": 0.0, "warmth": 0.0, "inverted": False, "angle": 0.0, "feather": 0.0, "luma_min": 0.2, "luma_max": 0.8, "luma_feather": 0.05, "edge_aware": False}], base, (100, 100))
+    act_lin_feather = resolve_actions([{"operation": "create_mask", "kind": "linear", "name": "L2", "start": [0.1, 0.1], "end": [0.9, 0.9], "exposure_ev": 0.4, "highlights": 0.0, "shadows": 0.0, "warmth": 0.0, "inverted": False, "angle": 0.0, "feather": 0.0, "luma_min": 0.2, "luma_max": 0.8, "luma_feather": 0.85, "edge_aware": False}], base, (100, 100))
+    act_lin_edge = resolve_actions([{"operation": "create_mask", "kind": "linear", "name": "L3", "start": [0.1, 0.1], "end": [0.9, 0.9], "exposure_ev": 0.4, "highlights": 0.0, "shadows": 0.0, "warmth": 0.0, "inverted": False, "angle": 0.0, "feather": 0.0, "luma_min": 0.2, "luma_max": 0.8, "luma_feather": 0.05, "edge_aware": True}], base, (100, 100))
+    c_rot = make_cand(7, act_mask_rot, total=85.0)
+    c_lb = make_cand(8, act_lin_base, total=85.0)
+    c_lf = make_cand(9, act_lin_feather, total=84.5)
+    c_le = make_cand(10, act_lin_edge, total=84.0)
+    for pair in ((c_ma, c_rot), (c_lb, c_lf), (c_lb, c_le)):
+        d_mask = candidate_edit_distance(*pair)
+        assert d_mask is not None and d_mask > NEAR_DUPLICATE_DISTANCE
+    d_nudge = candidate_edit_distance(c_30, c_32)
+    assert d_nudge is not None and 0.0 < d_nudge < NEAR_DUPLICATE_DISTANCE
+    d_distinct = candidate_edit_distance(c_30, c_sh)
+    assert d_distinct is not None and d_distinct >= NEAR_DUPLICATE_DISTANCE
+    assert candidate_edit_distance(c_30, c_cv) is not None and candidate_edit_distance(c_30, c_cv) >= NEAR_DUPLICATE_DISTANCE
+
+    # 3) Diverse ranking promotes distinct alternatives ahead of near-duplicates
+    ranked = rank_diverse_candidates((c_30, c_32, c_sh, c_ma, c_mb))
+    assert [c.trial_index for c in ranked[:3]] == [1, 4, 3]
+    assert {c.trial_index for c in ranked[3:]} == {2, 5}
+
+    # 4) Near-duplicate eviction: fill ledger beyond capacity with tweaks of Trial 1 + distinct Trial 3
+    ledger = TrialLedger()
+    ledger.record(c_30)
+    ledger.record(c_sh)  # distinct alternative at 84.0 (trial_index=3)
+    for i in range(10, 17):
+        ev = round(0.30 + 0.005 * (i - 9), 4)
+        acts = resolve_actions([{"operation": "set", "parameter": "exposure_ev", "value": ev}], base, (100, 100))
+        ledger.record(make_cand(i, acts, total=89.5 - 0.1 * (i - 9)))
+    kept = {c.trial_index for c in ledger.candidates}
+    assert 1 in kept  # best preserved
+    assert 16 in kept  # latest preserved
+    assert c_sh.trial_index in kept  # distinct lower-scoring alt survived!
+    assert len(ledger) == 8
+    div = ledger.diversity_summary()
+    assert div["total"] == 8 and div["distinct_valid"] >= 2 and div["best_trial_index"] == 1
+    summaries = ledger.to_summary_list()
+    assert all(isinstance(s["rank"], int) and 1 <= s["rank"] <= 8 for s in summaries)
+    assert any("near_duplicate_of" in s for s in summaries)
+
+    # 5) Reflexion keeps clean near-duplicate non-blocking (needs_repair=False) with helpful hint
+    cmp_dup = compare_trial_candidates(c_32, c_30, c_30, earlier_candidates=(c_30,))
+    assert cmp_dup["near_duplicate_of"] == 1
+    assert cmp_dup["edit_distance_from_previous"] == d_nudge
+    assert "Nearly identical to Trial #1" in cmp_dup["summary"]
+    refl = build_reflexion_prompt_summary(c_32.report, {}, score=c_32.score, comparison=cmp_dup)
+    assert refl["needs_repair"] is False
+    assert refl["near_duplicate_of"] == 1
+    assert "similar to Trial #1" in refl["instruction"]
+
+
+def test_dark_foreground_conflict_gate_thresholds_intent_and_repair():
+    from photocoach.coach import build_request
+    from photocoach.coach_actions import _selected_spotlight_override, resolve_actions
+    from photocoach.coach_agent import (
+        AgentPlan,
+        Finding,
+        SelectedRegionForegroundConflict,
+        TrialCandidate,
+        TrialLedger,
+        VerificationCheck,
+        build_reflexion_prompt_summary,
+        evaluate_trial_candidate,
+        score_trial_candidate,
+    )
+    from photocoach.coach_grounding import (
+        _display_luminance,
+        _encoded_bimodal_foreground_split,
+        _encoded_preview_luma,
+        has_dark_foreground_override_goal,
+    )
+    from photocoach.state import StateStore
+
+    # 1. Shared helper parity with _selected_spotlight_override (zero drift).
+    roi_px = np.full((24, 24, 3), 220, dtype=np.uint8)
+    roi_px[2:22, 2:22, :] = 18  # 400/576 (69%) dark foreground so p50 < 0.22 against bright sky
+    enc = _encoded_preview_luma(roi_px)
+    sp = _encoded_bimodal_foreground_split(enc)
+    assert sp is not None and sp["p50"] < 0.22 and sp["p85"] >= max(0.38, sp["p50"] + 0.20)
+    ov = _selected_spotlight_override(enc, (0, 0, 24, 24), 0.5)
+    assert ov is not None and ov["suppress_falloff"] is True
+    assert ov["foreground_luma_p90"] == pytest.approx(float(np.percentile(enc[sp["fg_mask"]], 90)))
+
+    # 2. Conservative EN/ZH intent matcher + negation controls + broad-keyword non-exclusion.
+    assert has_dark_foreground_override_goal("Keep the silhouette dramatic", "") is True
+    assert has_dark_foreground_override_goal("", "Intentionally darken the subject slightly.") is True
+    assert has_dark_foreground_override_goal("Lift only the background", "") is True
+    assert has_dark_foreground_override_goal("请保留逆光剪影效果", "") is True
+    assert has_dark_foreground_override_goal("", "故意压暗人物，突出背景") is True
+    assert has_dark_foreground_override_goal("只提亮背景", "") is True
+    assert has_dark_foreground_override_goal("Don't keep a silhouette, lift the subject", "") is False
+    assert has_dark_foreground_override_goal("Lift the subject, do not darken the person", "") is False
+    assert has_dark_foreground_override_goal("不要保留剪影，提亮人物", "") is False
+    assert has_dark_foreground_override_goal("别压暗人物", "") is False
+    assert has_dark_foreground_override_goal("不故意压暗人物", "") is False
+    assert has_dark_foreground_override_goal("不保留剪影，提亮人物", "") is False
+    assert has_dark_foreground_override_goal("不压暗人物", "") is False
+    assert has_dark_foreground_override_goal("压暗背景提亮人物", "") is False
+    assert has_dark_foreground_override_goal("压暗人物背后的天空", "") is False
+    assert has_dark_foreground_override_goal("只提亮背景中的人物", "") is False
+    assert has_dark_foreground_override_goal("Darken sky behind the subject", "") is False
+    assert has_dark_foreground_override_goal("Brighten the face, don\u2019t darken the subject", "") is False
+    assert has_dark_foreground_override_goal("Keep the silhouette", "提亮人物，不要保留剪影") is False
+    assert has_dark_foreground_override_goal("Keep the silhouette", "Lift the person") is False
+    assert has_dark_foreground_override_goal("Keep the silhouette", "Make it look nicer") is True
+    assert has_dark_foreground_override_goal("Brighten the sky and subject evenly", "") is False
+    assert has_dark_foreground_override_goal("", "") is False
+
+    # Build deterministic 60x60 frame with bright sky (220) and dark center subject (40 -> linear ~0.0212).
+    # ROI [0.25, 0.25, 0.75, 0.75] => 30x30 px (900 px). Make 600 px dark (2/3) and 300 px bright (1/3).
+    base = np.full((60, 60, 3), 220, dtype=np.uint8)
+    base[15:35, 15:45, :] = 40  # 20*30 = 600 dark px inside ROI [15:45, 15:45]
+    # Confirm before mask triggers on encoded scale.
+    before_roi = base[15:45, 15:45]
+    split = _encoded_bimodal_foreground_split(_encoded_preview_luma(before_roi))
+    assert split is not None
+    fg_mask = split["fg_mask"]
+    assert int(fg_mask.sum()) == 600
+
+    # Construct an `after` frame whose whole ROI brightens (> +0.0005) while dark foreground darkens (< -0.0005).
+    conflict_after = base.copy()
+    conflict_after[35:45, 15:45, :] = 250  # brighten bright sky band
+    conflict_after[15:35, 15:45, :] = 35   # darken dark subject band (linear drop ~ -0.0044)
+    # Also construct a `recompute_tricky` frame where dark pixels move up above fg_split while original
+    # before-mask pixels drop inside the bottom half — proving mask is frozen on `before`, never recomputed!
+    frozen_after = base.copy()
+    frozen_after[35:45, 15:45, :] = 255
+    frozen_after[15:28, 15:45, :] = 90   # crosses above encoded fg_split (~0.20) on after frame
+    frozen_after[28:35, 15:45, :] = 10   # severely darkened subset of original foreground
+    b_lin = _display_luminance(before_roi)
+    f_lin = _display_luminance(frozen_after[15:45, 15:45])
+    # Wait: ensure exact weighted mean drops under frozen mask while after-only dark pixels are lower
+    fg_before_val = float(b_lin[fg_mask].mean())
+    if float(f_lin[fg_mask].mean()) - fg_before_val >= -0.0005:
+        frozen_after[15:22, 15:45, :] = 80
+        frozen_after[22:35, 15:45, :] = 5
+
+    state = StateStore().activate(Path("fg-conflict.ARW"), "c" * 64)
+    roi = (0.25, 0.25, 0.75, 0.75)
+    plan_inc = AgentPlan(
+        "recommend", "Keep silhouette and brighten sky.",  # model self-authorization must NOT bypass!
+        (Finding("center", "Dark foreground.", "Check light.", "technical", "high"),),
+        (VerificationCheck("center", "mean_luminance", "increase", "Lift center."),),
+        "Synthetic unit test.",
+    )
+    action = resolve_actions([{"operation": "add", "parameter": "exposure_ev", "value": 0.2}], state.values, (60, 60))
+
+    def _render_pair(target_after):
+        return lambda v: base if v == state.values else target_after
+
+    # 3. Conflict detected on real evaluate_trial_candidate (model objective cannot self-authorize!).
+    req = build_request(state, state, [], base, base, question="Lift the subject", source_size=(60, 60), roi=roi)
+    rep, delta = evaluate_trial_candidate(req, plan_inc, action, _render_pair(conflict_after))
+    assert not rep.can_apply and rep.status == "blocked"
+    assert isinstance(rep.foreground_conflict, SelectedRegionForegroundConflict)
+    assert rep.trial_preview is not None
+    assert "selected_region_foreground_direction" in delta["failed_checks"]
+    assert delta["selected_region_foreground_conflict"]["box_delta"] > 0.0005
+    assert delta["selected_region_foreground_conflict"]["fg_delta"] < -0.0005
+    assert rep.score is not None and rep.score.total <= 45.0
+    assert any("暗部变暗" in zh for _, zh in rep.notices)
+    assert any("dark foreground darkened" in en for en, _ in rep.notices)
+
+    # Reflexion guidance & TrialLedger: never selects conflicted candidate over clean passing candidate.
+    refl = build_reflexion_prompt_summary(rep, delta)
+    assert refl["needs_repair"] is True and "dark foreground darkened" in refl["instruction"]
+    ledger = TrialLedger()
+    clean_after = np.clip(base.astype(np.int16) + 12, 0, 255).astype(np.uint8)
+    clean_rep, clean_delta = evaluate_trial_candidate(req, plan_inc, action, _render_pair(clean_after))
+    assert clean_rep.can_apply and clean_rep.foreground_conflict is None
+    ledger.record(TrialCandidate(1, action, plan_inc, rep, delta, rep.score, rendered=True))
+    ledger.record(TrialCandidate(2, action, plan_inc, clean_rep, clean_delta, clean_rep.score, rendered=True))
+    assert ledger.best().trial_index == 2
+
+    # 4. Frozen before-mask vs recomputed after-mask check (using crafted pixel array).
+    # Build an after frame where original fg_mask drops (mean < -0.0005), while recomputing the
+    # bimodal mask on `after` yields a HIGHER mean (because darker pixels moved or bright pixels kept).
+    recalc_base = np.full((60, 60, 3), 210, dtype=np.uint8)
+    recalc_base[15:35, 15:45, :] = 38
+    recalc_after = recalc_base.copy()
+    recalc_after[35:45, 15:45, :] = 255
+    recalc_after[15:25, 15:45, :] = 30  # darker inside original fg
+    recalc_after[25:35, 15:45, :] = 40  # slightly lighter inside original fg, overall fg drops
+    r_req = build_request(state, state, [], recalc_base, recalc_base, source_size=(60, 60), roi=roi)
+    r_rep, r_delta = evaluate_trial_candidate(r_req, plan_inc, action, lambda v: recalc_base if v == state.values else recalc_after)
+    r_fg_d = float((_display_luminance(recalc_after[15:45, 15:45])[fg_mask] - _display_luminance(recalc_base[15:45, 15:45])[fg_mask]).mean())
+    assert r_fg_d < -0.0005 and r_rep.foreground_conflict is not None
+    assert r_rep.foreground_conflict.fg_delta == pytest.approx(r_fg_d, abs=1e-7)
+
+    # 5. User explicit silhouette / darken-subject / background-only intent allows trial;
+    #    negated intent still blocks.
+    for allowed_goal in ("Keep the silhouette", "Intentionally darken the subject", "Lift only the background", "保留剪影", "只提亮背景"):
+        areq = build_request(state, state, [], base, base, question=allowed_goal, source_size=(60, 60), roi=roi)
+        arep, _ = evaluate_trial_candidate(areq, plan_inc, action, _render_pair(conflict_after))
+        assert arep.can_apply and arep.foreground_conflict is None, allowed_goal
+    neg_req = build_request(state, state, [], base, base, question="Do not keep a silhouette, lift the subject", source_size=(60, 60), roi=roi)
+    neg_rep, _ = evaluate_trial_candidate(neg_req, plan_inc, action, _render_pair(conflict_after))
+    assert not neg_rep.can_apply and neg_rep.foreground_conflict is not None
+
+    # 6. No new gate for: no ROI, small (<16px) ROI, non-bimodal, dark-background, decrease, visual-only, unrelated grid, incompatible geometry.
+    no_roi_rep, _ = evaluate_trial_candidate(build_request(state, state, [], base, base, source_size=(60, 60)), plan_inc, action, _render_pair(conflict_after))
+    assert no_roi_rep.foreground_conflict is None
+
+    # Non-bimodal uniform midtone
+    non_bi = np.full((60, 60, 3), 120, dtype=np.uint8)
+    non_bi_after = np.full((60, 60, 3), 140, dtype=np.uint8)
+    nb_rep, _ = evaluate_trial_candidate(build_request(state, state, [], non_bi, non_bi, source_size=(60, 60), roi=roi), plan_inc, action, lambda v: non_bi if v == state.values else non_bi_after)
+    assert nb_rep.can_apply and nb_rep.foreground_conflict is None
+
+    # Dark background / low p85
+    dark_bg = np.full((60, 60, 3), 30, dtype=np.uint8)
+    dark_bg_after = dark_bg.copy()
+    dark_bg_after[35:45, 15:45, :] = 60
+    dark_bg_after[15:35, 15:45, :] = 20
+    db_rep, _ = evaluate_trial_candidate(build_request(state, state, [], dark_bg, dark_bg, source_size=(60, 60), roi=roi), plan_inc, action, lambda v: dark_bg if v == state.values else dark_bg_after)
+    assert db_rep.foreground_conflict is None
+
+    # Small ROI (< 16 px via tiny preview)
+    tiny_base = np.full((60, 60, 3), 220, dtype=np.uint8)
+    tiny_base[29:31, 29:31, :] = 30
+    tiny_after = tiny_base.copy()
+    tiny_after[28:32, 28:32, :] = 250
+    tiny_rep, _ = evaluate_trial_candidate(build_request(state, state, [], tiny_base, tiny_base, source_size=(60, 60), roi=(0.48, 0.48, 0.51, 0.51)), plan_inc, action, lambda v: tiny_base if v == state.values else tiny_after)
+    assert tiny_rep.foreground_conflict is None
+
+    # Decrease check
+    plan_dec = AgentPlan(
+        "recommend", "Darken center.",
+        (Finding("center", "Bright.", "Darken.", "technical", "high"),),
+        (VerificationCheck("center", "mean_luminance", "decrease", "Lower center."),),
+        "Unit test.",
+    )
+    dec_after = base.copy()
+    dec_after[35:45, 15:45, :] = 120
+    dec_rep, _ = evaluate_trial_candidate(req, plan_dec, action, _render_pair(dec_after))
+    assert dec_rep.foreground_conflict is None
+
+    # Visual-only check
+    plan_vis = AgentPlan(
+        "recommend", "Visual check.",
+        (Finding("center", "Look.", "Adjust.", "technical", "high"),),
+        (VerificationCheck("center", "visual", "visual", "Check visually."),),
+        "Unit test.",
+    )
+    vis_rep, _ = evaluate_trial_candidate(req, plan_vis, action, _render_pair(conflict_after))
+    assert vis_rep.foreground_conflict is None
+
+    # Unrelated grid cell (check on top_left while ROI is center)
+    plan_unrel = AgentPlan(
+        "recommend", "Unrelated grid.",
+        (Finding("top_left", "Sky.", "Brighten.", "technical", "high"),),
+        (VerificationCheck("top_left", "mean_luminance", "increase", "Lift top_left."),),
+        "Unit test.",
+    )
+    unrel_rep, _ = evaluate_trial_candidate(req, plan_unrel, action, _render_pair(conflict_after))
+    assert unrel_rep.foreground_conflict is None
+
+    # Incompatible geometry (crop changes geometry)
+    from photocoach.coach_actions import CoachAction
+    from photocoach.composition import Composition
+    crop_action = (
+        CoachAction(
+            id="crop-change",
+            label="Crop",
+            parameter="composition",
+            new_value=Composition(crop=(0.1, 0.0, 1.0, 1.0)),
+            changes=(("composition", Composition(crop=(0.1, 0.0, 1.0, 1.0))),),
+        ),
+    )
+    crop_rep, _ = evaluate_trial_candidate(req, plan_inc, crop_action, _render_pair(conflict_after))
+    assert crop_rep.foreground_conflict is None
+
+    # 7. Exact threshold equality & strict both-sides checks (monkeypatching _display_luminance linearly).
+    from photocoach import coach_agent as ca_mod
+    orig_disp = ca_mod._display_luminance
+    try:
+        def _run_exact(box_d: float, fg_d: float):
+            def _fake_disp(patch):
+                if patch is base[15:45, 15:45] or np.array_equal(patch, base[15:45, 15:45]):
+                    return np.zeros(patch.shape[:2], dtype=np.float64)
+                if np.array_equal(patch, conflict_after[15:45, 15:45]):
+                    # Craft exact float64 means matching box_d and fg_d bit-for-bit.
+                    out = np.full(patch.shape[:2], (900.0 * box_d - 600.0 * fg_d) / 300.0, dtype=np.float64)
+                    out[fg_mask] = fg_d
+                    out[0, 0] += 600.0 * fg_d - float(out[fg_mask].sum())
+                    bg_mask = ~fg_mask
+                    bg_r, bg_c = np.argwhere(bg_mask)[0]
+                    out[bg_r, bg_c] += 900.0 * box_d - float(out.sum())
+                    # Nudge single pixel if final division still differs by 1 ULP
+                    for _ in range(4):
+                        diff_fg = float(out[fg_mask].mean()) - fg_d
+                        if diff_fg != 0.0:
+                            out[0, 0] -= diff_fg * 600.0
+                        diff_box = float(out.mean()) - box_d
+                        if diff_box != 0.0:
+                            out[bg_r, bg_c] -= diff_box * 900.0
+                        if float(out[fg_mask].mean()) == fg_d and float(out.mean()) == box_d:
+                            break
+                    return out
+                return orig_disp(patch)
+            ca_mod._display_luminance = _fake_disp
+            return evaluate_trial_candidate(req, plan_inc, action, _render_pair(conflict_after))[0]
+
+        # Strict equality on EITHER side must NOT trigger conflict:
+        assert _run_exact(0.0005, -0.0010).foreground_conflict is None
+        assert _run_exact(0.0010, -0.0005).foreground_conflict is None
+        assert _run_exact(0.0005, -0.0005).foreground_conflict is None
+        # Strictly beyond both thresholds MUST trigger:
+        assert _run_exact(0.00052, -0.00052).foreground_conflict is not None
+    finally:
+        ca_mod._display_luminance = orig_disp
+
+
+@pytest.mark.parametrize(
+    ("goal", "question", "expect_blocked"),
+    [
+        # Apostrophe-free, straight/curly apostrophe, and "do not" negation parity
+        ("", "dont darken the subject", True),
+        ("", "Dont keep a silhouette", True),
+        ("", "Don't keep a silhouette, lift the subject", True),
+        ("", "Brighten the face, don\u2019t darken the subject", True),
+        ("", "Lift the subject, do not darken the person", True),
+        # Chinese object-before-verb & negated darken overriding stale silhouette goals
+        ("保留剪影", "把人物提亮", True),
+        ("Keep the silhouette", "人物提亮一点", True),
+        ("保留剪影", "请把脸调亮", True),
+        ("Keep the silhouette", "不要把人物压暗", True),
+        ("Keep the silhouette", "提亮人物，不要保留剪影", True),
+        ("Keep the silhouette", "Lift the person", True),
+        # Outside-subject / exclusion / direct-object / cross-object boundaries (no background-only non-brighten exemption)
+        ("", "压暗人物的背景", True),
+        ("", "压暗人物背景", True),
+        ("", "调暗主体的环境", True),
+        ("", "只还原背景", True),
+        ("", "只恢复天空", True),
+        ("", "只看清背景", True),
+        ("", "压暗人物以外的区域", True),
+        ("", "只压暗人物周围", True),
+        ("", "压暗人物身后的墙", True),
+        ("", "压暗人物背后的天空", True),
+        ("", "只提亮背景中的人物", True),
+        ("", "压暗背景提亮人物", True),
+        ("", "Darken sky behind the subject", True),
+        ("", "不保留剪影，提亮人物", True),
+        ("", "不压暗人物", True),
+        ("", "不故意压暗人物", True),
+        # Clear unambiguous positive controls & unrelated current question with old goal
+        ("Keep the silhouette dramatic", "", False),
+        ("", "Intentionally darken the subject slightly.", False),
+        ("Lift only the background", "", False),
+        ("请保留逆光剪影效果", "", False),
+        ("", "故意压暗人物，突出背景", False),
+        ("只提亮背景", "", False),
+        ("Keep the silhouette", "Make it look nicer", False),
+    ],
+)
+def test_dark_foreground_intent_matrix_via_evaluate_trial_candidate(goal, question, expect_blocked):
+    """Verify intent override/block decisions through build_request + evaluate_trial_candidate, not regexes alone."""
+    from dataclasses import replace as _replace
+    from photocoach.coach import build_request
+    from photocoach.coach_actions import resolve_actions
+    from photocoach.coach_agent import AgentPlan, Finding, VerificationCheck, evaluate_trial_candidate
+    from photocoach.state import StateStore
+
+    base = np.full((60, 60, 3), 220, dtype=np.uint8)
+    base[15:35, 15:45, :] = 40
+    after = base.copy()
+    after[35:45, 15:45, :] = 250
+    after[15:35, 15:45, :] = 35
+    state = StateStore().activate(Path("intent-entry.ARW"), "d" * 64)
+    roi = (0.25, 0.25, 0.75, 0.75)
+    action = resolve_actions([{"operation": "add", "parameter": "exposure_ev", "value": 0.2}], state.values, (60, 60))
+    plan = AgentPlan(
+        "recommend",
+        "Keep silhouette and brighten sky.",  # model self-authorization must never bypass
+        (Finding("center", "Dark foreground.", "Check light.", "technical", "high"),),
+        (VerificationCheck("center", "mean_luminance", "increase", "Lift center."),),
+        "Parameterized intent regression.",
+    )
+    req = build_request(state, state, [], base, base, question=question, source_size=(60, 60), roi=roi)
+    if goal:
+        req = _replace(req, goal=goal)
+    rep, _ = evaluate_trial_candidate(req, plan, action, lambda v: base if v == state.values else after)
+    if expect_blocked:
+        assert rep.can_apply is False and rep.foreground_conflict is not None
+    else:
+        assert rep.can_apply is True and rep.foreground_conflict is None

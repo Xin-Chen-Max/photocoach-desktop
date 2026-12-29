@@ -35,7 +35,6 @@ def main():
         '--icon', str(root / 'src/photocoach/assets/PhotoCoach.ico'),
         '--distpath', str(output / 'bundle'), '--workpath', str(output / 'work'),
         '--specpath', str(output / 'spec'), '--collect-submodules', 'photocoach',
-        '--add-data', str(root / 'src/photocoach/assets') + ';photocoach/assets',
         '--exclude-module', 'PySide6.QtWebEngineWidgets', '--exclude-module', 'PySide6.QtPdf',
         '--exclude-module', 'pytest', '--exclude-module', 'tkinter']
     packages = ['numpy', 'rawpy', 'pillow', 'tifffile', 'PySide6', 'PySide6_Essentials', 'shiboken6']
@@ -44,9 +43,9 @@ def main():
     # Assets are enumerated below; the private source image must never enter.
     assets = output / 'public-assets'
     assets.mkdir()
-    for asset in ('PhotoCoach.ico', 'PhotoCoach.png', 'chevron-down.svg', 'chevron-up.svg', 'check.svg'):
+    for asset in ('PhotoCoach.ico', 'PhotoCoach.png', 'chevron-down.svg', 'chevron-up.svg', 'check.svg', 'denali.jpg'):
         shutil.copy2(root / 'src/photocoach/assets' / asset, assets / asset)
-    command[command.index('--add-data') + 1] = str(assets) + ';photocoach/assets'
+    command.extend(['--add-data', str(assets) + ';photocoach/assets'])
     command.append(str(root / 'packaging/desktop_entry.py'))
     # Do not let unrelated tools on this machine's PATH supply same-named DLLs.
     # In particular Poppler's ICU DLL has different exports from Windows ICU.
@@ -82,6 +81,7 @@ def main():
     info = dict(version=version, architecture='win_amd64', python=platform.python_version(),
                 builder=importlib.metadata.version('pyinstaller'),
                 dependencies={p: importlib.metadata.version(p) for p in packages},
+                asset_sha256={p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(assets.iterdir())},
                 source_hash_format='sha256-lf',
                 source_sha256={p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes().replace(b'\r\n', b'\n')).hexdigest()
                                for p in sorted((root / 'src/photocoach').rglob('*.py'))})
@@ -90,7 +90,8 @@ def main():
     for path in bundle.rglob('*'):
         if path.is_file():
             assert path.suffix.lower() not in blocked_suffixes, path.name
-            assert path.name not in ('settings.json', '.env', 'PROJECT_AUDIT_REPORT.md', 'PhotoCoach-source.png'), path.name
+            assert path.name not in ('settings.json', 'recent_projects.json', '.env', 'PROJECT_AUDIT_REPORT.md',
+                                     'PhotoCoach-source.png'), path.name
     archive = output / f'PhotoCoach-{version}-win64.zip'
     with zipfile.ZipFile(archive, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zipped:
         for path in sorted(bundle.rglob('*')):

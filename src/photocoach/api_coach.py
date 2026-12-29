@@ -5,6 +5,7 @@ from dataclasses import dataclass, field, replace
 from io import BytesIO
 import base64
 import copy
+import hashlib
 import http.client
 import json
 import math
@@ -32,6 +33,7 @@ from .coach_agent import PLAN_SCHEMA, action_policy, evidence_context, parse_pla
 
 
 MAX_RESPONSE_BYTES = 1024 * 1024
+MAX_RESPONSE_DEPTH = 64
 MAX_COACH_ACTIONS = 18
 MAX_FEEDBACK_FIELD_CHARS = 2400
 GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models"
@@ -44,7 +46,7 @@ TRANSPORT_STAGES = {
     "local_preparing": "preparing the local engine and model",
     "local_running": "loading the local model if needed and analyzing the photo",
 }
-from .coach_actions import ACTION_SCHEMA, MaskCapacityError, resolve_actions
+from .coach_actions import ACTION_SCHEMA, CoachActionValueError, MaskCapacityError, resolve_actions
 
 FEEDBACK_FIELDS = ("answer", "main_change", "reason", "next_step_or_stop", "observe_and_stop_when",
                    "observed", "inferred", "preference")
@@ -135,6 +137,8 @@ model request or automatic retry occurs. The user decides whether to keep the tr
 Answer the user's question FIRST in the answer field. Use the question's language; if it
 is empty, use the goal's language, otherwise English. When answering in a non-English language,
 keep UI control names in English alongside translated explanations so the user can find them.
+Respect explicit editing limits in both the goal and question. Omit forbidden adjustments
+from every trial and final answer. If the request conflicts with those limits, ask for clarification.
 In English answers name each control once (write Exposure, never Exposure (exposure_ev)). A question is a task to
 answer, not merely metadata. Do not substitute a generic next adjustment for the answer.
 For a how-to question, explain the requested control and its use on this edit. For a why
@@ -318,6 +322,7 @@ Multi-step Agent Tools & Visual Self-Critique:
 - Shadow Grounding Rule: distinguish deep chromatic blue-hour (R=0) or warm split-toned (B=0) shadows with surviving_shadow_channels from true all-channel blocked_blacks (R/G/B=0) and near_black_crush (all R/G/B<=5 > 4%); never unnecessarily lift moody chromatic shadows when all_channels_floor_fraction is clean, and repair any shadow_grounding warning before finalizing unless bounded moody_shadow_intent was explicitly requested.
 - Color Balance Grounding Rule: check 3-zone color_balance / roi_color_balance neutral-gray and skin-band shifts plus wb_grading_interaction; avoid stacking opposing custom WB gains against Color Grading midtones (wb_grading_conflict), avoid overshooting cast neutralization into an opposite cast, keep skin tones clean unless explicitly styling, and repair any color_balance_grounding warning before finalizing while preserving explicit creative split-tone/teal-orange goals.
 - Local Mask Stack Grounding Rule: inspect mask_stack / roi_mask_stack before stacking up to 4 masks; avoid stack_overfill (>= +1.35 EV overlap or >= +1.85 EV combined with global EV), keep brightening masks isolated from dark backdrops (luma_min + edge_aware=true) and bright skies (luma_max + edge_aware=true), keep feather >= 0.45 (radial) / >= 0.20 (brush) unless edge_aware=true, preserve baseline isolation guards, and repair any mask_stack_grounding warning before finalizing.
+- Within-Turn Action Consistency & Re-Edit Convergence: never combine self-cancelling adjustments in one proposal (e.g., opposing Exposure vs RGB curve or Highlights+Shadows, Contrast vs curve slope, zero Saturation with Vibrance/Color Mixer, Color Grading hue with saturation=0, severe opposing WB vs midtone grading, opposing overlapping local masks, or no-op masks); every trial evaluates from baseline so re-include intended prior edits when refining, and finalize promptly once checks pass and convergence reports `converged`.
 - Call analyze_color_zones for 8-band hue/CIELAB cast stats, and search_editing_playbook for PhotoCoach recipes (including 3-way color_grading wheels where hue needs saturation > 0).
 - Call inspect_region_diagnostics whenever selected_region is supplied (omit box to inspect canvas ROI) or before creating/adjusting a local mask to measure luminance percentiles, all_channels_ceiling_fraction vs single_channel_ceiling_fraction & surviving_texture_channels, shadow_crush_kind / all_near_black_percent vs surviving_shadow_channels, halo_risk, hue bands, and mask_anchors (luma_min/luma_max/edge_aware); call inspect_region_100pct at selected_region.center when native detail/CA inspection is needed.
 - On a follow-up review (`follow_up` present), compare `follow_up.prior_advice`, `follow_up.parameter_deltas`, and `before` vs `current` `application_evidence`, separating measured evidence from subjective preference, and prefer `decision="stop"` with `actions=[]` when met or intentionally reverted.
@@ -370,16 +375,16 @@ class ApiError(RuntimeError):
             "model": "Enter the provider's exact model ID, not an API key name or a display label with spaces.",
             "input": "The selected previews or editing context are invalid. Try rendering again.",
             "cancelled": "Analysis was cancelled. A request already sent may still incur a charge.",
-            "timeout": "Analysis timed out. No retry was made; the provider may still charge this request.",
+            "timeout": "Analysis timed out. The provider may still charge this request.",
             "authentication": "The provider rejected authentication. Check the API key and account access.",
-            "rate_limit": "The provider rejected this request due to a usage or rate limit. No retry was made.",
-            "unavailable": "The provider is unavailable. No retry was made.",
+            "rate_limit": "The provider rejected this request due to a usage or rate limit.",
+            "unavailable": "The provider is unavailable.",
             "http_error": "The provider rejected the request. Check its endpoint and model compatibility.",
-            "connection": "The secure connection failed. Check connectivity and the endpoint. No retry was made.",
-            "local_connection": "Could not reach the local Ollama engine on 127.0.0.1. Check whether the local service is running on the configured port. No retry was made.",
+            "connection": "The secure connection failed. Check connectivity and the endpoint.",
+            "local_connection": "Could not reach the local Ollama engine on 127.0.0.1. Check whether the local service is running on the configured port.",
             "busy": "The previous connection is still closing. Wait before starting another analysis.",
-            "invalid_response": "The provider returned incomplete or invalid structured feedback. No retry was made.",
-            "output_limit": "The output-token limit was reached before complete feedback. Review the token limit or choose a different model before another manual attempt. No retry was made.",
+            "invalid_response": "The provider returned incomplete or invalid structured feedback.",
+            "output_limit": "The output-token limit was reached before complete feedback. Review the token limit or choose a different model before another manual attempt.",
         }
         self.code = code if code in messages else "connection"
         self.http_status = http_status if type(http_status) is int and 100 <= http_status <= 599 else None
@@ -403,9 +408,8 @@ class ApiError(RuntimeError):
                 message += " The upload completed locally, but no HTTP response headers arrived. Provider processing and charges are unknown."
             else:
                 message += " HTTP response headers arrived, but the complete feedback was not received. Charges may apply."
-            message += " No retry was made."
         if self.http_status == 400:
-            message = "The provider rejected request parameters. Check the selected interface and model options. No retry was made."
+            message = "The provider rejected request parameters. Check the selected interface and model options."
         elif self.http_status == 404:
             message = "The model or endpoint was not found or is unavailable to this account. Check the exact model ID and address."
         if self.http_status is not None:
@@ -420,11 +424,21 @@ class ApiError(RuntimeError):
 
 
 class TransportProgress:
-    """Only fixed stage names and local elapsed time cross into the UI thread."""
+    """Only fixed stage names, local elapsed time and the current limit cross into the UI thread."""
     def __init__(self):
         self._lock = threading.Lock()
         self._started = time.monotonic()
         self._stage = "connecting"
+        self._attempt_timeout: float | None = None
+
+    def set_attempt_timeout(self, seconds: float) -> None:
+        with self._lock:
+            self._attempt_timeout = seconds
+
+    @property
+    def attempt_timeout(self) -> float | None:
+        with self._lock:
+            return self._attempt_timeout
 
     def advance(self, stage: str) -> None:
         if stage not in TRANSPORT_STAGES:
@@ -573,9 +587,32 @@ def _json_object(pairs):
     return result
 
 
+def _json_float(token: str) -> float:
+    # parse_constant alone misses valid JSON exponents that overflow a float.
+    number = float(token)
+    if not math.isfinite(number):
+        raise ValueError("Non-finite JSON.")
+    return number
+
+
+def _check_json_depth(value: Any, depth: int = 0) -> None:
+    # Some native decoders accept deeper trees than the subsequent Python
+    # tool-call normalization and replay paths can safely traverse.
+    if not isinstance(value, (dict, list)):
+        return
+    if depth >= MAX_RESPONSE_DEPTH:
+        raise ValueError("Excessive JSON nesting.")
+    for child in value.values() if isinstance(value, dict) else value:
+        _check_json_depth(child, depth + 1)
+
+
 def _json_load(value):
-    return json.loads(value, object_pairs_hook=_json_object,
-                      parse_constant=lambda _: (_ for _ in ()).throw(ValueError("Non-finite JSON.")))
+    try:
+        result = json.loads(value, object_pairs_hook=_json_object, parse_float=_json_float, parse_constant=_json_float)
+    except RecursionError as exc:
+        raise ValueError("Excessive JSON nesting.") from exc
+    _check_json_depth(result)
+    return result
 
 
 def _extract_json_text(value: str) -> str:
@@ -776,7 +813,21 @@ def request_context(request: CoachRequest, *, include_before: bool = True) -> di
         raise ApiError("input") from None
 
 
-def build_payload(config: ApiConfig, request: CoachRequest, *, include_before: bool = True) -> dict:
+_CACHE_KEY_RE = re.compile(r"\A[A-Za-z0-9._-]{1,64}\Z")
+
+
+def prompt_cache_key_for_request(config: ApiConfig, request: CoachRequest) -> str | None:
+    """Return a deterministic, path-free OpenAI prompt_cache_key for a photo session."""
+    if config.protocol not in ("responses", "chat_completions"):
+        return None
+    if (urlsplit(config.endpoint).hostname or "").lower() != "api.openai.com":
+        return None
+    material = f"{request.photo_id}:{request.session_id}:{config.protocol}:{config.model}".encode("utf-8")
+    return f"pc-{hashlib.sha256(material).hexdigest()[:24]}"
+
+
+def build_payload(config: ApiConfig, request: CoachRequest, *, include_before: bool = True,
+                  prompt_cache_key: str | None = None) -> dict:
     """Return exactly the disclosed fields and selected previews, without local identifiers."""
     try:
         context = json.dumps(_context(request, include_before), ensure_ascii=False, allow_nan=False)
@@ -806,20 +857,26 @@ def build_payload(config: ApiConfig, request: CoachRequest, *, include_before: b
             for label, pixels in images:
                 content.extend([{"type": "input_text", "text": label},
                                 {"type": "input_image", "image_url": _png_data_uri(pixels), "detail": "low"}])
-            return {"model": config.model, "instructions": COACH_INSTRUCTIONS, "store": False,
-                    "input": [{"role": "user", "content": content}],
-                    "text": {"format": {"type": "json_schema", "name": "photo_coach_feedback",
-                                        "strict": True, "schema": FEEDBACK_SCHEMA}},
-                    "max_output_tokens": config.max_output_tokens}
+            res_payload = {"model": config.model, "instructions": COACH_INSTRUCTIONS, "store": False,
+                           "input": [{"role": "user", "content": content}],
+                           "text": {"format": {"type": "json_schema", "name": "photo_coach_feedback",
+                                               "strict": True, "schema": FEEDBACK_SCHEMA}},
+                           "max_output_tokens": config.max_output_tokens}
+            if isinstance(prompt_cache_key, str) and _CACHE_KEY_RE.match(prompt_cache_key):
+                res_payload["prompt_cache_key"] = prompt_cache_key
+            return res_payload
         content = [{"type": "text", "text": context}]
         for label, pixels in images:
             content.extend([{"type": "text", "text": label},
                             {"type": "image_url", "image_url": {"url": _png_data_uri(pixels), "detail": "low"}}])
-        return {"model": config.model, "store": False,
-                "messages": [{"role": "system", "content": COACH_INSTRUCTIONS}, {"role": "user", "content": content}],
-                "response_format": {"type": "json_schema", "json_schema": {
-                    "name": "photo_coach_feedback", "strict": True, "schema": FEEDBACK_SCHEMA}},
-                "max_completion_tokens": config.max_output_tokens}
+        chat_payload = {"model": config.model, "store": False,
+                        "messages": [{"role": "system", "content": COACH_INSTRUCTIONS}, {"role": "user", "content": content}],
+                        "response_format": {"type": "json_schema", "json_schema": {
+                            "name": "photo_coach_feedback", "strict": True, "schema": FEEDBACK_SCHEMA}},
+                        "max_completion_tokens": config.max_output_tokens}
+        if isinstance(prompt_cache_key, str) and _CACHE_KEY_RE.match(prompt_cache_key):
+            chat_payload["prompt_cache_key"] = prompt_cache_key
+        return chat_payload
     except (TypeError, ValueError, KeyError, AttributeError, IndexError):
         raise ApiError("input") from None
 
@@ -1144,8 +1201,10 @@ def _parse_feedback_document(config: ApiConfig, request: CoachRequest, answer: A
     if set(answer) not in (
             set(FEEDBACK_FIELDS), {*FEEDBACK_FIELDS, "actions"}, {*FEEDBACK_FIELDS, "actions", "workflow"}):
         missing = sorted(set(FEEDBACK_FIELDS) - set(answer))
-        extra = sorted(set(answer) - {*FEEDBACK_FIELDS, "actions", "workflow"})
-        raise ValueError(f"invalid feedback keys (missing={missing}, extra={extra})")
+        if "workflow" in answer and "actions" not in answer:
+            missing.append("actions")
+        extra_count = len(set(answer) - {*FEEDBACK_FIELDS, "actions", "workflow"})
+        raise ValueError(f"invalid feedback keys (missing={missing}, unexpected count={extra_count})")
     for key in FEEDBACK_FIELDS:
         val = answer[key]
         if not isinstance(val, str) or not val.strip():
@@ -1154,7 +1213,8 @@ def _parse_feedback_document(config: ApiConfig, request: CoachRequest, answer: A
             raise ValueError(f"feedback field '{key}' length {len(val)} > {MAX_FEEDBACK_FIELD_CHARS}")
     notice = ""
     try:
-        actions = resolve_actions(answer.get("actions", []), EditValues.from_dict(request.parameters), request.source_size)
+        baseline = EditValues.from_dict(request.parameters)
+        actions = resolve_actions(answer.get("actions", []), baseline, request.source_size)
     except MaskCapacityError as error:
         actions, notice = (), str(error)
     except ValueError as err:
@@ -1169,7 +1229,7 @@ def _parse_feedback_document(config: ApiConfig, request: CoachRequest, answer: A
     if plan is None and actions:
         actions, notice = (), "Legacy reply: readable only. Analyze again for an evidence-based trial before applying."
     elif plan is not None:
-        policy = action_policy(plan, actions, request.goal, request.question)
+        policy = action_policy(plan, actions, request.goal, request.question, baseline=baseline)
         if len(answer.get("actions", [])) > MAX_COACH_ACTIONS:
             policy = "Reduce the proposal to at most eighteen explicit adjustments for one objective."
         if policy:
@@ -1280,6 +1340,24 @@ def _ns_to_ms(value: Any) -> float | None:
     return round(value / 1_000_000.0, 2)
 
 
+def _feedback_repair_hint(exc: Exception) -> str:
+    """Return a bounded validation hint, without copying arbitrary reply fields into instructions."""
+    if isinstance(exc, json.JSONDecodeError):
+        return f"Invalid JSON at line {exc.lineno}, column {exc.colno}."
+    if isinstance(exc.__cause__, CoachActionValueError):
+        return f"{exc.__cause__.path}: {exc.__cause__.reason}."
+    message = str(exc)
+    if message.startswith(("invalid feedback keys (", "empty feedback field '", "feedback field '", "workflow: ")):
+        return message[:240]
+    if message in ("JSON root is not an object", "Duplicate JSON member.", "Non-finite JSON.",
+                   "actions: Invalid numeric adjustment.", "actions: Invalid action list.",
+                   "actions: Invalid action.", "actions: Unknown or incomplete coach action."):
+        return message
+    if message.startswith("actions: "):
+        return "Invalid actions. Check operation names, parameter types and ranges."
+    return "Invalid feedback structure."
+
+
 @dataclass(frozen=True)
 class ModelTurnResponse:
     tool_calls: tuple[Any, ...]
@@ -1293,7 +1371,8 @@ class ModelTurnResponse:
 
 
 def build_tool_turn_payload(config: ApiConfig, system_prompt: str, messages: list[dict[str, Any]],
-                            tools: list[Any] | tuple[Any, ...] = (), *, force_final_schema: bool = False) -> dict[str, Any]:
+                            tools: list[Any] | tuple[Any, ...] = (), *, force_final_schema: bool = False,
+                            prompt_cache_key: str | None = None) -> dict[str, Any]:
     """Encode canonical multi-turn messages + optional tool schemas for any supported protocol."""
     try:
         use_tools = bool(tools) and not force_final_schema
@@ -1420,6 +1499,8 @@ def build_tool_turn_payload(config: ApiConfig, system_prompt: str, messages: lis
                     {"type": "function", "name": t.name, "description": t.description, "parameters": t.parameters}
                     for t in tools
                 ]
+            if isinstance(prompt_cache_key, str) and _CACHE_KEY_RE.match(prompt_cache_key):
+                payload["prompt_cache_key"] = prompt_cache_key
             return payload
 
         if config.protocol == "ollama":
@@ -1513,6 +1594,8 @@ def build_tool_turn_payload(config: ApiConfig, system_prompt: str, messages: lis
                 {"type": "function", "function": {"name": t.name, "description": t.description, "parameters": t.parameters}}
                 for t in tools
             ]
+        if isinstance(prompt_cache_key, str) and _CACHE_KEY_RE.match(prompt_cache_key):
+            payload["prompt_cache_key"] = prompt_cache_key
         return payload
     except (TypeError, ValueError, KeyError, AttributeError, IndexError):
         raise ApiError("input") from None
@@ -1531,8 +1614,38 @@ def parse_tool_turn_response(config: ApiConfig, request: CoachRequest, body: byt
         raw_assistant: dict[str, Any]
         input_tokens: int | None = None
         output_tokens: int | None = None
+        cached_input_tokens: int | None = None
         ollama_diag: dict[str, Any] | None = None
         schema_drifts: list[str] = []
+
+        allow_tools = allow_tools and not require_schema
+
+        def native_call(call_id: str, fn: dict[str, Any]) -> tuple[ToolCall, bool]:
+            """Normalize the provider envelope without ever executing guessed arguments."""
+            name, changed = _normalize_tool_name(fn.get("name"))
+            if changed:
+                schema_drifts.append("prefixed_tool_name")
+            key = "args" if config.protocol == "gemini" else "arguments"
+            if key not in fn:
+                schema_drifts.append("omitted_tool_arguments")
+                return ToolCall(call_id, name, {}), True
+            raw = fn[key]
+            try:
+                args, wrapped = _parse_tool_arguments_with_drift(raw)
+            except json.JSONDecodeError:
+                # The outer envelope is intact. Keep its call ID and a valid
+                # wire placeholder for the paired failure, never the bad text.
+                return ToolCall(call_id, name, {}, malformed_arguments=True), True
+            if wrapped:
+                schema_drifts.append("wrapped_tool_arguments")
+            if config.protocol in ("ollama", "gemini") and isinstance(raw, str):
+                if not wrapped or config.protocol == "gemini":
+                    schema_drifts.append(f"{config.protocol}_string_args")
+                changed = True
+            elif config.protocol in ("responses", "chat_completions") and isinstance(raw, dict):
+                schema_drifts.append("object_tool_arguments")
+                changed = True
+            return ToolCall(call_id, name, args), changed or wrapped
 
         if config.protocol == "ollama":
             from .ollama_client import chat_result, LocalError
@@ -1553,30 +1666,11 @@ def parse_tool_turn_response(config: ApiConfig, request: CoachRequest, body: byt
             msg_drifted = False
             for idx, tc in enumerate(raw_tcs):
                 fn = tc["function"]
-                clean_name, name_drifted = _normalize_tool_name(fn.get("name"))
-                if name_drifted:
-                    schema_drifts.append("prefixed_tool_name")
-                if "arguments" not in fn:
-                    args = {}
-                    schema_drifts.append("omitted_tool_arguments")
-                    args_drifted = True
-                else:
-                    raw_arg = fn["arguments"]
-                    args, wrapped = _parse_tool_arguments_with_drift(raw_arg)
-                    if isinstance(raw_arg, str):
-                        args_drifted = True
-                        if wrapped:
-                            schema_drifts.append("wrapped_tool_arguments")
-                        else:
-                            schema_drifts.append("ollama_string_args")
-                    else:
-                        args_drifted = False
-                calls.append(ToolCall(str(tc.get("id") or f"call_{idx}"), clean_name, args))
-                if name_drifted or args_drifted:
+                call, changed = native_call(str(tc.get("id") or f"call_{idx}"), fn)
+                calls.append(call)
+                if changed:
                     msg_drifted = True
-                    new_fn = dict(fn)
-                    new_fn["name"] = clean_name
-                    new_fn["arguments"] = args
+                    new_fn = dict(fn, name=call.name, arguments=call.arguments)
                     new_tc = dict(tc)
                     new_tc["function"] = new_fn
                     norm_tcs.append(new_tc)
@@ -1633,32 +1727,11 @@ def parse_tool_turn_response(config: ApiConfig, request: CoachRequest, body: byt
                     fc = part["functionCall"]
                     if not isinstance(fc, dict):
                         raise ValueError
-                    clean_name, name_drifted = _normalize_tool_name(fc.get("name"))
-                    if name_drifted:
-                        schema_drifts.append("prefixed_tool_name")
-                    if "args" not in fc:
-                        args = {}
-                        schema_drifts.append("omitted_tool_arguments")
-                        args_drifted = True
-                    else:
-                        raw_fc_args = fc["args"]
-                        if isinstance(raw_fc_args, str):
-                            args, wrapped = _parse_tool_arguments_with_drift(raw_fc_args)
-                            schema_drifts.append("gemini_string_args")
-                            if wrapped:
-                                schema_drifts.append("wrapped_tool_arguments")
-                            args_drifted = True
-                        elif isinstance(raw_fc_args, dict):
-                            args = raw_fc_args
-                            args_drifted = False
-                        else:
-                            raise ValueError
-                    calls.append(ToolCall(str(fc.get("id") or ""), clean_name, args))
-                    if name_drifted or args_drifted:
+                    call, changed = native_call(str(fc.get("id") or ""), fc)
+                    calls.append(call)
+                    if changed:
                         parts_drifted = True
-                        new_fc = dict(fc)
-                        new_fc["name"] = clean_name
-                        new_fc["args"] = args
+                        new_fc = dict(fc, name=call.name, args=call.arguments)
                         new_part = dict(part)
                         new_part["functionCall"] = new_fc
                         norm_parts.append(new_part)
@@ -1672,6 +1745,7 @@ def parse_tool_turn_response(config: ApiConfig, request: CoachRequest, body: byt
             raw_assistant = {"role": "assistant", "raw_parts": norm_parts if parts_drifted else parts}
             usage = document.get("usageMetadata") or {}
             input_tokens = _token_count(usage, "promptTokenCount")
+            cached_input_tokens = _token_count(usage, "cachedContentTokenCount")
             candidate_tokens = _token_count(usage, "candidatesTokenCount")
             thought_tokens = _token_count(usage, "thoughtsTokenCount") if "thoughtsTokenCount" in usage else 0
             output_tokens = candidate_tokens + thought_tokens if candidate_tokens is not None and thought_tokens is not None else None
@@ -1691,23 +1765,6 @@ def parse_tool_turn_response(config: ApiConfig, request: CoachRequest, body: byt
                 if kind == "function_call":
                     if not allow_tools:
                         raise ValueError
-                    clean_name, name_drifted = _normalize_tool_name(item.get("name"))
-                    if name_drifted:
-                        schema_drifts.append("prefixed_tool_name")
-                    if "arguments" not in item:
-                        args = {}
-                        schema_drifts.append("omitted_tool_arguments")
-                        args_drifted = True
-                    else:
-                        raw_arg = item["arguments"]
-                        args, wrapped = _parse_tool_arguments_with_drift(raw_arg)
-                        if isinstance(raw_arg, dict):
-                            args_drifted = True
-                            schema_drifts.append("object_tool_arguments")
-                        else:
-                            args_drifted = wrapped
-                        if wrapped:
-                            schema_drifts.append("wrapped_tool_arguments")
                     raw_call_id = item.get("call_id")
                     fallback_id = item.get("id")
                     if isinstance(raw_call_id, str) and raw_call_id.strip() and raw_call_id not in seen_call_ids:
@@ -1721,13 +1778,12 @@ def parse_tool_turn_response(config: ApiConfig, request: CoachRequest, body: byt
                         cid_drifted = True
                         schema_drifts.append("omitted_call_id")
                     seen_call_ids.add(call_id)
-                    calls.append(ToolCall(call_id, clean_name, args))
-                    if name_drifted or args_drifted or cid_drifted:
+                    call, changed = native_call(call_id, item)
+                    calls.append(call)
+                    if changed or cid_drifted:
                         output_drifted = True
-                        new_item = dict(item)
-                        new_item["call_id"] = call_id
-                        new_item["name"] = clean_name
-                        new_item["arguments"] = json.dumps(args, ensure_ascii=False, allow_nan=False)
+                        new_item = dict(item, call_id=call_id, name=call.name)
+                        new_item["arguments"] = json.dumps(call.arguments, ensure_ascii=False, allow_nan=False)
                         norm_output.append(new_item)
                     else:
                         norm_output.append(item)
@@ -1746,6 +1802,9 @@ def parse_tool_turn_response(config: ApiConfig, request: CoachRequest, body: byt
             raw_assistant = {"role": "assistant", "raw_output": norm_output if output_drifted else output_items}
             usage = document.get("usage") or {}
             input_tokens, output_tokens = _token_count(usage, "input_tokens"), _token_count(usage, "output_tokens")
+            in_details = usage.get("input_tokens_details")
+            if isinstance(in_details, dict):
+                cached_input_tokens = _token_count(in_details, "cached_tokens")
 
         else:
             if len(document["choices"]) != 1:
@@ -1764,19 +1823,10 @@ def parse_tool_turn_response(config: ApiConfig, request: CoachRequest, body: byt
             if isinstance(message.get("content"), str) and message["content"].strip():
                 texts.append(message["content"])
             if not raw_tcs and isinstance(legacy_fc, dict) and allow_tools:
-                clean_name, name_drifted = _normalize_tool_name(legacy_fc.get("name"))
-                if name_drifted:
-                    schema_drifts.append("prefixed_tool_name")
-                if "arguments" not in legacy_fc:
-                    args = {}
-                    schema_drifts.append("omitted_tool_arguments")
-                else:
-                    args, args_drifted = _parse_tool_arguments_with_drift(legacy_fc["arguments"])
-                    if args_drifted:
-                        schema_drifts.append("wrapped_tool_arguments")
                 schema_drifts.append("legacy_function_call")
                 cid = "call_0"
-                calls.append(ToolCall(cid, clean_name, args))
+                call, _ = native_call(cid, legacy_fc)
+                calls.append(call)
                 raw_assistant = {
                     "role": "assistant",
                     "raw_message": {
@@ -1786,8 +1836,8 @@ def parse_tool_turn_response(config: ApiConfig, request: CoachRequest, body: byt
                             "id": cid,
                             "type": "function",
                             "function": {
-                                "name": clean_name,
-                                "arguments": json.dumps(args, ensure_ascii=False, allow_nan=False),
+                                "name": call.name,
+                                "arguments": json.dumps(call.arguments, ensure_ascii=False, allow_nan=False),
                             },
                         }],
                     },
@@ -1798,23 +1848,6 @@ def parse_tool_turn_response(config: ApiConfig, request: CoachRequest, body: byt
                 seen_chat_ids: set[str] = set()
                 for idx, tc in enumerate(raw_tcs):
                     fn = tc["function"]
-                    clean_name, name_drifted = _normalize_tool_name(fn.get("name"))
-                    if name_drifted:
-                        schema_drifts.append("prefixed_tool_name")
-                    if "arguments" not in fn:
-                        args = {}
-                        schema_drifts.append("omitted_tool_arguments")
-                        args_drifted = True
-                    else:
-                        raw_arg = fn["arguments"]
-                        args, wrapped = _parse_tool_arguments_with_drift(raw_arg)
-                        if isinstance(raw_arg, dict):
-                            args_drifted = True
-                            schema_drifts.append("object_tool_arguments")
-                        else:
-                            args_drifted = wrapped
-                        if wrapped:
-                            schema_drifts.append("wrapped_tool_arguments")
                     raw_cid = tc.get("id")
                     if isinstance(raw_cid, str) and raw_cid.strip() and raw_cid not in seen_chat_ids:
                         cid = raw_cid
@@ -1826,12 +1859,12 @@ def parse_tool_turn_response(config: ApiConfig, request: CoachRequest, body: byt
                         cid_drifted = True
                         schema_drifts.append("omitted_call_id")
                     seen_chat_ids.add(cid)
-                    calls.append(ToolCall(cid, clean_name, args))
-                    if name_drifted or args_drifted or cid_drifted:
+                    call, changed = native_call(cid, fn)
+                    calls.append(call)
+                    if changed or cid_drifted:
                         msg_drifted = True
-                        new_fn = dict(fn)
-                        new_fn["name"] = clean_name
-                        new_fn["arguments"] = json.dumps(args, ensure_ascii=False, allow_nan=False)
+                        new_fn = dict(fn, name=call.name)
+                        new_fn["arguments"] = json.dumps(call.arguments, ensure_ascii=False, allow_nan=False)
                         new_tc = dict(tc)
                         new_tc["id"] = cid
                         new_tc["function"] = new_fn
@@ -1846,6 +1879,9 @@ def parse_tool_turn_response(config: ApiConfig, request: CoachRequest, body: byt
                     raw_assistant = {"role": "assistant", "raw_message": message}
             usage = document.get("usage") or {}
             input_tokens, output_tokens = _token_count(usage, "prompt_tokens"), _token_count(usage, "completion_tokens")
+            prompt_details = usage.get("prompt_tokens_details")
+            if isinstance(prompt_details, dict):
+                cached_input_tokens = _token_count(prompt_details, "cached_tokens")
 
         if not calls and allow_tools and not require_schema:
             inline_calls, inline_drifts = _extract_inline_text_tool_calls("".join(texts))
@@ -1912,6 +1948,8 @@ def parse_tool_turn_response(config: ApiConfig, request: CoachRequest, body: byt
             }
             if schema_drifts:
                 diag["schema_drift"] = sorted(set(schema_drifts))
+            if cached_input_tokens is not None and cached_input_tokens > 0:
+                diag["cached_input_tokens"] = cached_input_tokens
             if ollama_diag is not None:
                 diag["ollama"] = dict(ollama_diag)
             return diag
@@ -1932,12 +1970,12 @@ def parse_tool_turn_response(config: ApiConfig, request: CoachRequest, body: byt
                 (), parsed.feedback, raw_assistant, input_tokens, output_tokens,
                 joined, diagnostics=_turn_diag(prose_fallback=False),
             )
-        except (ValueError, TypeError, KeyError):
+        except (ValueError, TypeError, KeyError) as exc:
             if require_schema:
                 raise
             return ModelTurnResponse(
                 (), None, raw_assistant, input_tokens, output_tokens,
-                joined, diagnostics=_turn_diag(prose_fallback=True),
+                joined, diagnostics={**_turn_diag(prose_fallback=True), "validation_error": _feedback_repair_hint(exc)},
             )
     except ApiError:
         raise
@@ -1974,55 +2012,80 @@ class ApiCoach:
             if self.supports_tools and not model_supports_tools(self.config.model, port=port):
                 self.supports_tools = False
 
-    def _dispatch(self, payload: bytes, cancel_event: threading.Event,
-                  progress: TransportProgress | None) -> tuple[int, bytes]:
+    def _dispatch(self, payload: bytes, cancel_event: threading.Event, progress: TransportProgress | None,
+                  *, before_dispatch: Callable[[], float] | None = None) -> tuple[int, bytes]:
+        if cancel_event.is_set():
+            raise ApiError("cancelled")
+        config = self.config
+        # Encoding can use up the remaining time or outlive the reviewed edit.
+        if before_dispatch is not None:
+            timeout_limit = before_dispatch()
+            if not math.isfinite(timeout_limit) or timeout_limit < 1:
+                raise ApiError("timeout")
+            if timeout_limit < config.timeout_seconds:
+                config = replace(config, timeout_seconds=timeout_limit)
+        if progress is not None:
+            progress.set_attempt_timeout(config.timeout_seconds)
         try:
             if self.transport is not None:
-                status, body = self.transport(self.config, self.api_key, payload, cancel_event)
-            elif self.config.protocol == "ollama":
-                from .ollama_client import DEFAULT_PORT, exchange, parse_ollama_endpoint_port
+                status, body = self.transport(config, self.api_key, payload, cancel_event)
+            elif config.protocol == "ollama":
+                from . import ollama_client
                 if progress:
                     progress.begin()
                     progress.advance("local_running")
-                port = parse_ollama_endpoint_port(self.config.endpoint) or DEFAULT_PORT
-                call_kwargs = {"cancel": cancel_event, "timeout": self.config.timeout_seconds}
-                if port != DEFAULT_PORT:
+                port = ollama_client.parse_ollama_endpoint_port(config.endpoint) or ollama_client.DEFAULT_PORT
+                wire_payload = json.loads(payload)
+                call_kwargs: dict[str, Any] = {"cancel": cancel_event, "timeout": config.timeout_seconds}
+                if port != ollama_client.DEFAULT_PORT:
                     call_kwargs["port"] = port
-                status, body = 200, json.dumps(exchange("/api/chat", json.loads(payload), **call_kwargs)).encode()
+                if ollama_client.exchange is ollama_client._PRODUCTION_EXCHANGE:
+                    wire_payload["stream"] = True
+                    seen_chunk = False
+
+                    def _on_stream_progress(_snap: dict[str, Any]) -> None:
+                        nonlocal seen_chunk
+                        if not seen_chunk:
+                            seen_chunk = True
+                            if progress is not None:
+                                progress.advance("receiving")
+
+                    call_kwargs["progress"] = _on_stream_progress
+                status, body = 200, json.dumps(ollama_client.exchange("/api/chat", wire_payload, **call_kwargs)).encode()
             else:
-                status, body = _https_transport(self.config, self.api_key, payload, cancel_event, progress=progress)
+                status, body = _https_transport(config, self.api_key, payload, cancel_event, progress=progress)
         except ApiError:
             raise
         except Exception as error:
             from .ollama_client import LocalError
             if isinstance(error, LocalError):
                 if error.code in ("cancelled", "timeout", "busy"):
-                    raise ApiError(error.code, timeout_seconds=self.config.timeout_seconds) from None
+                    raise ApiError(error.code, timeout_seconds=config.timeout_seconds) from None
                 if error.code == "http":
                     raise ApiError(
                         "http_error",
                         http_status=error.http_status,
                         local_detail=error.detail,
-                        timeout_seconds=self.config.timeout_seconds,
+                        timeout_seconds=config.timeout_seconds,
                     ) from None
                 if error.code == "response":
                     raise ApiError(
                         "invalid_response",
                         local_detail=error.detail,
-                        timeout_seconds=self.config.timeout_seconds,
+                        timeout_seconds=config.timeout_seconds,
                     ) from None
                 if error.code in ("version", "model", "vision"):
                     raise ApiError(
                         "configuration",
                         local_detail=error.detail or str(error),
-                        timeout_seconds=self.config.timeout_seconds,
+                        timeout_seconds=config.timeout_seconds,
                     ) from None
                 raise ApiError(
                     "local_connection",
                     local_detail=error.detail,
-                    timeout_seconds=self.config.timeout_seconds,
+                    timeout_seconds=config.timeout_seconds,
                 ) from None
-            raise ApiError("connection", timeout_seconds=self.config.timeout_seconds) from None
+            raise ApiError("connection", timeout_seconds=config.timeout_seconds) from None
         if cancel_event.is_set():
             raise ApiError("cancelled")
         if not 200 <= status < 300:
@@ -2032,36 +2095,49 @@ class ApiCoach:
         return status, body
 
     def analyze(self, request: CoachRequest, *, cancel_event: threading.Event | None = None,
-                include_before: bool = True, progress: TransportProgress | None = None) -> ApiResult:
+                include_before: bool = True, progress: TransportProgress | None = None,
+                before_dispatch: Callable[[], float] | None = None) -> ApiResult:
         cancel_event = cancel_event if cancel_event is not None else threading.Event()
         if cancel_event.is_set():
             raise ApiError("cancelled")
-        payload = json.dumps(build_payload(self.config, request, include_before=include_before),
-                             ensure_ascii=False, allow_nan=False).encode("utf-8")
-        _, body = self._dispatch(payload, cancel_event, progress)
+        payload = json.dumps(
+            build_payload(
+                self.config,
+                request,
+                include_before=include_before,
+                prompt_cache_key=prompt_cache_key_for_request(self.config, request),
+            ),
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
+        _, body = self._dispatch(payload, cancel_event, progress, before_dispatch=before_dispatch)
         result = _parse_response(self.config, request, body)
         return replace(result, live_photo_response=self.transport is None and _https_transport is _PRODUCTION_TRANSPORT)
 
     def step(self, request: CoachRequest, system_prompt: str, messages: list[dict[str, Any]],
              tools: list[Any] | tuple[Any, ...] = (), *, cancel_event: threading.Event | None = None,
-             progress: TransportProgress | None = None, force_final_schema: bool = False) -> ModelTurnResponse:
+             progress: TransportProgress | None = None, force_final_schema: bool = False,
+             before_dispatch: Callable[[], float] | None = None) -> ModelTurnResponse:
         cancel_event = cancel_event if cancel_event is not None else threading.Event()
         if cancel_event.is_set():
             raise ApiError("cancelled")
+        effective_tools = tools if self.supports_tools else ()
+        effective_force_final = bool(force_final_schema or (not self.supports_tools))
         payload_doc = build_tool_turn_payload(
-            self.config, system_prompt, messages, tools,
-            force_final_schema=force_final_schema,
+            self.config, system_prompt, messages, effective_tools,
+            force_final_schema=effective_force_final,
+            prompt_cache_key=prompt_cache_key_for_request(self.config, request),
         )
         payload = json.dumps(payload_doc, ensure_ascii=False, allow_nan=False).encode("utf-8")
-        _, body = self._dispatch(payload, cancel_event, progress)
+        _, body = self._dispatch(payload, cancel_event, progress, before_dispatch=before_dispatch)
         response = parse_tool_turn_response(
             self.config, request, body,
-            allow_tools=bool(tools) and not force_final_schema,
-            require_schema=force_final_schema,
+            allow_tools=bool(effective_tools) and not effective_force_final,
+            require_schema=effective_force_final,
         )
         merged_diag = dict(response.diagnostics)
-        merged_diag["tools_offered"] = bool(tools) and not force_final_schema
-        merged_diag["schema_enforced"] = bool(force_final_schema)
+        merged_diag["tools_offered"] = bool(effective_tools) and not effective_force_final
+        merged_diag["schema_enforced"] = bool(effective_force_final)
         merged_diag["payload_bytes"] = len(payload)
         if self.config.protocol == "ollama":
             from .ollama_client import estimate_ollama_payload_budget

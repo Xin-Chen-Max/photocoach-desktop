@@ -140,6 +140,52 @@ def test_mcp_stdio_loop_and_image_block_and_self_check(capsys):
     assert "propose_and_preview_trial" in captured["tools"]
 
 
+def test_concurrent_calls_share_one_trial_limit_and_cannot_rebind_mid_render(agent_workflow):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+
+    _, state, request, engine, _ = _make_synthetic_decoded_session()
+    server = PhotoCoachMCPServer(state=state, request=request, engine=engine, max_trials=1)
+    first_render, release = threading.Event(), threading.Event()
+    render = engine.render_trial_values
+
+    def delayed(*args, **kwargs):
+        if not first_render.is_set():
+            first_render.set()
+            assert release.wait(5)
+        return render(*args, **kwargs)
+
+    engine.render_trial_values = delayed
+
+    def trial(req_id):
+        return server.handle_request({
+            "jsonrpc": "2.0", "id": req_id, "method": "tools/call",
+            "params": {"name": "propose_and_preview_trial", "arguments": {
+                "actions": [{"operation": "set", "parameter": "exposure_ev", "value": 0.2}],
+                "workflow": agent_workflow,
+            }},
+        })["result"]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(trial, 1)
+        try:
+            assert first_render.wait(3)
+            # The UI cannot swap the bound session between budget check and commit.
+            acquired = server._lock.acquire(blocking=False)
+            if acquired:
+                server._lock.release()
+            second = pool.submit(trial, 2)
+        finally:
+            release.set()
+        assert not acquired
+        assert first.result(timeout=5)["isError"] is False
+        denied = second.result(timeout=5)
+        assert denied["isError"] and "limit" in denied["content"][0]["text"]
+    assert server.session_status["trial_count"] == 1
+    server.bind_session(state, request)
+    assert server.session_status["trial_count"] == 0
+
+
 def test_mcp_live_state_session_rigidity_and_synthetic_raw_roundtrip():
     store, state, request, engine, _ = _make_synthetic_decoded_session()
     with pytest.raises(ValueError, match="supplied together"):

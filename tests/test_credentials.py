@@ -303,3 +303,207 @@ def test_native_windows_roundtrip_with_unique_fake_credential():
         assert store.read(target) is None
     finally:
         store.delete(target)
+
+
+# ---------------------------------------------------------------------------
+# macOS Keychain store (offline fake security(1) CLI)
+# ---------------------------------------------------------------------------
+
+
+class _FakeSecurityCLI:
+    def __init__(self):
+        self.records: dict[tuple[str, str], bytes] = {}
+        self.calls: list[tuple[list[str], bytes | None]] = []
+        self.fail_code: int | None = None
+        self.fail_op: str | None = None
+        self.corrupt_write: bool = False
+        self.silent_noop_write: bool = False
+        self.raise_on: str | None = None
+
+    def run(self, args: list[str], stdin: bytes | None = None) -> tuple[int, bytes]:
+        self.calls.append((list(args), stdin))
+        if args == ["-i"]:
+            if self.raise_on == "write":
+                raise OSError("private-keychain-error " + FAKE_KEY)
+            if self.fail_op == "write":
+                return (self.fail_code or 1), b"secret stderr " + FAKE_KEY.encode("ascii")
+            assert stdin is not None
+            line = stdin.decode("ascii").strip()
+            parts = line.split()
+            assert parts[0] == "add-generic-password" and "-U" in parts and "-X" in parts
+            account = parts[parts.index("-a") + 1]
+            service = parts[parts.index("-s") + 1]
+            hex_payload = parts[parts.index("-X") + 1]
+            raw = bytes.fromhex(hex_payload)
+            if self.corrupt_write:
+                self.records[(account, service)] = b"corrupted"
+            elif not self.silent_noop_write:
+                self.records[(account, service)] = raw
+            return 0, b""
+        if args[0] == "find-generic-password":
+            if self.raise_on == "read":
+                raise OSError("private-keychain-read " + FAKE_KEY)
+            if self.fail_op == "read":
+                return (self.fail_code or 1), b""
+            account = args[args.index("-a") + 1]
+            service = args[args.index("-s") + 1]
+            if (account, service) not in self.records:
+                return cred.SEC_ITEM_NOT_FOUND_EXIT, b""
+            return 0, self.records[(account, service)] + b"\n"
+        if args[0] == "delete-generic-password":
+            if self.raise_on == "delete":
+                raise OSError("private-keychain-del " + TARGET)
+            if self.fail_op == "delete":
+                return (self.fail_code or 1), b""
+            account = args[args.index("-a") + 1]
+            service = args[args.index("-s") + 1]
+            if (account, service) not in self.records:
+                return cred.SEC_ITEM_NOT_FOUND_EXIT, b""
+            del self.records[(account, service)]
+            return 0, b""
+        raise AssertionError(args)
+
+
+def test_macos_keychain_lazy_roundtrip_and_no_secret_in_argv():
+    fake = _FakeSecurityCLI()
+    loaded = []
+
+    def loader():
+        loaded.append("load")
+        return fake
+
+    store = cred.MacOSKeychainStore(_loader=loader)
+    assert loaded == []
+    assert store.read(TARGET) is None
+    assert loaded == ["load"]
+
+    other = "PhotoCoach/api/other-endpoint"
+    fake.records[(cred.KEYCHAIN_ACCOUNT, other)] = b"other-key"
+
+    store.write(TARGET, FAKE_KEY)
+    assert store.read(TARGET) == FAKE_KEY
+    store.write(TARGET, "replacement-key")
+    assert store.read(TARGET) == "replacement-key"
+    store.delete(TARGET)
+    store.delete(TARGET)
+    assert store.read(TARGET) is None
+    assert fake.records == {(cred.KEYCHAIN_ACCOUNT, other): b"other-key"}
+    assert loaded == ["load"]
+
+    for args, _stdin in fake.calls:
+        joined = " ".join(args)
+        assert FAKE_KEY not in joined
+        assert "replacement-key" not in joined
+        assert FAKE_KEY.encode("ascii").hex() not in joined
+    write_call_args, write_stdin = fake.calls[1]
+    assert write_call_args == ["-i"]
+    assert FAKE_KEY.encode("ascii").hex().encode("ascii") in write_stdin
+    assert FAKE_KEY.encode("ascii") not in write_stdin
+
+
+@pytest.mark.parametrize("target", [None, 123, "", "PhotoCoach/", "OtherApp/key",
+    "PhotoCoach/a\x00b", "PhotoCoach/a\nb", "PhotoCoach/a b", "PhotoCoach/" + "a" * 247])
+def test_macos_keychain_invalid_target_fails_before_loader(target):
+    store = cred.MacOSKeychainStore(_loader=lambda: pytest.fail("must not load Keychain"))
+    for op in (lambda: store.read(target), lambda: store.write(target, FAKE_KEY),
+               lambda: store.delete(target)):
+        with pytest.raises(cred.CredentialError) as caught:
+            op()
+        assert caught.value.code == "target"
+        assert "macOS Keychain" in str(caught.value) or "destination is invalid" in str(caught.value)
+
+
+@pytest.mark.parametrize("key", [None, 123, "", " ", "a b", "a\nb", "a\x00b", "aéb", "a" * 4097])
+def test_macos_keychain_invalid_key_fails_before_loader(key):
+    store = cred.MacOSKeychainStore(_loader=lambda: pytest.fail("must not load Keychain"))
+    with pytest.raises(cred.CredentialError) as caught:
+        store.write(TARGET, key)
+    assert caught.value.code == "key"
+
+
+def test_macos_keychain_too_long_and_error_semantics():
+    fake = _FakeSecurityCLI()
+    store = cred.MacOSKeychainStore(_loader=lambda: fake)
+
+    with pytest.raises(cred.CredentialError) as caught:
+        store.write(TARGET, "x" * (cred.MAX_CREDENTIAL_BLOB_BYTES + 1))
+    assert caught.value.code == "too_long"
+    assert "macOS Keychain" in str(caught.value) and "session only" in str(caught.value)
+
+    # Non-zero exit from security -i fails immediately without echoing secret.
+    fake.fail_op = "write"
+    with pytest.raises(cred.CredentialError) as caught:
+        store.write(TARGET, FAKE_KEY)
+    assert caught.value.code == "write"
+    assert FAKE_KEY not in str(caught.value) and TARGET not in str(caught.value)
+    assert "macOS Keychain" in str(caught.value)
+    fake.fail_op = None
+
+    # Readback mismatch / silent no-op write also raise write error.
+    fake.corrupt_write = True
+    with pytest.raises(cred.CredentialError) as caught:
+        store.write(TARGET, FAKE_KEY)
+    assert caught.value.code == "write"
+    fake.corrupt_write = False
+
+    fake.silent_noop_write = True
+    with pytest.raises(cred.CredentialError) as caught:
+        store.write(TARGET, FAKE_KEY)
+    assert caught.value.code == "write"
+    fake.silent_noop_write = False
+
+    for op in ("read", "write", "delete"):
+        fake.fail_op = op
+        with pytest.raises(cred.CredentialError) as caught:
+            store.write(TARGET, FAKE_KEY) if op == "write" else getattr(store, op)(TARGET)
+        assert caught.value.code == op
+        assert FAKE_KEY not in str(caught.value) and TARGET not in str(caught.value)
+        fake.fail_op = None
+
+        fake.raise_on = op
+        with pytest.raises(cred.CredentialError) as caught:
+            store.write(TARGET, FAKE_KEY) if op == "write" else getattr(store, op)(TARGET)
+        assert caught.value.code == op
+        assert "private-keychain" not in str(caught.value) and FAKE_KEY not in str(caught.value)
+        assert caught.value.__suppress_context__
+        fake.raise_on = None
+
+
+@pytest.mark.parametrize("bad_blob", [b"", b"a b", b"a\x00b", b"a\xffb", b"a\nb"])
+def test_macos_keychain_rejects_malformed_stored_blob(bad_blob):
+    fake = _FakeSecurityCLI()
+    fake.records[(cred.KEYCHAIN_ACCOUNT, TARGET)] = bad_blob
+    store = cred.MacOSKeychainStore(_loader=lambda: fake)
+    with pytest.raises(cred.CredentialError) as caught:
+        store.read(TARGET)
+    assert caught.value.code == "invalid"
+
+
+def test_macos_keychain_unavailable_and_default_store_selection(monkeypatch):
+    monkeypatch.setattr(cred.sys, "platform", "win32")
+    with pytest.raises(cred.CredentialError) as caught:
+        cred.MacOSKeychainStore().read(TARGET)
+    assert caught.value.code == "unavailable"
+    assert "macOS Keychain" in str(caught.value)
+
+    assert isinstance(cred.default_credential_store(platform="darwin"), cred.MacOSKeychainStore)
+    assert isinstance(cred.default_credential_store(platform="windows"), cred.WindowsCredentialStore)
+
+
+@pytest.mark.skipif(
+    cred.sys.platform != "darwin" or os.environ.get("PHOTOCOACH_TEST_MACOS_KEYCHAIN") != "1",
+    reason="Opt-in only: PHOTOCOACH_TEST_MACOS_KEYCHAIN=1 on macOS",
+)
+def test_native_macos_keychain_roundtrip_with_unique_fake_credential():
+    target = "PhotoCoach/test/" + uuid.uuid4().hex
+    store = cred.MacOSKeychainStore()
+    try:
+        assert store.read(target) is None
+        store.write(target, "fake-PhotoCoach-test-key")
+        assert store.read(target) == "fake-PhotoCoach-test-key"
+        store.write(target, "replacement-fake-PhotoCoach-test-key")
+        assert store.read(target) == "replacement-fake-PhotoCoach-test-key"
+        store.delete(target)
+        assert store.read(target) is None
+    finally:
+        store.delete(target)

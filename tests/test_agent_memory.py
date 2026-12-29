@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from photocoach import api_coach as api
 from photocoach.agent_memory import (
@@ -92,6 +93,74 @@ def test_style_memory_opt_in_persistence_and_privacy_filter(tmp_path):
 
     reloaded.clear()
     assert reloaded.preferences() == ()
+
+
+def test_style_history_is_live_only_and_discards_abandoned_branches(tmp_path):
+    import gc
+    from dataclasses import replace
+
+    state = StateStore()
+    state.activate(Path("never-retain-this.ARW"), "private-photo")
+    store = StyleMemoryStore(tmp_path / "style.json")
+    store.set_enabled(True)
+    state.set_exposure(.45)
+    entry = state.undo_stack[-1]
+    store.record_applied_edit(entry.before, entry.after, history_entry=entry)
+    saved = store.path.read_text(encoding="utf-8")
+    assert entry.id not in saved and "never-retain" not in saved and "private-photo" not in saved
+    assert not store.follow_history(replace(entry), redo=False)
+    state.undo()
+    assert store.follow_history(entry, redo=False)
+    assert not store.follow_history(entry, redo=False)
+    store.set_enabled(False)
+    assert not store.follow_history(entry, redo=True)
+    store.set_enabled(True)
+    assert store.style_profile()["sample_count"] == 0
+    del entry
+    state.set_exposure(-.25)
+    gc.collect()
+    assert not state.redo_stack and not store._history
+
+
+def test_style_history_never_overwrites_new_preferences_or_learns_a_failed_save(tmp_path, monkeypatch):
+    state = StateStore()
+    state.activate(Path("private.NEF"), "fixture")
+    store = StyleMemoryStore(tmp_path / "style.json")
+    store.set_enabled(True)
+    state.apply_changes([("shadows", .2), ("highlights", -.25)])
+    entry = state.undo_stack[-1]
+    before = store.path.read_bytes()
+    with monkeypatch.context() as patch:
+        def fail():
+            raise OSError("Disk full")
+        patch.setattr(store, "save", fail)
+        with pytest.raises(OSError):
+            store.record_applied_edit(entry.before, entry.after, history_entry=entry)
+    assert store.path.read_bytes() == before and store.prompt_snippet() == ""
+    assert not store.follow_history(entry, redo=False)
+    store.record_applied_edit(entry.before, entry.after, history_entry=entry)
+    assert store.follow_history(entry, redo=False)
+    store.add_preference("Keep low contrast.")
+    assert not store.follow_history(entry, redo=True)
+    assert StyleMemoryStore(store.path).preferences() == ("Keep low contrast.",)
+
+
+def test_style_memory_learns_changed_controls_and_skips_unchanged_base(tmp_path):
+    from dataclasses import replace
+
+    path = tmp_path / "preferences.json"
+    store = StyleMemoryStore(path)
+    store.set_enabled(True)
+    baseline = EditValues(base_rendering="natural_v1")
+    original = path.read_bytes()
+    store.record_applied_edit(baseline, baseline)
+    assert path.read_bytes() == original and store.preferences() == ()
+    store.record_applied_edit(baseline, replace(baseline, highlights=-0.3, shadows=0.25))
+    reloaded = StyleMemoryStore(path)
+    prefs = reloaded.preferences()
+    assert len(prefs) == 2 and "Highlights" in prefs[0] and "Shadows" in prefs[1]
+    assert "natural_v1" not in reloaded.prompt_snippet()
+    assert reloaded.style_profile()["sample_count"] == 1
 
 
 def test_playbook_rag_bilingual_retrieval_and_runtime_injection():
@@ -400,6 +469,45 @@ def test_playbook_rag_bilingual_en_zh_recall_across_all_30_cards_and_fuzz():
     assert isinstance(rag.search("exposure " * 500, top_k=2), list)
 
 
+@pytest.mark.parametrize("kind", ["drag", "group", "preset"])
+@pytest.mark.parametrize("last,expected_risk", [(1.25, True), (0.4, False)])
+def test_trajectory_uses_committed_gesture_baseline(kind, last, expected_risk):
+    store = StateStore()
+    initial = store.activate(Path("sample.ARW"), "sample")
+    store.begin_drag()
+    store.set_exposure(-1.0)
+    store.end_drag(cancel=True)
+    if kind == "drag":
+        store.begin_drag()
+        store.set_exposure(0.2)
+        store.set_exposure(0.6)
+        store.end_drag()
+    elif kind == "group":
+        store.apply_changes([("contrast", 0.1), ("exposure_ev", 0.6)])
+    else:
+        store.apply_preset("Lift", EditValues(contrast=0.1, exposure_ev=0.6))
+    store.set_exposure(last)
+    events = store.project_events()
+    end = events[-2]
+    assert end["type"] == "gesture" and end["phase"] == "end"
+    # The end marker itself makes no change in the project replay stream.
+    assert end["edit_before"] == end["edit_after"]
+    assert end["history_entry"]["before"] == initial.values.to_dict()
+    memory = SessionWorkingMemory()
+    for history in (events, events[-2:]):
+        digest = memory.trajectory_digest(
+            store.current.values, events=history, photo_id=initial.photo_id, session_id=initial.session_id,
+        )
+        assert digest["snapshots_analyzed"] == 3
+        exposure = digest["axes"]["exposure_ev"]
+        assert exposure["start"] == 0.0 and exposure["net_delta"] == last
+        assert exposure["same_dir_steps"] == (2 if expected_risk else 0)
+        assert ("exposure_ev" in digest["overcooking_risks"]) is expected_risk
+        assert digest["reversing_parameters"] == []
+        assert digest["risk_level"] == ("high" if expected_risk else "low")
+    assert store.project_events() == events
+
+
 def test_round36_trajectory_digest_and_cross_photo_style_profile(tmp_path):
     import pytest
     from photocoach.agent_memory import (
@@ -681,5 +789,119 @@ def test_round37_dynamic_budget_phase3_compaction_negation_and_pullback(tmp_path
     assert {"saturation", "vibrance"} <= _creative_override_axes("", "make it vivid and avoid harsh high contrast")
     with pytest.raises(ValueError, match="Unsafe literal"):
         _validate_safe_digest_text("sk-1234567890abcdef leaked", 120, "warnings")
+
+
+def test_pass7_scene_classifier_isolation_persistence_and_undo(tmp_path):
+    import numpy as np
+    import pytest
+    from dataclasses import replace
+    from photocoach.agent_memory import (
+        SCENE_STYLE_TAGS,
+        StyleMemoryStore,
+        classify_scene_tag,
+        resolve_scene_style,
+        validate_scene_profiles,
+    )
+    from photocoach.state import StateStore
+
+    # 1. Deterministic classification across all 6 canonical lighting/tonal tags + invalid inputs
+    assert SCENE_STYLE_TAGS == (
+        "low_light", "high_contrast", "high_key", "warm_golden", "cool_twilight", "balanced"
+    )
+    assert classify_scene_tag(None) is None
+    assert classify_scene_tag(np.zeros((2, 1, 3), dtype=np.uint8)) is None
+    assert classify_scene_tag(np.full((16, 16, 3), 120, dtype=np.float32)) is None
+
+    low_light = np.full((32, 32, 3), 45, dtype=np.uint8)
+    high_contrast = np.zeros((32, 32, 3), dtype=np.uint8)
+    high_contrast[:16, :] = 240
+    high_key = np.full((32, 32, 3), 210, dtype=np.uint8)
+    warm_golden = np.full((32, 32, 3), (200, 145, 95), dtype=np.uint8)
+    cool_twilight = np.full((32, 32, 3), (95, 130, 195), dtype=np.uint8)
+    balanced = np.full((32, 32, 3), 130, dtype=np.uint8)
+
+    assert classify_scene_tag(low_light) == "low_light"
+    assert classify_scene_tag(high_contrast) == "high_contrast"
+    assert classify_scene_tag(high_key) == "high_key"
+    assert classify_scene_tag(warm_golden) == "warm_golden"
+    assert classify_scene_tag(cool_twilight) == "cool_twilight"
+    assert classify_scene_tag(balanced) == "balanced"
+
+    # 2. Scene isolation prevents cross-scene drift alarms and prompt leakage
+    prof_path = tmp_path / "scene-style.json"
+    st = StyleMemoryStore(prof_path)
+    st.set_enabled(True)
+    for ev_v, c_v in ((-0.10, 0.08), (-0.08, 0.06), (-0.12, 0.10)):
+        st.record_applied_edit(EditValues(), EditValues(exposure_ev=ev_v, contrast=c_v), scene_tag="high_key")
+
+    assert st.style_profile_for_scene("high_key")[1] == "scene:high_key"
+    assert st.style_profile_for_scene("low_light")[1] == "none"
+    assert st.prompt_snippet(scene_tag="low_light") == ""
+    assert st.check_style_drift(EditValues(exposure_ev=0.90, shadows=0.45), scene_tag="low_light")["active"] is False
+
+    # Train independent low_light bucket
+    for ev_v, sh_v in ((0.80, 0.40), (0.90, 0.50)):
+        st.record_applied_edit(EditValues(), EditValues(exposure_ev=ev_v, shadows=sh_v), scene_tag="low_light")
+
+    assert "Scene (low light):" in st.prompt_snippet(scene_tag="low_light")
+    assert st.check_style_drift(EditValues(exposure_ev=0.85), scene_tag="low_light")["within_style"] is True
+    assert st.check_style_drift(EditValues(exposure_ev=0.85), scene_tag="high_key")["within_style"] is False
+
+    # Thread-safe snapshot resolver matches preview classification
+    snap = st.scene_snapshot()
+    ll_snip, ll_prof, ll_tag = resolve_scene_style(snap, low_light)
+    assert ll_tag == "low_light" and "Scene (low light):" in ll_snip and ll_prof is not None
+    hk_snip, hk_prof, hk_tag = resolve_scene_style(snap, high_key)
+    assert hk_tag == "high_key" and "Scene (high key):" in hk_snip and hk_prof is not None
+
+    # 3. Reload persistence & exact Undo/Redo atomicity across global + scene buckets
+    reloaded = StyleMemoryStore(prof_path)
+    assert reloaded.scene_profiles() == st.scene_profiles()
+    assert reloaded.style_profile() == st.style_profile()
+
+    editor = StateStore()
+    editor.activate(Path("twilight.arw"), "t" * 64)
+    editor.apply_changes([("exposure_ev", 0.35), ("shadows", 0.25)])
+    entry = editor.undo_stack[-1]
+    before_global = reloaded.style_profile()
+    before_scenes = reloaded.scene_profiles()
+    reloaded.record_applied_edit(entry.before, entry.after, history_entry=entry, scene_tag="cool_twilight")
+    after_global = reloaded.style_profile()
+    after_scenes = reloaded.scene_profiles()
+    assert "cool_twilight" in after_scenes and after_global["sample_count"] == before_global["sample_count"] + 1
+    assert reloaded.follow_history(entry, redo=False) is True
+    assert reloaded.style_profile() == before_global and reloaded.scene_profiles() == before_scenes
+    assert reloaded.follow_history(entry, redo=True) is True
+    assert reloaded.style_profile() == after_global and reloaded.scene_profiles() == after_scenes
+    assert not reloaded.follow_history(replace(entry), redo=False)
+
+    # 4. Corrupt scene_profiles fails closed; manual preference & legacy untagged fallback still work
+    with pytest.raises(ValueError, match="Unknown scene tag"):
+        validate_scene_profiles({"sunset_beach": {"preferences": [], "style_profile": {"sample_count": 0, "preferred_base_rendering": {}, "axes": {}}}})
+
+    bad_path = tmp_path / "bad-scene.json"
+    bad_path.write_text(json.dumps({
+        "schema_version": 1,
+        "enabled": True,
+        "preferences": [],
+        "scene_profiles": {"unknown_tag": {"preferences": [], "style_profile": {"sample_count": 0, "preferred_base_rendering": {}, "axes": {}}}},
+    }), encoding="utf-8")
+    bad_store = StyleMemoryStore(bad_path)
+    assert bad_store.enabled is False and bad_store.scene_profiles() == {}
+
+    manual_store = StyleMemoryStore(tmp_path / "manual-style.json")
+    manual_store.set_enabled(True)
+    manual_store.add_preference("Keep highlights natural.")
+    assert manual_store.prompt_snippet(scene_tag="low_light") == "Keep highlights natural."
+
+    legacy_path = tmp_path / "legacy-untagged.json"
+    legacy_path.write_text(json.dumps({
+        "schema_version": 1,
+        "enabled": True,
+        "preferences": ["Legacy rule."],
+    }), encoding="utf-8")
+    legacy = StyleMemoryStore(legacy_path)
+    assert legacy.prompt_snippet(scene_tag="high_key") == "Legacy rule."
+    assert legacy.style_profile_for_scene("high_key")[1] == "none"
 
 

@@ -6,7 +6,7 @@ from pathlib import Path
 import threading
 from typing import Any
 
-from PySide6.QtCore import QObject, QRunnable, QThreadPool, QUrl, Qt, Signal
+from PySide6.QtCore import QObject, QRunnable, QSize, QThreadPool, QUrl, Qt, Signal
 from PySide6.QtGui import QColor, QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -49,6 +49,7 @@ from .local_runtime import (
     required_ollama_version_for,
 )
 from .ollama_client import MODEL, LocalError
+from .platform_support import device_label, ollama_download_url, ollama_executable_filter
 
 
 class _Signals(QObject):
@@ -69,6 +70,20 @@ class _Task(QRunnable):
             self.signals.done.emit(None, error)
         else:
             self.signals.done.emit(result, None)
+
+
+class _WrappingLabel(QLabel):
+    """Word-wrapped label whose minimum height follows its wrapped text at the current width.
+
+    Plain wrapped QLabels report a one-line minimum, so a long status message (wider macOS
+    fonts) could push the fixed button rows below the dialog edge instead of growing.
+    """
+
+    def minimumSizeHint(self) -> QSize:
+        hint = super().minimumSizeHint()
+        width = self.width() if self.width() > 0 else hint.width()
+        wrapped = self.heightForWidth(width) if self.wordWrap() else -1
+        return QSize(hint.width(), max(hint.height(), wrapped))
 
 
 _TIER_LABELS_EN = {
@@ -114,13 +129,14 @@ class LocalModelsDialog(QDialog):
         self.setWindowTitle(tr("Local AI", "本地 AI"))
         screen = self.screen()
         available = screen.availableGeometry() if screen is not None else None
+        self._available_height = available.height() if available is not None else 0
         if available is not None:
             self.resize(
-                min(840, max(540, available.width() - 40)),
-                min(660, max(300, available.height() - 60)),
+                min(920, max(560, available.width() - 40)),
+                min(740, max(360, available.height() - 60)),
             )
         else:
-            self.resize(840, 660)
+            self.resize(920, 740)
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(14, 10, 14, 10)
@@ -138,7 +154,7 @@ class LocalModelsDialog(QDialog):
         layout.setSpacing(6)
 
         self.title_label = QLabel()
-        self.title_label.setStyleSheet("font-size:17px; font-weight:600;")
+        self.title_label.setObjectName("dialogTitle")
         layout.addWidget(self.title_label)
 
         self.note_label = QLabel()
@@ -210,6 +226,8 @@ class LocalModelsDialog(QDialog):
         layout.addLayout(form)
 
         self.model_table = QTableWidget(0, 5)
+        self.model_table.setAlternatingRowColors(True)
+        self.model_table.setShowGrid(False)
         self.model_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.model_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.model_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -219,6 +237,7 @@ class LocalModelsDialog(QDialog):
         self.model_table.verticalHeader().setVisible(False)
         self.model_table.verticalHeader().setDefaultSectionSize(26)
         self.model_table.setWordWrap(False)
+        self.model_table.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         self.model_table.setMinimumHeight(132)
         header = self.model_table.horizontalHeader()
         header.setMinimumSectionSize(76)
@@ -247,6 +266,23 @@ class LocalModelsDialog(QDialog):
         self.engine.setWordWrap(True)
         layout.addWidget(self.engine)
 
+        self.existing_hint_row = QWidget()
+        hint_layout = QHBoxLayout(self.existing_hint_row)
+        hint_layout.setContentsMargins(0, 2, 0, 2)
+        hint_layout.setSpacing(6)
+        self.existing_hint_label = QLabel()
+        self.existing_hint_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.existing_hint_label.setWordWrap(True)
+        self.existing_hint_label.setStyleSheet("color:#9fc6ff; font-weight:500;")
+        self.switch_existing_button = QPushButton()
+        self.switch_existing_button.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
+        self.switch_existing_button.clicked.connect(self._switch_to_existing_11434)
+        hint_layout.addWidget(self.existing_hint_label, 1)
+        hint_layout.addWidget(self.switch_existing_button)
+        self.existing_hint_row.hide()
+        self._existing_hint_version = ""
+        layout.addWidget(self.existing_hint_row)
+
         self.version_warning_label = QLabel()
         self.version_warning_label.setWordWrap(True)
         self.version_warning_label.setStyleSheet("color:#f1c58c; font-weight:600;")
@@ -254,9 +290,12 @@ class LocalModelsDialog(QDialog):
         layout.addWidget(self.version_warning_label)
 
         self.body_scroll.setWidget(body)
+        body.setAutoFillBackground(False)
+        self.body_scroll.setMinimumHeight(96)
+        self.body_scroll.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         outer.addWidget(self.body_scroll, 1)
 
-        self.status = QLabel()
+        self.status = _WrappingLabel()
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.status.setWordWrap(True)
         outer.addWidget(self.status)
@@ -264,11 +303,7 @@ class LocalModelsDialog(QDialog):
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
         self.progress.setValue(100 if self.state == "ready" else 0)
-        self.progress.setMinimumHeight(18)
-        self.progress.setStyleSheet(
-            "QProgressBar { border:1px solid #555555; border-radius:3px; text-align:center; }"
-            "QProgressBar::chunk { background:#3566a5; }"
-        )
+        self.progress.setObjectName("modelProgress")
         outer.addWidget(self.progress)
 
         self.detect = QPushButton()
@@ -282,6 +317,7 @@ class LocalModelsDialog(QDialog):
         outer.addLayout(action_row1)
 
         self.use = QPushButton()
+        self.use.setObjectName("primaryAction")
         self.cancel_button = QPushButton()
         self.stop = QPushButton()
         action_row2 = QHBoxLayout()
@@ -300,6 +336,13 @@ class LocalModelsDialog(QDialog):
         footer_row.addStretch()
         footer_row.addWidget(self.close_button)
         outer.addLayout(footer_row)
+        for button in (
+            self.detect, self.download, self.verify, self.delete_button,
+            self.use, self.cancel_button, self.stop,
+            self.install, self.choose_engine, self.close_button,
+        ):
+            button.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
+        self._footer_rows = (action_row1, action_row2, footer_row)
 
         self.browse.clicked.connect(self.choose_folder)
         self.folder.textChanged.connect(self._on_folder_edited)
@@ -317,7 +360,7 @@ class LocalModelsDialog(QDialog):
         self.stop.clicked.connect(self.stop_engine)
         self.use.clicked.connect(self.use_model)
         self.close_button.clicked.connect(self.reject)
-        self.install.clicked.connect(lambda: QDesktopServices.openUrl(QUrl("https://ollama.com/download/windows")))
+        self.install.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(ollama_download_url())))
         self.choose_engine.clicked.connect(self.select_engine)
 
         self._apply_static_texts()
@@ -334,6 +377,7 @@ class LocalModelsDialog(QDialog):
             )
         )
         self.refresh()
+        self._enforce_minimum_height()
 
     @property
     def busy(self) -> bool:
@@ -343,6 +387,7 @@ class LocalModelsDialog(QDialog):
         self._apply_static_texts()
         self._rebuild_model_entries()
         self.refresh()
+        self._enforce_minimum_height()
 
     def _configure_tab_order(self) -> None:
         ordered = (
@@ -373,7 +418,7 @@ class LocalModelsDialog(QDialog):
         self.title_label.setText(tr("Prepare a private photo coach", "准备本机照片教练"))
         self.note_label.setText(
             tr(
-                "Download once using the internet. Photo analysis runs on this PC without an API key. "
+                f"Download once using the internet. Photo analysis runs on {device_label()[0]} without an API key. "
                 "The image test checks recognition and JSON output, not photographic taste.",
                 "首次下载需要联网。照片分析在本机运行，无需 API key。图片测试验证识别与 JSON 输出能力，不代表已验证摄影审美。",
             )
@@ -410,6 +455,7 @@ class LocalModelsDialog(QDialog):
         self.install.setText(tr("Install / update Ollama…", "安装 / 更新 Ollama…"))
         self.choose_engine.setText(tr("Choose existing engine…", "选择已有引擎…"))
         self.close_button.setText(tr("Close", "关闭"))
+        self._refresh_existing_hint_text()
 
         self.service_mode.setAccessibleName(tr("Ollama service mode", "Ollama 服务模式"))
         self.port.setAccessibleName(tr("Ollama loopback port", "Ollama 本机端口"))
@@ -428,6 +474,9 @@ class LocalModelsDialog(QDialog):
         self.install.setAccessibleName(tr("Install or update Ollama", "安装或更新 Ollama"))
         self.choose_engine.setAccessibleName(tr("Choose existing Ollama executable", "选择已有 Ollama 可执行文件"))
         self.close_button.setAccessibleName(tr("Close local AI dialog", "关闭本地 AI 设置"))
+        self.switch_existing_button.setAccessibleName(
+            tr("Switch to existing Ollama service on port 11434", "切换到本机 11434 端口已有 Ollama 服务")
+        )
 
         self._update_engine_label()
         self._update_hardware_banner()
@@ -477,15 +526,19 @@ class LocalModelsDialog(QDialog):
         parts_zh = []
         if hw.vram_bytes > 0:
             gpu_tag = f" ({hw.gpu_name})" if hw.gpu_name else ""
-            parts_en.append(f"Dedicated VRAM: {hw.vram_gb:.1f} GB{gpu_tag}")
-            parts_zh.append(f"独立显存：{hw.vram_gb:.1f} GB{gpu_tag}")
+            if getattr(hw, "unified_memory", False):
+                parts_en.append(f"Unified memory GPU budget: {hw.vram_gb:.1f} GB{gpu_tag}")
+                parts_zh.append(f"统一内存 GPU 可用：{hw.vram_gb:.1f} GB{gpu_tag}")
+            else:
+                parts_en.append(f"Dedicated VRAM: {hw.vram_gb:.1f} GB{gpu_tag}")
+                parts_zh.append(f"独立显存：{hw.vram_gb:.1f} GB{gpu_tag}")
         if hw.system_ram_bytes > 0:
             parts_en.append(f"System RAM: {hw.system_ram_gb:.0f} GB")
             parts_zh.append(f"系统内存：{hw.system_ram_gb:.0f} GB")
         if hw.free_disk_bytes > 0:
             parts_en.append(f"Free disk: {hw.free_disk_gb:.1f} GB")
             parts_zh.append(f"可用磁盘：{hw.free_disk_gb:.1f} GB")
-        parts_en.append(f"Recommended for this PC: {rec_name} ({rec_id})")
+        parts_en.append(f"Recommended for {device_label()[0]}: {rec_name} ({rec_id})")
         parts_zh.append(f"本机推荐模型：{rec_name} ({rec_id})")
         self.hardware_label.setText(tr(" · ".join(parts_en), " · ".join(parts_zh)))
 
@@ -498,6 +551,7 @@ class LocalModelsDialog(QDialog):
             installed_size_bytes=approx_bytes,
         )
         is_rec = model_id == rec_id
+        unified = bool(getattr(self._hardware, "unified_memory", False))
         if fit.status == "disk_low":
             req_gb = round(fit.required_disk_bytes / 1e9)
             return (
@@ -505,6 +559,10 @@ class LocalModelsDialog(QDialog):
                 "#f08b8b",
             )
         if fit.status == "fits_vram":
+            if unified:
+                if is_rec:
+                    return (tr("★ Recommended · Fits GPU memory", "★ 本机推荐 · 统一内存充足"), "#8fd19e")
+                return (tr("Fits GPU memory", "统一内存可完整加载"), "#8fd19e")
             if is_rec:
                 return (tr("★ Recommended · Fits VRAM", "★ 本机推荐 · 显存充足"), "#8fd19e")
             return (tr("Fits in VRAM", "显存可完整加载"), "#8fd19e")
@@ -512,7 +570,7 @@ class LocalModelsDialog(QDialog):
             if is_rec:
                 return (tr("★ Recommended · RAM/CPU split", "★ 本机推荐 · 内存/CPU 混跑"), "#f1c58c")
             return (tr("CPU/RAM offload (slower)", "需借用系统内存（较慢）"), "#f1c58c")
-        return (tr("Heavy for this PC", "超出本机建议配置"), "#f08b8b")
+        return (tr(f"Heavy for {device_label()[0]}", "超出本机建议配置"), "#f08b8b")
 
     def _effective_rows(self) -> list[DiscoveredModelRow]:
         rows: list[DiscoveredModelRow] = []
@@ -622,6 +680,7 @@ class LocalModelsDialog(QDialog):
                 )
                 for col, text_val in enumerate(cells):
                     item = QTableWidgetItem(text_val)
+                    item.setToolTip(text_val)
                     item.setData(Qt.ItemDataRole.UserRole, row.id)
                     if col == 3:
                         item.setForeground(QColor(fit_color))
@@ -647,21 +706,62 @@ class LocalModelsDialog(QDialog):
         self._sync_table_column_stretch()
 
     def _sync_table_column_stretch(self) -> None:
+        """Keep the capability column fully visible; the long model-name column elides instead.
+
+        Content widths are measured first. If everything fits (including a small padding
+        margin for wider macOS Fusion header/cell metrics), column 4 stretches. Otherwise
+        column 4 keeps its full untruncated width and column 0 elides in the middle so
+        labels such as "Agent v2 tools" never clip.
+        """
         header = self.model_table.horizontalHeader()
         header.setStretchLastSection(False)
-        header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        for col in range(5):
+            header.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
         self.model_table.resizeColumnsToContents()
-        total_w = sum(header.sectionSize(c) for c in range(5))
+        widths = [header.sectionSize(c) for c in range(5)]
+        col4_min = max(widths[4], self.model_table.sizeHintForColumn(4)) + 24
         vp_w = self.model_table.viewport().width()
-        if vp_w > 0 and total_w <= vp_w:
+        if vp_w <= 0:
+            header.setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)
+            header.resizeSection(4, col4_min)
+            return
+        if sum(widths[:4]) + col4_min <= vp_w:
             header.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+            return
+        others = sum(widths[1:4]) + col4_min
+        model_min = max(header.minimumSectionSize(), 130)
+        model_w = max(model_min, vp_w - others)
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
+        header.resizeSection(0, min(widths[0], model_w))
+        header.setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)
+        header.resizeSection(4, col4_min)
+
+    def _enforce_minimum_height(self) -> None:
+        """Reserve room for the status line, progress bar, and all three button rows."""
+        outer = self.layout()
+        if outer is None:
+            return
+        margins = outer.contentsMargins()
+        spacing = max(0, outer.spacing())
+        needed = margins.top() + margins.bottom() + self.body_scroll.minimumHeight()
+        needed += self.status.minimumSizeHint().height() + self.progress.sizeHint().height() + spacing * 2
+        for row in getattr(self, "_footer_rows", ()):
+            needed += row.sizeHint().height() + spacing
+        if self._available_height > 0:
+            needed = min(needed, max(300, self._available_height - 20))
+        if self.minimumHeight() != needed:
+            self.setMinimumHeight(needed)
+        if self.height() < needed:
+            self.resize(self.width(), needed)
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
+        self._enforce_minimum_height()
         self._sync_table_column_stretch()
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
+        self.status.updateGeometry()
         self._sync_table_column_stretch()
 
     def _update_selected_model_notes(self, row: DiscoveredModelRow | None) -> None:
@@ -734,6 +834,44 @@ class LocalModelsDialog(QDialog):
             return
         callback()
 
+    def _refresh_existing_hint_text(self) -> None:
+        ver_tag = f" v{self._existing_hint_version}" if self._existing_hint_version else ""
+        self.existing_hint_label.setText(
+            tr(
+                f"Existing Ollama{ver_tag} detected on 127.0.0.1:{EXISTING_DEFAULT_PORT}. "
+                "Switch to Existing mode to avoid port conflicts.",
+                f"检测到本机 127.0.0.1:{EXISTING_DEFAULT_PORT} 已运行 Ollama{ver_tag}。"
+                "可一键切换到“已有服务”模式以避免端口冲突。",
+            )
+        )
+        self.switch_existing_button.setText(
+            tr(f"Use Existing ({EXISTING_DEFAULT_PORT})", f"切换到已有服务 ({EXISTING_DEFAULT_PORT})")
+        )
+
+    def show_existing_ollama_hint(self, version: str = "") -> None:
+        self._existing_hint_version = version.strip()[:40]
+        self._refresh_existing_hint_text()
+        self.existing_hint_row.show()
+        self._sync_table_column_stretch()
+
+    def _switch_to_existing_11434(self) -> None:
+        self.existing_hint_row.hide()
+        self.port.blockSignals(True)
+        self.port.setValue(EXISTING_DEFAULT_PORT)
+        self.port.blockSignals(False)
+        idx = self.service_mode.findData("existing")
+        if idx >= 0:
+            if self.service_mode.currentIndex() != idx:
+                self.service_mode.setCurrentIndex(idx)
+            else:
+                self._on_service_mode_changed(idx)
+        self.status.setText(
+            tr(
+                f"Switched to Existing Ollama (127.0.0.1:{EXISTING_DEFAULT_PORT}). Click Detect / start to connect.",
+                f"已切换到本机已有 Ollama 服务 (127.0.0.1:{EXISTING_DEFAULT_PORT})，请点击“检测 / 启动”连接。",
+            )
+        )
+
     def _on_service_mode_changed(self, _index: int = 0) -> None:
         mode = self.service_mode.currentData()
         if mode not in ("managed", "existing") or mode == self.config.service_mode:
@@ -742,6 +880,8 @@ class LocalModelsDialog(QDialog):
         def apply_mode():
             if self.runtime.process is not None and mode == "existing":
                 self.runtime.stop()
+            if mode == "existing":
+                self.existing_hint_row.hide()
             new_port = self.port.value()
             if mode == "existing" and new_port == DEFAULT_PORT:
                 new_port = EXISTING_DEFAULT_PORT
@@ -856,7 +996,7 @@ class LocalModelsDialog(QDialog):
 
     def select_engine(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
-            self, tr("Choose Ollama", "选择 Ollama"), "", "Ollama (ollama.exe);;All files (*)"
+            self, tr("Choose Ollama", "选择 Ollama"), "", ollama_executable_filter()
         )
         if path:
             self.runtime.stop()
@@ -1044,6 +1184,12 @@ class LocalModelsDialog(QDialog):
                 if cancelled
                 else detail
             )
+            if (
+                not cancelled
+                and self.config.service_mode == "managed"
+                and "Existing local Ollama service" in detail
+            ):
+                self.show_existing_ollama_hint()
         else:
             discovery: LocalDiscoveryResult | None = None
             if isinstance(result, tuple) and len(result) == 3:

@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import copy
 from dataclasses import dataclass, field, replace
+import math
 import re
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
+import unicodedata
 
 import numpy as np
 
@@ -35,11 +37,14 @@ from .coach_mask_grounding import (
 
 METRICS = ("mean_luminance", "display_ceiling_fraction", "display_floor_fraction", "visual")
 MAX_TRIAL_CANDIDATES = 8
+NEAR_DUPLICATE_DISTANCE = 0.08
 _BACKTRACK_SCORE_MARGIN = 2.0
 _HARD_BLOCK_REASONS = frozenset({
     "policy",
     "render_error",
     "no_visible_change",
+    "selected_region_direction",
+    "selected_region_foreground_direction",
     "detail_requires_100pct",
     "ca_requires_100pct",
     "curve_non_monotonic",
@@ -160,7 +165,89 @@ def _aligned(before, after):
             before.lens_corrections.distortion == after.lens_corrections.distortion)
 
 
-def action_policy(plan: AgentPlan, actions, goal="", question="") -> str:
+# Match complete instructions about named global controls, never free-form
+# mentions of an effect (e.g. "avoid overexposure") or a model's own objective.
+_GLOBAL_CONTROLS = {
+    "exposure_ev": ("exposure", "曝光"), "contrast": ("contrast", "对比度"),
+    "highlights": ("highlights", "高光"), "shadows": ("shadows", "阴影"),
+    "whites": ("whites", "白色"), "blacks": ("blacks", "黑色"),
+    "saturation": ("saturation", "饱和度"), "vibrance": ("vibrance", "自然饱和度"),
+    "raw_options": ("white balance", "白平衡"),
+}
+_CONTROL_KEYS = {label: key for key, labels in _GLOBAL_CONTROLS.items() for label in labels}
+_CONTROL_KEYS.update({"exposure_ev": "exposure_ev", "曝光量": "exposure_ev", "wb": "raw_options"})
+_CONTROL_TERM = re.compile(
+    r"(?:the )?(?:global |全局|整体)?\s*(" + "|".join(sorted(_CONTROL_KEYS, key=len, reverse=True)) + r")"
+    r"(?: slider|滑杆)?"
+)
+_CONTROL_JOIN = re.compile(r"\s*(?:\band\b|\bor\b|、|和|以及|或(?:者)?|及)\s*")
+_NEGATIVE = r"(?:(?:do not|don't|never) |(?:不要|别|禁止|不许|勿)\s*)"
+_LIMIT_CLAUSES = (
+    (0, re.compile(_NEGATIVE + r"(?:change |touch |adjust |edit |alter |modify |改动|更改|修改|改变|调整|调节|改|调|动|碰)(.+)")),
+    (0, re.compile(r"(?:keep |leave |保持)(.+?)(?: unchanged| untouched| fixed| alone| as is| the same|不变)")),
+    (0, re.compile(r"(?:lock |锁定)(.+)")),
+    (0, re.compile(r"(.+?)(?:都)?(?:保持不变|不变|(?:不要|别)(?:改动|调整|动|改))")),
+    (1, re.compile(_NEGATIVE + r"(?:increase |raise |lift |boost |brighten |提高|提升|提亮|增加|调高|抬高|加)(.+)")),
+    (-1, re.compile(_NEGATIVE + r"(?:decrease |lower |reduce |darken |降低|减少|调低|压暗|压低|减)(.+)")),
+)
+_LIMIT_VERBS = {0: ("change", "改变"), 1: ("increase", "调高"), -1: ("lower", "调低")}
+
+
+def _named_controls(names: str) -> list[str]:
+    # Consume whole names before separators: 饱和度 itself contains 和.
+    controls = []
+    pos = 0
+    while term := _CONTROL_TERM.match(names, pos):
+        controls.append(_CONTROL_KEYS[term[1]])
+        if term.end() == len(names):
+            return controls
+        join = _CONTROL_JOIN.match(names, term.end())
+        if not join:
+            break
+        pos = join.end()
+    return []  # A qualifier such as "too much" is not a lock.
+
+
+def _edit_limits(text: str):
+    text = unicodedata.normalize("NFKC", text).casefold().replace("’", "'")
+    for clause in re.split(r"[,;:.!?。\n]|\bbut\b|但是|但|然后", text):
+        clause = re.sub(r"^(?:please |请你|请)", "", " ".join(clause.split())).strip()
+        for direction, pattern in _LIMIT_CLAUSES:
+            match = pattern.fullmatch(clause)
+            if not match:
+                continue
+            # "调高光" locks highlights, whereas "调高曝光" only bars an
+            # increase. Accept a verb only once its entire target list fits.
+            keys = _named_controls(match[1].strip())
+            if not keys:
+                continue
+            for key in keys:
+                yield key, direction, not clause.isascii()
+            break
+
+
+def _edit_limit_notice(actions, baseline, goal, question) -> str:
+    # A set target can be negative yet still raise the control. Compare the
+    # resolved transaction with the exact request snapshot, including no-ops.
+    targets = {name: value for action in actions
+               for name, value in (action.changes or ((action.parameter, action.new_value),))}
+    for text in (goal, question):
+        for key, direction, zh in _edit_limits(text):
+            if key not in targets or (direction and key == "raw_options"):
+                continue
+            if baseline is not None:
+                current = getattr(baseline, key)
+                if targets[key] == current or (direction and (targets[key] - current) * direction <= 0):
+                    continue
+            en_name, zh_name = _GLOBAL_CONTROLS[key]
+            verb, zh_verb = _LIMIT_VERBS[direction]
+            if zh:
+                return f"你要求不要{zh_verb}{zh_name}，已拦截整组建议。"
+            return f"Proposal blocked. You asked not to {verb} {en_name}."
+    return ""
+
+
+def action_policy(plan: AgentPlan, actions, goal="", question="", *, baseline=None) -> str:
     if not actions:
         return ""
     if plan.decision != "recommend":
@@ -169,7 +256,7 @@ def action_policy(plan: AgentPlan, actions, goal="", question="") -> str:
         return "Evidence is uncertain. Inspect the photo or clarify the goal before proposing an edit."
     if not (goal.strip() or question.strip()) and all(f.category == "preference" for f in plan.findings):
         return "Choose an editing goal before applying a preference-only recommendation."
-    return ""
+    return _edit_limit_notice(actions, baseline, goal, question)
 
 
 @dataclass(frozen=True)
@@ -217,6 +304,35 @@ class TrialScore:
 
 
 @dataclass(frozen=True)
+class SelectedRegionForegroundConflict:
+    """Typed conflict record when a selected ROI brightens overall while its dark foreground darkens."""
+    box_before: float
+    box_after: float
+    box_delta: float
+    fg_before: float
+    fg_after: float
+    fg_delta: float
+    fg_fraction: float
+    p50: float
+    p85: float
+    fg_split: float
+
+    def to_dict(self) -> dict[str, float]:
+        return {
+            "box_before": round(float(self.box_before), 7),
+            "box_after": round(float(self.box_after), 7),
+            "box_delta": round(float(self.box_delta), 7),
+            "fg_before": round(float(self.fg_before), 7),
+            "fg_after": round(float(self.fg_after), 7),
+            "fg_delta": round(float(self.fg_delta), 7),
+            "fg_fraction": round(float(self.fg_fraction), 6),
+            "p50": round(float(self.p50), 7),
+            "p85": round(float(self.p85), 7),
+            "fg_split": round(float(self.fg_split), 7),
+        }
+
+
+@dataclass(frozen=True)
 class AgentReport:
     status: str
     can_apply: bool = False
@@ -226,6 +342,14 @@ class AgentReport:
     current_preview: np.ndarray | None = field(default=None, repr=False, compare=False)
     trial_preview: np.ndarray | None = field(default=None, repr=False, compare=False)
     score: TrialScore | None = None
+    # Keep the original verification scope for local subset checks, without
+    # retaining an entire CoachRequest and its two additional image buffers.
+    roi: tuple[float, float, float, float] | None = None
+    source_size: tuple[int, int] | None = None
+    detail_inspected: bool = False
+    corner_inspected: bool = False
+    warnings: tuple[str, ...] = ()
+    foreground_conflict: SelectedRegionForegroundConflict | None = None
 
     def lines(self, zh=False):
         status = {"review": ("Trial rendered · Review before applying", "试调已生成 · 应用前请比较"),
@@ -623,15 +747,351 @@ class TrialCandidate:
         }
 
 
+def candidate_rank_key(candidate: TrialCandidate) -> tuple[int, float, int, float, int, int]:
+    """Deterministic multi-factor ranking key (higher is better) for sandbox trial candidates."""
+    sc = candidate.score
+    total_penalties = round(
+        float(sc.clipping_penalty)
+        + float(sc.halo_penalty)
+        + float(sc.curve_penalty)
+        + float(sc.color_balance_penalty),
+        2,
+    )
+    observed_checks = sum(1 for c in candidate.report.checks if c.verdict == "observed")
+    return (
+        1 if candidate.can_apply else 0,
+        round(float(sc.total), 2),
+        -int(sc.warnings_count),
+        -total_penalties,
+        observed_checks,
+        int(candidate.trial_index),
+    )
+
+
+_SCALAR_DISTANCE_SPECS: dict[str, tuple[float, float]] = {
+    "exposure_ev": (0.0, 2.0),
+    "contrast": (0.0, 1.0),
+    "highlights": (0.0, 1.0),
+    "shadows": (0.0, 1.0),
+    "whites": (0.0, 1.0),
+    "blacks": (0.0, 1.0),
+    "vibrance": (0.0, 1.0),
+    "saturation": (1.0, 0.5),
+}
+_CURVE_SAMPLE_XS = (0.0, 0.25, 0.5, 0.75, 1.0)
+_DEFAULT_CURVE = ((0.0, 0.0), (1.0, 1.0))
+
+
+def _extract_action_targets(candidate: TrialCandidate) -> dict[str, Any] | None:
+    actions = getattr(candidate, "actions", ()) or ()
+    if not actions:
+        return None
+    targets: dict[str, Any] = {}
+    for act in actions:
+        changes = getattr(act, "changes", None)
+        if changes:
+            for key, val in changes:
+                targets[str(key)] = val
+        else:
+            param = getattr(act, "parameter", None)
+            if param:
+                targets[str(param)] = getattr(act, "new_value", None)
+    return targets or None
+
+
+def _eval_curve_points(curve: Any) -> tuple[float, ...]:
+    pts = getattr(curve, "points", curve) if curve is not None else _DEFAULT_CURVE
+    if not isinstance(pts, (list, tuple)) or len(pts) < 2:
+        return _CURVE_SAMPLE_XS
+    pairs: list[tuple[float, float]] = []
+    for pt in pts:
+        if isinstance(pt, (list, tuple)) and len(pt) == 2:
+            x, y = _finite_float(pt[0]), _finite_float(pt[1])
+            if x is not None and y is not None:
+                pairs.append((x, y))
+    if len(pairs) < 2:
+        return _CURVE_SAMPLE_XS
+    pairs.sort(key=lambda p: p[0])
+    out: list[float] = []
+    for sx in _CURVE_SAMPLE_XS:
+        if sx <= pairs[0][0]:
+            out.append(pairs[0][1])
+        elif sx >= pairs[-1][0]:
+            out.append(pairs[-1][1])
+        else:
+            for (x0, y0), (x1, y1) in zip(pairs, pairs[1:]):
+                if x0 <= sx <= x1:
+                    if x1 == x0:
+                        out.append(y1)
+                    else:
+                        t = (sx - x0) / (x1 - x0)
+                        out.append(y0 + t * (y1 - y0))
+                    break
+    return tuple(out)
+
+
+def _circular_hue_diff(h1: float, h2: float) -> float:
+    d = abs(h1 - h2) % 360.0
+    return min(d, 360.0 - d)
+
+
+def _mask_sort_key(mask: Any) -> tuple:
+    kind = type(mask).__name__
+    start = tuple(float(v) for v in (getattr(mask, "start", (0.0, 0.0)) or (0.0, 0.0)))
+    end = tuple(float(v) for v in (getattr(mask, "end", (0.0, 0.0)) or (0.0, 0.0)))
+    return (
+        kind,
+        bool(getattr(mask, "inverted", False)),
+        bool(getattr(mask, "enabled", True)),
+        start,
+        end,
+        float(getattr(mask, "exposure_ev", 0.0) or 0.0),
+        float(getattr(mask, "highlights", 0.0) or 0.0),
+        float(getattr(mask, "shadows", 0.0) or 0.0),
+        float(getattr(mask, "warmth", 0.0) or 0.0),
+        float(getattr(mask, "feather", 0.0) or 0.0),
+        float(getattr(mask, "luma_min", 0.0) or 0.0),
+        float(getattr(mask, "luma_max", 1.0) or 1.0),
+        float(getattr(mask, "angle", 0.0) or 0.0),
+        float(getattr(mask, "luma_feather", 0.15) if getattr(mask, "luma_feather", None) is not None else 0.15),
+        bool(getattr(mask, "edge_aware", False)),
+    )
+
+
+def candidate_edit_distance(first: TrialCandidate, second: TrialCandidate) -> float | None:
+    """Compute a normalized, deterministic edit distance between two candidates' resolved targets.
+
+    Returns ``None`` when either candidate has no resolved actions (e.g., synthetic tests).
+    """
+    t1 = _extract_action_targets(first)
+    t2 = _extract_action_targets(second)
+    if t1 is None or t2 is None:
+        return None
+    deltas: list[float] = []
+    keys = set(t1) | set(t2)
+    for key in keys:
+        v1 = t1.get(key)
+        v2 = t2.get(key)
+        if key in _SCALAR_DISTANCE_SPECS:
+            default, scale = _SCALAR_DISTANCE_SPECS[key]
+            f1 = _finite_float(v1)
+            f2 = _finite_float(v2)
+            a = default if f1 is None else f1
+            b = default if f2 is None else f2
+            deltas.append(abs(a - b) / scale)
+        elif key == "rgb_curve":
+            y1 = _eval_curve_points(v1)
+            y2 = _eval_curve_points(v2)
+            deltas.append((sum(abs(a - b) for a, b in zip(y1, y2)) / len(_CURVE_SAMPLE_XS)) / 0.25)
+        elif key == "color_mixer":
+            b1 = getattr(v1, "bands", None) if v1 is not None else None
+            b2 = getattr(v2, "bands", None) if v2 is not None else None
+            default_band = (0.0, 0.0, 0.0)
+            n = max(len(b1 or ()), len(b2 or ()), 8)
+            sq = 0.0
+            for i in range(n):
+                c1 = b1[i] if (b1 is not None and i < len(b1)) else default_band
+                c2 = b2[i] if (b2 is not None and i < len(b2)) else default_band
+                dh = _circular_hue_diff(float(c1[0]), float(c2[0])) / 30.0
+                ds = abs(float(c1[1]) - float(c2[1])) / 0.5
+                dl = abs(float(c1[2]) - float(c2[2])) / 0.5
+                sq += dh * dh + ds * ds + dl * dl
+            deltas.append(math.sqrt(sq / max(1, n)))
+        elif key == "color_grading":
+            for wheel in ("shadows", "midtones", "highlights"):
+                w1 = getattr(v1, wheel, None) if v1 is not None else None
+                w2 = getattr(v2, wheel, None) if v2 is not None else None
+                h1, s1, l1 = (
+                    (float(getattr(w1, "hue", 0.0)), float(getattr(w1, "saturation", 0.0)), float(getattr(w1, "luminance", 0.0)))
+                    if w1 is not None else (0.0, 0.0, 0.0)
+                )
+                h2, s2, l2 = (
+                    (float(getattr(w2, "hue", 0.0)), float(getattr(w2, "saturation", 0.0)), float(getattr(w2, "luminance", 0.0)))
+                    if w2 is not None else (0.0, 0.0, 0.0)
+                )
+                max_s = max(s1, s2, 0.0)
+                deltas.append((_circular_hue_diff(h1, h2) * max_s) / 60.0)
+                deltas.append(abs(s1 - s2) / 0.5)
+                deltas.append(abs(l1 - l2) / 0.5)
+            bl1 = float(getattr(v1, "blend", 0.5)) if v1 is not None else 0.5
+            bl2 = float(getattr(v2, "blend", 0.5)) if v2 is not None else 0.5
+            ba1 = float(getattr(v1, "balance", 0.0)) if v1 is not None else 0.0
+            ba2 = float(getattr(v2, "balance", 0.0)) if v2 is not None else 0.0
+            deltas.append(abs(bl1 - bl2))
+            deltas.append(abs(ba1 - ba2))
+        elif key == "local_gradients":
+            m1 = sorted(tuple(v1 or ()), key=_mask_sort_key)
+            m2 = sorted(tuple(v2 or ()), key=_mask_sort_key)
+            if len(m1) != len(m2):
+                deltas.append(0.45 * abs(len(m1) - len(m2)))
+            for a, b in zip(m1, m2):
+                if type(a).__name__ != type(b).__name__ or bool(getattr(a, "inverted", False)) != bool(getattr(b, "inverted", False)):
+                    deltas.append(0.35)
+                if bool(getattr(a, "enabled", True)) != bool(getattr(b, "enabled", True)):
+                    deltas.append(0.35)
+                sa, sb = getattr(a, "start", (0.0, 0.0)), getattr(b, "start", (0.0, 0.0))
+                ea, eb = getattr(a, "end", (0.0, 0.0)), getattr(b, "end", (0.0, 0.0))
+                deltas.append(math.hypot(float(sa[0]) - float(sb[0]), float(sa[1]) - float(sb[1])))
+                deltas.append(math.hypot(float(ea[0]) - float(eb[0]), float(ea[1]) - float(eb[1])))
+                deltas.append(abs(float(getattr(a, "exposure_ev", 0.0)) - float(getattr(b, "exposure_ev", 0.0))) / 1.5)
+                for attr, sc in (("highlights", 1.0), ("shadows", 1.0), ("warmth", 1.0), ("feather", 2.0), ("luma_min", 1.0), ("luma_max", 1.0)):
+                    deltas.append(abs(float(getattr(a, attr, 0.0)) - float(getattr(b, attr, 0.0))) / sc)
+                deltas.append(abs(float(getattr(a, "angle", 0.0) or 0.0) - float(getattr(b, "angle", 0.0) or 0.0)) / 90.0)
+                lfa = float(getattr(a, "luma_feather", 0.15) if getattr(a, "luma_feather", None) is not None else 0.15)
+                lfb = float(getattr(b, "luma_feather", 0.15) if getattr(b, "luma_feather", None) is not None else 0.15)
+                deltas.append(abs(lfa - lfb))
+                if bool(getattr(a, "edge_aware", False)) != bool(getattr(b, "edge_aware", False)):
+                    deltas.append(0.30)
+                if hasattr(a, "strokes") or hasattr(b, "strokes"):
+                    if getattr(a, "strokes", ()) != getattr(b, "strokes", ()):
+                        deltas.append(0.35)
+        elif key == "raw_options":
+            mode1 = getattr(v1, "wb_mode", "camera") if v1 is not None else "camera"
+            mode2 = getattr(v2, "wb_mode", "camera") if v2 is not None else "camera"
+            if mode1 != mode2:
+                deltas.append(0.35)
+            g1 = getattr(v1, "wb_gains", (1.0, 1.0, 1.0)) if v1 is not None else (1.0, 1.0, 1.0)
+            g2 = getattr(v2, "wb_gains", (1.0, 1.0, 1.0)) if v2 is not None else (1.0, 1.0, 1.0)
+            deltas.append(sum(abs(float(a) - float(b)) for a, b in zip(g1, g2)) / 0.4)
+        elif key == "lens_corrections":
+            for attr, sc in (("distortion", 50.0), ("vignetting_ev", 2.0), ("ca_red", 5.0), ("ca_blue", 5.0)):
+                a = float(getattr(v1, attr, 0.0)) if v1 is not None else 0.0
+                b = float(getattr(v2, attr, 0.0)) if v2 is not None else 0.0
+                deltas.append(abs(a - b) / sc)
+        elif key == "detail":
+            for attr, sc in (("sharpening", 100.0), ("luminance_nr", 100.0), ("chroma_nr", 100.0)):
+                a = float(getattr(v1, attr, 0.0)) if v1 is not None else 0.0
+                b = float(getattr(v2, attr, 0.0)) if v2 is not None else 0.0
+                deltas.append(abs(a - b) / sc)
+        elif key == "composition":
+            ang1 = float(getattr(v1, "angle", 0.0)) if v1 is not None else 0.0
+            ang2 = float(getattr(v2, "angle", 0.0)) if v2 is not None else 0.0
+            deltas.append(abs(ang1 - ang2) / 15.0)
+            c1 = getattr(v1, "crop", (0.0, 0.0, 1.0, 1.0)) if v1 is not None else (0.0, 0.0, 1.0, 1.0)
+            c2 = getattr(v2, "crop", (0.0, 0.0, 1.0, 1.0)) if v2 is not None else (0.0, 0.0, 1.0, 1.0)
+            deltas.append(sum(abs(float(a) - float(b)) for a, b in zip(c1, c2)))
+        elif key in ("base_rendering", "spots"):
+            if v1 != v2:
+                deltas.append(0.35)
+        else:
+            if v1 != v2:
+                deltas.append(0.35)
+    if not deltas:
+        return 0.0
+    return round(min(10.0, math.hypot(*deltas)), 4)
+
+
+def find_near_duplicate(
+    candidate: TrialCandidate,
+    pool: Sequence[TrialCandidate],
+    *,
+    threshold: float = NEAR_DUPLICATE_DISTANCE,
+) -> tuple[int | None, float | None]:
+    """Return ``(closest_trial_index, min_distance)`` if a pool candidate is within ``threshold``."""
+    best_match: tuple[float, tuple[int, float, int, float, int, int], int] | None = None
+    min_dist: float | None = None
+    for other in pool:
+        if other.trial_index == candidate.trial_index:
+            continue
+        dist = candidate_edit_distance(candidate, other)
+        if dist is None:
+            continue
+        if min_dist is None or dist < min_dist:
+            min_dist = dist
+        rank_other = candidate_rank_key(other)
+        if best_match is None or dist < best_match[0] or (dist == best_match[0] and rank_other > best_match[1]):
+            best_match = (dist, rank_other, int(other.trial_index))
+    if best_match is not None and best_match[0] < threshold:
+        return best_match[2], best_match[0]
+    return None, min_dist
+
+
+def rank_diverse_candidates(
+    candidates: Sequence[TrialCandidate],
+    *,
+    limit: int | None = None,
+    min_distance: float = NEAR_DUPLICATE_DISTANCE,
+) -> tuple[TrialCandidate, ...]:
+    """Order candidates with valid best first, promoting distinct alternatives ahead of near-duplicates."""
+    valid = sorted((c for c in candidates if c.can_apply), key=candidate_rank_key, reverse=True)
+    blocked = sorted((c for c in candidates if not c.can_apply), key=candidate_rank_key, reverse=True)
+    promoted: list[TrialCandidate] = []
+    deferred: list[TrialCandidate] = []
+    for cand in valid:
+        if not promoted:
+            promoted.append(cand)
+            continue
+        is_distinct = True
+        for kept in promoted:
+            dist = candidate_edit_distance(cand, kept)
+            if dist is not None and dist < min_distance:
+                is_distinct = False
+                break
+        if is_distinct:
+            promoted.append(cand)
+        else:
+            deferred.append(cand)
+    ordered = (*promoted, *deferred, *blocked)
+    return ordered[:limit] if limit is not None else ordered
+
+
+def select_diversity_eviction_index(
+    candidates: Sequence[TrialCandidate],
+    *,
+    protected_trial_indices: set[int] | frozenset[int] = frozenset(),
+    protected_report_ids: set[int] | frozenset[int] = frozenset(),
+    min_distance: float = NEAR_DUPLICATE_DISTANCE,
+) -> int | None:
+    """Choose which unprotected candidate to evict: blocked first, then redundant near-duplicates, then lowest valid."""
+    victims: list[tuple[int, int, tuple[int, float, int, float, int, int], int]] = []
+    for idx, cand in enumerate(candidates):
+        if cand.trial_index in protected_trial_indices or id(cand.report) in protected_report_ids:
+            continue
+        redundant = False
+        if cand.can_apply:
+            c_rank = candidate_rank_key(cand)
+            higher = [
+                other for other in candidates
+                if other.trial_index != cand.trial_index and other.can_apply and candidate_rank_key(other) > c_rank
+            ]
+            dup_of, _ = find_near_duplicate(cand, higher, threshold=min_distance)
+            redundant = dup_of is not None
+        victims.append((
+            1 if cand.can_apply else 0,
+            0 if redundant else 1,
+            candidate_rank_key(cand),
+            idx,
+        ))
+    if not victims:
+        return None
+    victims.sort()
+    return victims[0][3]
+
+
 def compare_trial_candidates(
     current: TrialCandidate,
     previous: TrialCandidate | None,
     best: TrialCandidate | None,
+    *,
+    earlier_candidates: Sequence[TrialCandidate] = (),
 ) -> dict[str, Any]:
     """Emit structured comparative reflexion between Trial #k, Trial #k-1, and the best valid trial."""
+    edit_distance = candidate_edit_distance(current, previous) if previous is not None else None
+    dup_pool = (
+        [c for c in earlier_candidates if c.can_apply]
+        if earlier_candidates
+        else [c for c in (previous, best) if c is not None and c.can_apply]
+    )
+    near_dup_of, _ = find_near_duplicate(current, dup_pool) if current.can_apply else (None, None)
     if previous is None:
         is_best = best is not None and best.trial_index == current.trial_index
         should_backtrack = bool(best is not None and best.can_apply and not current.can_apply)
+        summary = (
+            f"Trial #{current.trial_index} initial score {current.score.total:.1f}/100 "
+            f"({'valid' if current.can_apply else 'blocked'})."
+        )
+        if current.can_apply and near_dup_of is not None:
+            summary += f" Nearly identical to Trial #{near_dup_of}."
         return {
             "comparison_label": f"Trial #{current.trial_index} (initial)",
             "current_trial_index": int(current.trial_index),
@@ -642,15 +1102,14 @@ def compare_trial_candidates(
             "clipping_penalty_delta": None,
             "halo_penalty_delta": None,
             "checks_passed_delta": None,
+            "edit_distance_from_previous": edit_distance,
+            "near_duplicate_of": near_dup_of,
             "trend": "initial",
             "best_trial_index": int(best.trial_index) if best is not None else None,
             "best_score": float(best.score.total) if best is not None else None,
             "is_best": bool(is_best),
             "should_backtrack": should_backtrack,
-            "summary": (
-                f"Trial #{current.trial_index} initial score {current.score.total:.1f}/100 "
-                f"({'valid' if current.can_apply else 'blocked'})."
-            ),
+            "summary": summary,
         }
 
     score_delta = round(current.score.total - previous.score.total, 2)
@@ -687,6 +1146,8 @@ def compare_trial_candidates(
             f"{label}: {trend} ({score_delta:+.1f} pts -> {current.score.total:.1f}/100; "
             f"clip {clip_delta:+.1f}, halo {halo_delta:+.1f})."
         )
+    if current.can_apply and near_dup_of is not None and score_delta <= 0.5:
+        summary += f" Nearly identical to Trial #{near_dup_of}."
     return {
         "comparison_label": label,
         "current_trial_index": int(current.trial_index),
@@ -697,6 +1158,8 @@ def compare_trial_candidates(
         "clipping_penalty_delta": clip_delta,
         "halo_penalty_delta": halo_delta,
         "checks_passed_delta": checks_delta,
+        "edit_distance_from_previous": edit_distance,
+        "near_duplicate_of": near_dup_of,
         "trend": trend,
         "best_trial_index": int(best.trial_index) if best is not None else None,
         "best_score": float(best.score.total) if best is not None else None,
@@ -740,35 +1203,50 @@ class TrialLedger:
     def record(self, candidate: TrialCandidate) -> dict[str, Any]:
         stored = replace(candidate, metrics_delta=copy.deepcopy(candidate.metrics_delta))
         prev = self._candidates[-1] if self._candidates else None
+        earlier = tuple(self._candidates)
         self._candidates.append(stored)
         if stored.can_apply:
-            # Ties (>=) prefer the newer valid trial so progressive full-retouch passes advance cleanly.
-            if self._best is None or stored.score.total >= self._best.score.total:
+            # Multi-factor rank breaks score ties toward fewer warnings/penalties,
+            # more observed checks, and then the newer valid trial.
+            if self._best is None or candidate_rank_key(stored) >= candidate_rank_key(self._best):
                 self._best = stored
         while len(self._candidates) > self.max_candidates:
             evict_idx = self._select_eviction_index()
             if evict_idx is None:
                 break
             self._candidates.pop(evict_idx)
-        return compare_trial_candidates(stored, prev, self._best)
+        return compare_trial_candidates(stored, prev, self._best, earlier_candidates=earlier)
 
     def _select_eviction_index(self) -> int | None:
-        latest_idx = len(self._candidates) - 1
-        best_trial_id = self._best.trial_index if self._best is not None else None
-        victims = [
-            (
-                1 if cand.can_apply else 0,
-                cand.score.total,
-                cand.trial_index,
-                idx,
-            )
-            for idx, cand in enumerate(self._candidates)
-            if idx != latest_idx and cand.trial_index != best_trial_id
-        ]
-        if not victims:
+        if not self._candidates:
             return None
-        victims.sort()
-        return victims[0][3]
+        protected = {self._candidates[-1].trial_index}
+        if self._best is not None:
+            protected.add(self._best.trial_index)
+        return select_diversity_eviction_index(self._candidates, protected_trial_indices=protected)
+
+    def ranked_candidates(self, *, limit: int | None = None) -> tuple[TrialCandidate, ...]:
+        return rank_diverse_candidates(self._candidates, limit=limit)
+
+    def diversity_summary(self) -> dict[str, Any]:
+        ranked = self.ranked_candidates()
+        valid = [c for c in ranked if c.can_apply]
+        kept: list[TrialCandidate] = []
+        near_dup_count = 0
+        for cand in valid:
+            dup_of, _ = find_near_duplicate(cand, kept)
+            if dup_of is not None:
+                near_dup_count += 1
+            else:
+                kept.append(cand)
+        return {
+            "total": len(self._candidates),
+            "valid": len(valid),
+            "distinct_valid": len(kept),
+            "near_duplicate_valid": near_dup_count,
+            "best_trial_index": int(self._best.trial_index) if self._best is not None else None,
+            "ranked_trial_indices": [int(c.trial_index) for c in ranked],
+        }
 
     def find_matching(
         self,
@@ -799,7 +1277,23 @@ class TrialLedger:
         return None
 
     def to_summary_list(self) -> list[dict[str, Any]]:
-        return [cand.summary_dict() for cand in self._candidates]
+        ranked = self.ranked_candidates()
+        rank_by_trial = {c.trial_index: pos for pos, c in enumerate(ranked, start=1)}
+        out: list[dict[str, Any]] = []
+        for cand in self._candidates:
+            item = cand.summary_dict()
+            item["rank"] = rank_by_trial[cand.trial_index]
+            if cand.can_apply:
+                c_rank = candidate_rank_key(cand)
+                higher = [
+                    other for other in self._candidates
+                    if other.trial_index != cand.trial_index and other.can_apply and candidate_rank_key(other) > c_rank
+                ]
+                dup_of, _ = find_near_duplicate(cand, higher)
+                if dup_of is not None:
+                    item["near_duplicate_of"] = int(dup_of)
+            out.append(item)
+        return out
 
 
 def build_reflexion_prompt_summary(
@@ -815,7 +1309,25 @@ def build_reflexion_prompt_summary(
     needs_repair = (not report.can_apply) or bool(metrics_delta.get("warnings")) or should_backtrack
     if should_backtrack and "regressed_vs_best" not in reasons:
         reasons.append("regressed_vs_best")
-    if not report.can_apply:
+    if "policy" in metrics_delta.get("failed_checks", ()):
+        instruction = (
+            "No trial was rendered. " + " ".join(metrics_delta.get("warnings", ())) +
+            " Respect the user's limits in a new propose_and_preview_trial or stop and ask for clarification."
+        )
+    elif "selected_region_foreground_direction" in metrics_delta.get("failed_checks", ()):
+        fc = metrics_delta.get("selected_region_foreground_conflict") or {}
+        instruction = (
+            f"The selected region brightened overall ({fc.get('box_delta', 0.0):+.4f}), "
+            f"while its dark foreground darkened ({fc.get('fg_delta', 0.0):+.4f}). "
+            "Inspect the preview for subject darkening, adjust or remove the conflicting local mask "
+            "in a new propose_and_preview_trial, or stop for manual review."
+        )
+    elif "selected_region_direction" in metrics_delta.get("failed_checks", ()):
+        instruction = (
+            "The selected region moved against the grid check. Inspect the exact box, keep the intended "
+            "direction and repair local lighting in propose_and_preview_trial or stop for review."
+        )
+    elif not report.can_apply:
         instruction = (
             "Trial checks FAILED (" + (", ".join(reasons) or "policy check failed") + "). "
             "Inspect the rendered trial image for artifacts, reduce magnitude or adjust checks/parameters, "
@@ -958,7 +1470,16 @@ def build_reflexion_prompt_summary(
                 )
     if comparison and comparison.get("summary"):
         instruction = f"{comparison['summary']} {instruction}"
+    near_dup = comparison.get("near_duplicate_of") if isinstance(comparison, dict) else None
+    if near_dup is not None and report.can_apply and not needs_repair:
+        cur_idx = comparison.get("current_trial_index")
+        instruction += (
+            f" Note: Trial #{cur_idx} is very similar to Trial #{near_dup}; "
+            "if exploring an alternative, try a genuinely distinct direction rather than minor tweaks."
+        )
     out: dict[str, Any] = {"needs_repair": needs_repair, "reasons": reasons, "instruction": instruction}
+    if near_dup is not None and report.can_apply and not needs_repair:
+        out["near_duplicate_of"] = int(near_dup)
     if report.can_apply and not metrics_delta.get("warnings") and metrics_delta.get("chromatic_ceiling_only"):
         out["clipping_grounding"] = "chromatic_ceiling_only"
     if shadow_grounding_tag is not None:

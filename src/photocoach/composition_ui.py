@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
 from .composition import Composition, canvas_size, output_size
 from .adjustments import render_photo
 from .i18n import get_language
+from .platform_support import native_shortcut_text
 from .imaging import quantize_srgb
 from .preview_view import display_image
 
@@ -501,17 +502,17 @@ class CompositionDialog(QDialog):
         title = "裁剪与拉直" if zh else "Crop and straighten"
         self.setWindowTitle(title)
         self.setAccessibleName(title)
-        self.instruction_label.setText(
+        self.instruction_label.setText(native_shortcut_text(
             "拖动角点缩放、拖动框内平移；聚焦画布后可用方向键平移、Ctrl+方向键调整大小、=/− 等比缩放（Shift 精细微调）。点击“应用”记为 1 步可撤销操作。"
             if zh
             else "Drag a corner to resize or drag inside to move. Focus the canvas to pan with Arrows, resize with Ctrl+Arrows, or scale with =/− (Shift: fine step). Apply makes one undoable edit."
-        )
+        ))
         self.canvas.setAccessibleName("裁剪与拉直画布" if zh else "Crop and straighten canvas")
-        self.canvas.setToolTip(
+        self.canvas.setToolTip(native_shortcut_text(
             "拖动角点缩放，拖动框内平移。聚焦后：方向键平移，Ctrl+方向键缩放，=/− 等比缩放（按住 Shift 精细微调），Esc 取消当前拖动。"
             if zh
             else "Drag corners to resize or drag inside to move. When focused: Arrows pan, Ctrl+Arrows resize, =/− scale uniformly (Shift for fine step), Esc cancels active drag."
-        )
+        ))
         self.aspect_label.setText("比例" if zh else "Aspect")
         self.ratio.setItemText(0, "自由" if zh else "Free")
         self.ratio.setItemText(1, "原始比例" if zh else "Original")

@@ -146,6 +146,43 @@ def test_real_raw_active_inspection_is_strictly_readonly():
     assert before_sha == after_sha
 
 
+def test_lighting_target_uses_selected_box_and_separates_explicit_subjects():
+    from dataclasses import replace
+    from photocoach.agent_runtime import agent_request_context
+
+    scene = np.full((180, 270, 3), 165, dtype=np.uint8)
+    scene[72:143, 112:159] = 30
+    state = StateStore().activate(Path("light.NEF"), "scene")
+    box = (.07, .26, .22, .79)
+    req = build_request(state, state, [], scene, scene, question="Spotlight the subject", roi=box)
+    ctx = ToolContext(request=req, state=state)
+    reg = build_default_tool_registry()
+    def light(context, **kw):
+        return reg.execute(ToolCall("l", "build_lighting_rig", dict(recipe="spotlight", **kw)), context)
+    det = reg.execute(ToolCall("d", "detect_scene_lighting_anchors", {}), ctx)
+    assert det.ok and det.payload["subject_candidates"]
+    rig = light(ctx)
+    assert rig.ok and rig.payload["subject_box"] == list(box)
+    assert rig.payload["target_source"] == "selected_region" and rig.payload["subject_id"] is None
+    assert det.payload["recommended_recipes"]["spotlight"] == rig.payload["actions"]
+    assert det.payload["selected_subject_id"] is None
+    initial = agent_request_context(req)["precomputed_lighting_anchors"]
+    assert initial["selected_subject_id"] is None and initial["target_box"] == list(box)
+    first = det.payload["subject_candidates"][0]["bbox"]
+    on_subject = replace(ctx, request=replace(req, roi=tuple(first)))
+    matched = reg.execute(ToolCall("d", "detect_scene_lighting_anchors", {}), on_subject)
+    assert matched.payload["selected_subject_id"] == 1
+    assert light(on_subject).payload["subject_box"] == first
+    assert light(ctx, subject_id=1).payload["subject_box"] == first
+    explicit = [.4, .4, .6, .7]
+    assert light(ctx, target_box=explicit).payload["subject_box"] == explicit
+    bare = replace(ctx, request=replace(req, roi=None))
+    assert light(bare).payload["subject_box"] == first
+    flat = replace(ctx, request=replace(req, current_preview=np.full_like(scene, 100)))
+    assert light(flat, subject_id=1).error == "invalid_subject"
+    assert light(flat).payload["subject_box"] == list(box)
+
+
 def test_detect_lighting_som_overlay_build_rig_and_trial_comparison():
     from photocoach.adjustments import render_edit
     from photocoach.coach_actions import analyze_scene_lighting, resolve_actions
@@ -241,6 +278,139 @@ def test_build_lighting_rig_isolates_sky_backed_silhouette():
     assert 0.16 <= key["luma_max"] <= 0.42
     assert key["warmth"] <= 0.12
     assert resolve_actions(rig.payload["actions"], state.values, (w, h))
+
+
+def test_selected_region_bimodal_spotlight_lifts_dark_subject_without_halo_or_falloff_leak():
+    """Tall/narrow selected ROI wrapping a dark subject + face midtones against bright sky lifts subject cleanly with zero halo bleed."""
+    from dataclasses import replace
+    from photocoach.adjustments import render_edit
+    from photocoach.coach_actions import resolve_actions
+    from photocoach.coach_grounding import _display_luminance, _roi_pixel_bounds
+    from photocoach.gradients import RenderGeometry
+    from photocoach.imaging import quantize_srgb
+
+    def _make_bimodal_scene(h: int, w: int, subj_box: tuple[float, float, float, float]):
+        # Linear RGB sky backdrop (~0.74 sRGB) + dark foreground body (~0.06 sRGB) + face-sized midtone (~0.32 sRGB)
+        lin = np.full((h, w, 3), np.array([0.45, 0.56, 0.72], dtype=np.float32), dtype=np.float32)
+        y_lo = int(round(h * 0.70))
+        lin[y_lo:, :] = np.array([0.08, 0.10, 0.11], dtype=np.float32)
+        x0, y0, x1, y1 = _roi_pixel_bounds((h, w, 3), subj_box)
+        sw, sh = x1 - x0, y1 - y0
+        # Narrow torso/shoulders silhouette occupying ~60% of the rectangular ROI (sky visible in upper corners)
+        tx0, tx1 = x0 + int(round(0.18 * sw)), x0 + int(round(0.82 * sw))
+        ty0 = y0 + int(round(0.28 * sh))
+        lin[ty0:y1, tx0:tx1] = np.array([0.0045, 0.0045, 0.005], dtype=np.float32)
+        # Head silhouette + small face midtone patch
+        hx0, hx1 = x0 + int(round(0.28 * sw)), x0 + int(round(0.72 * sw))
+        hy0, hy1 = y0 + int(round(0.06 * sh)), ty0
+        lin[hy0:hy1, hx0:hx1] = np.array([0.004, 0.004, 0.0045], dtype=np.float32)
+        fx0, fx1 = x0 + int(round(0.35 * sw)), x0 + int(round(0.65 * sw))
+        fy0, fy1 = y0 + int(round(0.12 * sh)), y0 + int(round(0.25 * sh))
+        lin[fy0:fy1, fx0:fx1] = np.array([0.095, 0.072, 0.058], dtype=np.float32)
+        # Extra unrelated bright contrast block for non-target control
+        return lin, (tx0, ty0, tx1, y1), (fx0, fy0, fx1, fy1)
+
+    reg = build_default_tool_registry()
+    for label, (h, w), roi in (
+        ("tall_left", (240, 320), (0.14, 0.24, 0.31, 0.78)),
+        ("tall_right_larger", (200, 300), (0.58, 0.20, 0.79, 0.80)),
+    ):
+        lin, torso_px, face_px = _make_bimodal_scene(h, w, roi)
+        state = StateStore().activate(Path(f"{label}.NEF"), f"bimodal-{label}")
+        _render = lambda vals, _lin=lin, _sz=(w, h): quantize_srgb(
+            render_edit(
+                _lin,
+                vals,
+                geometry=RenderGeometry.full(_sz, vals.composition, _sz, vals.lens_corrections.distortion),
+            )
+        )
+        before_u8 = _render(state.values)
+        req = build_request(state, state, [], before_u8, before_u8, source_size=(w, h), roi=roi,
+                            question="Spotlight the selected subject")
+        ctx = ToolContext(request=req, state=state, render_trial=_render)
+        det = reg.execute(ToolCall("d", "detect_scene_lighting_anchors", {}), ctx)
+        rig = reg.execute(ToolCall("r", "build_lighting_rig", {"recipe": "spotlight"}), ctx)
+        assert det.ok and rig.ok
+        assert rig.payload["target_source"] == "selected_region"
+        assert rig.payload["subject_box"] == list(roi)
+        assert rig.payload["sky_backed_silhouette"] is True
+        assert det.payload["recommended_recipes"]["spotlight"] == rig.payload["actions"]
+        assert len(rig.payload["actions"]) == 1
+        key = rig.payload["actions"][0]
+        assert key["edge_aware"] is True and 0.16 <= key["luma_max"] <= 0.42
+
+        wf = {
+            "version": 1,
+            "decision": "recommend",
+            "objective": "Lift dark foreground subject without sky halo.",
+            "findings": [{
+                "region": "whole",
+                "observation": "Subject sits darker than bright sky.",
+                "interpretation": "Luminance-isolated key light lifts subject.",
+                "category": "technical",
+                "confidence": "medium",
+            }],
+            "checks": list(rig.payload["suggested_workflow_checks"]),
+            "uncertainty": "Review visually.",
+        }
+        trial = reg.execute(ToolCall("t", "propose_and_preview_trial",
+                                     {"actions": rig.payload["actions"], "workflow": wf}), ctx)
+        assert trial.ok and trial.payload["can_apply"] is True
+        assert trial.payload["score"]["halo_penalty"] == 0.0
+        assert not (trial.payload.get("metrics_delta") or {}).get("warnings")
+        after_u8 = ctx.last_trial[2].trial_preview
+        lb0, lb1 = _display_luminance(before_u8), _display_luminance(after_u8)
+        rx0, ry0, rx1, ry1 = _roi_pixel_bounds(before_u8.shape, roi)
+        roi_d = float((lb1[ry0:ry1, rx0:rx1] - lb0[ry0:ry1, rx0:rx1]).mean())
+        tx0, ty0, tx1, ty1 = torso_px
+        fg_d = float((lb1[ty0:ty1, tx0:tx1] - lb0[ty0:ty1, tx0:tx1]).mean())
+        fx0, fy0, fx1, fy1 = face_px
+        face_d = float((lb1[fy0:fy1, fx0:fx1] - lb0[fy0:fy1, fx0:fx1]).mean())
+        sky_mask = lb0[ry0:ry1, rx0:rx1] > 0.20
+        assert int(sky_mask.sum()) >= 20
+        bg_d = float((lb1[ry0:ry1, rx0:rx1][sky_mask] - lb0[ry0:ry1, rx0:rx1][sky_mask]).mean())
+        assert roi_d > 0.0005, (label, roi_d)
+        assert fg_d > 0.0005, (label, fg_d)
+        assert face_d > 0.0005, (label, face_d)
+        assert abs(bg_d) <= 0.01, (label, bg_d)
+        assert resolve_actions(rig.payload["actions"], state.values, (w, h))
+
+    # Non-target uniform bright ROI keeps default 2-mask spotlight behavior (no bimodal false positive)
+    bright_lin = np.full((180, 270, 3), 0.35, dtype=np.float32)
+    bright_u8 = quantize_srgb(bright_lin)
+    bright_st = StateStore().activate(Path("bright.NEF"), "bright-id")
+    bright_req = build_request(bright_st, bright_st, [], bright_u8, bright_u8, source_size=(270, 180),
+                               roi=(0.30, 0.25, 0.70, 0.75), question="Spotlight center")
+    bright_rig = reg.execute(ToolCall("b", "build_lighting_rig", {"recipe": "spotlight"}),
+                             ToolContext(request=bright_req, state=bright_st))
+    assert bright_rig.ok and len(bright_rig.payload["actions"]) == 2
+    assert bright_rig.payload["sky_backed_silhouette"] is False
+
+    # Non-spotlight recipes, explicit overrides, and unselected auto must keep exact original shared stats
+    lin0, _, _ = _make_bimodal_scene(240, 320, (0.14, 0.24, 0.31, 0.78))
+    st0 = StateStore().activate(Path("explicit.NEF"), "exp-id")
+    u80 = quantize_srgb(render_edit(lin0, st0.values, geometry=RenderGeometry.full((320, 240), st0.values.composition, (320, 240), st0.values.lens_corrections.distortion)))
+    req0 = build_request(st0, st0, [], u80, u80, source_size=(320, 240), roi=(0.14, 0.24, 0.31, 0.78),
+                         question="Spotlight")
+    ctx0 = ToolContext(request=req0, state=st0)
+    det0 = reg.execute(ToolCall("d0", "detect_scene_lighting_anchors", {}), ctx0)
+    assert det0.payload["lighting_target"]["sky_backed_silhouette"] is False
+    assert det0.payload["lighting_target"]["subject_luma_p85"] > 0.35
+    assert "spotlight_override" in det0.payload["lighting_target"]
+    for non_sp in ("sunbeam", "rim_backlight", "mountain_beam"):
+        r_non = reg.execute(ToolCall(f"ns_{non_sp}", "build_lighting_rig", {"recipe": non_sp}), ctx0)
+        assert r_non.ok and r_non.payload["sky_backed_silhouette"] is False
+        assert r_non.payload["actions"][0]["luma_max"] == 1.0
+        assert r_non.payload["actions"][0]["luma_feather"] == 0.15
+        assert r_non.payload["actions"][0]["warmth"] == 0.24
+        if non_sp == "sunbeam":
+            assert det0.payload["recommended_recipes"]["sunbeam"] == r_non.payload["actions"]
+    r_win = reg.execute(ToolCall("ns_win", "build_lighting_rig", {"recipe": "window_light"}), ctx0)
+    assert r_win.ok and len(r_win.payload["actions"]) == 2
+    assert r_win.payload["actions"][0]["luma_max"] == 1.0
+    assert len(reg.execute(ToolCall("e", "build_lighting_rig", {"recipe": "spotlight", "target_box": [0.4, 0.3, 0.7, 0.8]}), ctx0).payload["actions"]) == 2
+    bare0 = replace(ctx0, request=replace(req0, roi=None))
+    assert len(reg.execute(ToolCall("u", "build_lighting_rig", {"recipe": "spotlight"}), bare0).payload["actions"]) == 2
 
 
 def test_render_trial_values_and_inspect_region_100pct_budget_and_isolation(monkeypatch):
@@ -1116,6 +1286,157 @@ def test_tools_expose_roi_mask_stack_and_trial_stack_grounding():
 
     blob = json.dumps({"d": diag.payload, "b": bad.payload})
     assert "SecretMask_88" not in blob and ("m" * 32) not in blob
+
+
+def test_propose_trial_blocks_severe_action_conflict_and_warns_moderate():
+    store = StateStore()
+    state = store.activate(Path("conflict-tool.ARW"), "hash-conflict-tool")
+    px = np.full((48, 64, 3), 120, dtype=np.uint8)
+    req = build_request(state, state, store.events, px, px, source_size=(64, 48))
+    reg = build_default_tool_registry()
+    render_calls = 0
+
+    def _render_trial(ev):
+        nonlocal render_calls
+        render_calls += 1
+        return px
+
+    ctx = ToolContext(request=req, state=state, render_trial=_render_trial, max_trials=4)
+    wf = {
+        "version": 1, "decision": "recommend", "objective": "Test conflict pre-render gate.",
+        "findings": [{"region": "center", "observation": "Flat midtones.", "interpretation": "Test balance.", "category": "technical", "confidence": "medium"}],
+        "checks": [{"region": "center", "metric": "visual", "direction": "visual", "expectation": "Balanced look."}],
+        "uncertainty": "Synthetic.",
+    }
+    blocked = reg.execute(ToolCall("cf_block", "propose_and_preview_trial", {
+        "actions": [
+            {"operation": "set", "parameter": "exposure_ev", "value": 0.85},
+            {"operation": "set_curve", "points": [[0.0, 0.0], [0.25, 0.16], [0.50, 0.34], [0.75, 0.58], [1.0, 1.0]]},
+            {"operation": "set", "parameter": "saturation", "value": 0.0},
+            {"operation": "set", "parameter": "vibrance", "value": 0.35},
+        ],
+        "workflow": wf,
+    }), ctx)
+    assert not blocked.ok and blocked.error == "action_conflict"
+    assert render_calls == 0 and ctx.trial_count == 0
+    assert {"exposure_curve_conflict", "monochrome_color_conflict"} <= set(blocked.payload["conflict_codes"])
+    assert blocked.payload["repair_guidance"]
+
+    warned = reg.execute(ToolCall("cf_warn", "propose_and_preview_trial", {
+        "actions": [
+            {"operation": "set_wb", "mode": "custom", "gains": [1.32, 1.0, 0.72]},
+            {"operation": "set", "parameter": "color_grading.midtones.hue", "value": 210.0},
+            {"operation": "set", "parameter": "color_grading.midtones.saturation", "value": 0.45},
+        ],
+        "workflow": wf,
+    }), ctx)
+    assert warned.ok and render_calls == 2 and ctx.trial_count == 1
+    warns = warned.payload.get("action_conflict_warnings") or []
+    assert any(w.get("code") == "wb_grading_conflict" and w.get("severity") == "warn" for w in warns)
+
+
+def test_propose_trial_reports_multiple_cancelling_mask_pairs_with_deduped_codes():
+    store = StateStore()
+    state = store.activate(Path("multi-mask-conflict.ARW"), "hash-multi-mask-conflict")
+    px = np.full((48, 64, 3), 120, dtype=np.uint8)
+    req = build_request(state, state, store.events, px, px, source_size=(64, 48))
+    reg = build_default_tool_registry()
+    render_calls = 0
+
+    def _render_trial(ev):
+        nonlocal render_calls
+        render_calls += 1
+        return px
+
+    ctx = ToolContext(request=req, state=state, render_trial=_render_trial, max_trials=4)
+    wf = {
+        "version": 1, "decision": "recommend", "objective": "Test multi-pair mask cancellation.",
+        "findings": [{"region": "center", "observation": "Flat midtones.", "interpretation": "Test balance.", "category": "technical", "confidence": "medium"}],
+        "checks": [{"region": "center", "metric": "visual", "direction": "visual", "expectation": "Balanced look."}],
+        "uncertainty": "Synthetic.",
+    }
+    res = reg.execute(ToolCall("cf_multipair", "propose_and_preview_trial", {
+        "actions": [
+            {
+                "operation": "create_mask", "kind": "linear", "name": "Lin +",
+                "start": [0.50, 0.10], "end": [0.50, 0.55], "exposure_ev": 0.60,
+                "warmth": 0.0, "highlights": 0.0, "shadows": 0.0, "inverted": False,
+                "angle": 0.0, "feather": 0.0, "luma_min": 0.0, "luma_max": 1.0,
+                "luma_feather": 0.15, "edge_aware": False,
+            },
+            {
+                "operation": "create_mask", "kind": "linear", "name": "Lin -",
+                "start": [0.50, 0.55], "end": [0.50, 0.10], "exposure_ev": -0.60,
+                "warmth": 0.0, "highlights": 0.0, "shadows": 0.0, "inverted": True,
+                "angle": 0.0, "feather": 0.0, "luma_min": 0.0, "luma_max": 1.0,
+                "luma_feather": 0.15, "edge_aware": False,
+            },
+            {
+                "operation": "create_mask", "kind": "radial", "name": "Warm +",
+                "start": [0.05, 0.15], "end": [0.40, 0.85], "exposure_ev": 0.0,
+                "warmth": 0.45, "highlights": 0.0, "shadows": 0.0, "inverted": False,
+                "angle": 0.0, "feather": 0.80, "luma_min": 0.0, "luma_max": 1.0,
+                "luma_feather": 0.15, "edge_aware": False,
+            },
+            {
+                "operation": "create_mask", "kind": "radial", "name": "Warm -",
+                "start": [0.06, 0.16], "end": [0.39, 0.84], "exposure_ev": 0.0,
+                "warmth": -0.45, "highlights": 0.0, "shadows": 0.0, "inverted": False,
+                "angle": 0.0, "feather": 0.80, "luma_min": 0.0, "luma_max": 1.0,
+                "luma_feather": 0.15, "edge_aware": False,
+            },
+        ],
+        "workflow": wf,
+    }), ctx)
+    assert not res.ok and res.error == "action_conflict"
+    assert render_calls == 0 and ctx.trial_count == 0
+    assert res.payload["conflict_codes"] == ["local_mask_self_cancel"]
+    assert len(res.payload["conflicts"]) == 2
+    conflict_blob = " ".join(c["message"] for c in res.payload["conflicts"])
+    for name in ("Lin +", "Lin -", "Warm +", "Warm -"):
+        assert name in conflict_blob
+    assert 0 < len(res.payload["repair_guidance"]) <= 420
+
+    # Mixed codes preserve first-seen order while deduplicating repeated mask conflicts.
+    mixed = reg.execute(ToolCall("cf_mixed", "propose_and_preview_trial", {
+        "actions": [
+            {"operation": "set", "parameter": "exposure_ev", "value": 0.85},
+            {"operation": "set_curve", "points": [[0.0, 0.0], [0.25, 0.16], [0.50, 0.34], [0.75, 0.58], [1.0, 1.0]]},
+            {
+                "operation": "create_mask", "kind": "linear", "name": "ML +",
+                "start": [0.50, 0.10], "end": [0.50, 0.55], "exposure_ev": 0.60,
+                "warmth": 0.0, "highlights": 0.0, "shadows": 0.0, "inverted": False,
+                "angle": 0.0, "feather": 0.0, "luma_min": 0.0, "luma_max": 1.0,
+                "luma_feather": 0.15, "edge_aware": False,
+            },
+            {
+                "operation": "create_mask", "kind": "linear", "name": "ML -",
+                "start": [0.50, 0.55], "end": [0.50, 0.10], "exposure_ev": -0.60,
+                "warmth": 0.0, "highlights": 0.0, "shadows": 0.0, "inverted": True,
+                "angle": 0.0, "feather": 0.0, "luma_min": 0.0, "luma_max": 1.0,
+                "luma_feather": 0.15, "edge_aware": False,
+            },
+            {
+                "operation": "create_mask", "kind": "radial", "name": "MW +",
+                "start": [0.05, 0.15], "end": [0.40, 0.85], "exposure_ev": 0.0,
+                "warmth": 0.45, "highlights": 0.0, "shadows": 0.0, "inverted": False,
+                "angle": 0.0, "feather": 0.80, "luma_min": 0.0, "luma_max": 1.0,
+                "luma_feather": 0.15, "edge_aware": False,
+            },
+            {
+                "operation": "create_mask", "kind": "radial", "name": "MW -",
+                "start": [0.06, 0.16], "end": [0.39, 0.84], "exposure_ev": 0.0,
+                "warmth": -0.45, "highlights": 0.0, "shadows": 0.0, "inverted": False,
+                "angle": 0.0, "feather": 0.80, "luma_min": 0.0, "luma_max": 1.0,
+                "luma_feather": 0.15, "edge_aware": False,
+            },
+        ],
+        "workflow": wf,
+    }), ctx)
+    assert not mixed.ok and mixed.error == "action_conflict"
+    assert mixed.payload["conflict_codes"] == ["exposure_curve_conflict", "local_mask_self_cancel"]
+    assert len(mixed.payload["conflicts"]) == 3
+    assert render_calls == 0 and ctx.trial_count == 0
 
 
 
