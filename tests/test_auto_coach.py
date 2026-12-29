@@ -256,6 +256,7 @@ def test_running_result_is_stale_and_only_latest_edit_can_follow(view, monkeypat
         tick(view, 20)
         assert len(requests) == 1 and not window._protected_jobs
     finally:
+        window._auto_timer.stop()
         release.set()
     finish(view)
     assert window.coach_text._feedback is None
