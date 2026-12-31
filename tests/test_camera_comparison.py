@@ -1,7 +1,10 @@
 """Tests for Phase 1: Camera As-Shot embedded JPEG comparison, isolated RAW baseline, uncropped view & Trial Compare."""
 from __future__ import annotations
 
+from contextlib import nullcontext
+import hashlib
 import io
+import os
 from pathlib import Path
 from types import SimpleNamespace
 import numpy as np
@@ -27,9 +30,11 @@ from photocoach.imaging import (
     CameraPreviewResult,
     DecodedPhoto,
     RawOptions,
+    _apply_libraw_flip,
     align_preview_to_composition,
     extract_camera_preview,
 )
+from photocoach.white_balance import sensor_position
 from photocoach.lens import LensCorrections
 from photocoach.settings import SettingsStore
 from photocoach.state import EditValues, StateStore
@@ -98,6 +103,267 @@ def test_extract_camera_preview_embedded_jpeg_orientation_and_fallback(tmp_path:
     txt.write_text("hi", encoding="utf-8")
     res_bad = extract_camera_preview(txt)
     assert res_bad.pixels is None and res_bad.source_kind == "unavailable"
+
+
+def _expected_oriented_pixels(arr: np.ndarray, flip: int) -> np.ndarray:
+    out = arr
+    if flip & 2:
+        out = out[::-1, :]
+    if flip & 1:
+        out = out[:, ::-1]
+    if flip & 4:
+        out = np.swapaxes(out, 0, 1)
+    return np.ascontiguousarray(out)
+
+
+def _orientation_grid(height: int, width: int) -> np.ndarray:
+    yy, xx = np.mgrid[0:height, 0:width]
+    scale_y = max(1, 240 // max(1, height - 1))
+    scale_x = max(1, 240 // max(1, width - 1))
+    return np.stack([
+        (yy * scale_y).clip(0, 255),
+        (xx * scale_x).clip(0, 255),
+        ((yy * scale_y + xx * scale_x) // 2).clip(0, 255),
+    ], axis=-1).astype(np.uint8)
+
+
+def _jpeg_bytes_lossless_chroma(rgb: np.ndarray, exif_orientation: int | None = None) -> bytes:
+    buf = io.BytesIO()
+    kwargs = {"format": "JPEG", "quality": 100, "subsampling": 0}
+    if exif_orientation is not None:
+        exif = Image.Exif()
+        exif[274] = exif_orientation
+        kwargs["exif"] = exif.tobytes()
+    Image.fromarray(rgb, mode="RGB").save(buf, **kwargs)
+    return buf.getvalue()
+
+
+def test_apply_libraw_flip_matches_sensor_position_inverse_for_all_codes():
+    h, w = 16, 24
+    raw_img = _orientation_grid(h, w)
+    for flip in range(8):
+        got = _apply_libraw_flip(raw_img, flip)
+        exp_shape = (w, h, 3) if (flip & 4) else (h, w, 3)
+        assert got.shape == exp_shape, f"flip={flip} shape mismatch"
+        eh, ew = exp_shape[:2]
+        for py in range(eh):
+            for px in range(ew):
+                col, row = sensor_position((w, h), flip, Composition(), (px, py))
+                assert np.array_equal(got[py, px], raw_img[row, col]), f"flip={flip} mismatch at ({px},{py})"
+    for unknown in (-1, 8, 99):
+        assert np.array_equal(_apply_libraw_flip(raw_img, unknown), raw_img)
+
+
+@pytest.mark.parametrize("fmt_name", ["jpeg", "bitmap"])
+@pytest.mark.parametrize("flip", list(range(8)))
+def test_extract_camera_preview_all_libraw_flips_jpeg_and_bitmap(tmp_path: Path, monkeypatch, fmt_name: str, flip: int):
+    import rawpy
+
+    src = tmp_path / "flip.ARW"
+    src.write_bytes(b"fake-raw")
+    raw_img = _orientation_grid(16, 24)
+    if fmt_name == "jpeg":
+        data = _jpeg_bytes_lossless_chroma(raw_img)
+        with Image.open(io.BytesIO(data)) as im:
+            base_arr = np.asarray(im.convert("RGB"), dtype=np.uint8)
+        thumb_fmt = rawpy.ThumbFormat.JPEG
+    else:
+        data = raw_img
+        base_arr = raw_img
+        thumb_fmt = rawpy.ThumbFormat.BITMAP
+
+    expected = _expected_oriented_pixels(base_arr, flip)
+    exp_size = (expected.shape[1], expected.shape[0])
+
+    class _FakeRaw:
+        def __init__(self, stream):
+            self.sizes = SimpleNamespace(flip=flip)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def extract_thumb(self):
+            return SimpleNamespace(format=thumb_fmt, data=data)
+
+    monkeypatch.setattr(rawpy, "imread", _FakeRaw)
+    for target in (None, exp_size):
+        res = extract_camera_preview(src, expected_size=target)
+        assert res.source_kind == f"embedded_{fmt_name}"
+        assert res.pixels is not None
+        assert res.pixels.flags.c_contiguous and not res.pixels.flags.writeable
+        assert res.pixels.shape == expected.shape, f"{fmt_name} flip={flip} target={target}"
+        assert np.array_equal(res.pixels, expected), f"{fmt_name} flip={flip} target={target}"
+
+
+@pytest.mark.parametrize("fmt_name", ["jpeg", "bitmap"])
+@pytest.mark.parametrize("expected_size", [(24, 24), (24, 36), (36, 24)])
+@pytest.mark.parametrize("flip", [1, 2, 3, 4, 5, 6, 7])
+def test_extract_camera_preview_square_raw_and_square_thumbnail(
+    tmp_path: Path, monkeypatch, fmt_name: str, expected_size: tuple[int, int], flip: int
+):
+    import rawpy
+
+    src = tmp_path / "square.ARW"
+    src.write_bytes(b"fake-raw")
+    raw_img = _orientation_grid(24, 24)
+    if fmt_name == "jpeg":
+        data = _jpeg_bytes_lossless_chroma(raw_img)
+        with Image.open(io.BytesIO(data)) as im:
+            base_arr = np.asarray(im.convert("RGB"), dtype=np.uint8)
+        thumb_fmt = rawpy.ThumbFormat.JPEG
+    else:
+        data = raw_img
+        base_arr = raw_img
+        thumb_fmt = rawpy.ThumbFormat.BITMAP
+
+    expected = _expected_oriented_pixels(base_arr, flip)
+
+    class _FakeRaw:
+        def __init__(self, stream):
+            self.sizes = SimpleNamespace(flip=flip)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def extract_thumb(self):
+            return SimpleNamespace(format=thumb_fmt, data=data)
+
+    monkeypatch.setattr(rawpy, "imread", _FakeRaw)
+    res = extract_camera_preview(src, expected_size=expected_size)
+    assert res.source_kind == f"embedded_{fmt_name}"
+    assert res.pixels is not None
+    assert res.pixels.shape == expected.shape
+    assert np.array_equal(res.pixels, expected)
+
+
+@pytest.mark.parametrize("fmt_name", ["jpeg", "bitmap"])
+@pytest.mark.parametrize("flip", [4, 5, 6, 7])
+def test_extract_camera_preview_does_not_double_flip_preoriented_thumbnail(
+    tmp_path: Path, monkeypatch, fmt_name: str, flip: int
+):
+    import rawpy
+
+    src = tmp_path / "preoriented.ARW"
+    src.write_bytes(b"fake-raw")
+    # Already-oriented portrait thumbnail matching portrait expected_size.
+    portrait = _orientation_grid(24, 16)
+    if fmt_name == "jpeg":
+        data = _jpeg_bytes_lossless_chroma(portrait)
+        with Image.open(io.BytesIO(data)) as im:
+            base_arr = np.asarray(im.convert("RGB"), dtype=np.uint8)
+        thumb_fmt = rawpy.ThumbFormat.JPEG
+    else:
+        data = portrait
+        base_arr = portrait
+        thumb_fmt = rawpy.ThumbFormat.BITMAP
+
+    class _FakeRaw:
+        def __init__(self, stream):
+            self.sizes = SimpleNamespace(flip=flip)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def extract_thumb(self):
+            return SimpleNamespace(format=thumb_fmt, data=data)
+
+    monkeypatch.setattr(rawpy, "imread", _FakeRaw)
+    res = extract_camera_preview(src, expected_size=(16, 24))
+    assert res.pixels is not None
+    assert res.pixels.shape == base_arr.shape
+    assert np.array_equal(res.pixels, base_arr)
+
+
+@pytest.mark.parametrize("flip", [1, 2, 3, 4, 5, 6, 7])
+def test_extract_camera_preview_jpeg_exif_orientation_not_double_flipped(
+    tmp_path: Path, monkeypatch, flip: int
+):
+    import rawpy
+    from PIL import ImageOps
+
+    src = tmp_path / "exif_tagged.ARW"
+    src.write_bytes(b"fake-raw")
+    landscape = _orientation_grid(16, 24)
+    data = _jpeg_bytes_lossless_chroma(landscape, exif_orientation=6)
+    with Image.open(io.BytesIO(data)) as im:
+        expected = np.asarray(ImageOps.exif_transpose(im).convert("RGB"), dtype=np.uint8)
+
+    class _FakeRaw:
+        def __init__(self, stream):
+            self.sizes = SimpleNamespace(flip=flip)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def extract_thumb(self):
+            return SimpleNamespace(format=rawpy.ThumbFormat.JPEG, data=data)
+
+    monkeypatch.setattr(rawpy, "imread", _FakeRaw)
+    res = extract_camera_preview(src, expected_size=(16, 24))
+    assert res.pixels is not None
+    assert res.pixels.shape == expected.shape
+    assert np.array_equal(res.pixels, expected)
+
+
+@pytest.mark.parametrize("render", [PreviewEngine.render_reference, PreviewEngine.render_trial_reference])
+def test_camera_reference_rejects_replaced_raw_and_recovers(tmp_path, monkeypatch, render):
+    import rawpy
+
+    source = tmp_path / "shot.NEF"
+    original = b"original"
+    source.write_bytes(original)
+    stat = source.stat()
+    state = StateStore().activate(source, hashlib.sha256(original).hexdigest())
+    engine = PreviewEngine()
+    reads = []
+
+    def imread(stream):
+        reads.append(stream.read())
+        pixels = np.full((20, 30, 3), 70 if reads[-1] == original else 180, np.uint8)
+        thumb = SimpleNamespace(format=rawpy.ThumbFormat.BITMAP, data=pixels)
+        return nullcontext(SimpleNamespace(sizes=SimpleNamespace(flip=0), extract_thumb=lambda: thumb))
+
+    monkeypatch.setattr(rawpy, "imread", imread)
+    source.write_bytes(b"replaced")
+    os.utime(source, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    with pytest.raises(RuntimeError, match="Reopen the photo"):
+        render(engine, state, ref_mode="camera_as_shot")
+    assert not reads and engine._camera_preview is None and engine._camera_preview_key is None
+
+    source.write_bytes(original)
+    for _ in range(2):
+        pixels = render(engine, state, ref_mode="camera_as_shot")[0]
+        assert not pixels.flags.writeable and np.all(pixels == 70)
+    assert reads == [original]
+
+
+def test_camera_preview_decodes_the_verified_bytes_even_if_path_changes(tmp_path, monkeypatch):
+    import rawpy
+
+    source = tmp_path / "shot.ARW"
+    source.write_bytes(b"original")
+    state = StateStore().activate(source, hashlib.sha256(b"original").hexdigest())
+
+    def imread(stream):
+        source.write_bytes(b"replaced")
+        assert stream.read() == b"original"
+        raise rawpy.LibRawNoThumbnailError("no thumbnail")
+
+    monkeypatch.setattr(rawpy, "imread", imread)
+    result = PreviewEngine().camera_preview(state)
+    assert result.pixels is None and result.fallback_reason == "missing_thumbnail"
 
 
 def test_align_preview_to_composition_identity_and_crop():
@@ -207,6 +473,227 @@ def test_preview_engine_camera_as_shot_vs_raw_baseline_and_fallback(tmp_path: Pa
     assert info_fb["compare_source"] == "raw_baseline_fallback"
     assert info_fb["compare_fallback_reason"] == "missing_thumbnail"
     assert np.array_equal(px_fb, px_raw)
+
+
+def test_camera_as_shot_histogram_cache_isolation_and_zoom_whole_frame(tmp_path: Path, monkeypatch):
+    from photocoach.histogram import histogram_from_pixels
+    from photocoach.preview import DetailRequest
+
+    src = tmp_path / "hist_iso.ARW"
+    src.write_bytes(b"raw")
+    linear = np.full((120, 160, 3), (0.12, 0.14, 0.18), dtype=np.float32)
+    linear.setflags(write=False)
+    meta = {
+        "photo_id": "sha-hist-iso",
+        "sha256": "sha-hist-iso",
+        "visible_size": [160, 120],
+        "output_size": [160, 120],
+        "orientation_flip": 0,
+        "half_size": True,
+    }
+    decoded_half = DecodedPhoto(linear, dict(meta), RawOptions(), True, src)
+    decoded_full = DecodedPhoto(linear, dict(meta, half_size=False), RawOptions(), False, src)
+
+    # Top half: bright clipped warm white; bottom half: dark cool shadow.
+    cam_px = np.zeros((120, 160, 3), dtype=np.uint8)
+    cam_px[:60, :] = (255, 240, 200)
+    cam_px[60:, :] = (5, 10, 20)
+    cam_px.setflags(write=False)
+    expected_cam_hist = histogram_from_pixels(cam_px, max_edge=512)
+    expected_quad_hist = histogram_from_pixels(cam_px[:60, :80], max_edge=512)
+
+    bitmap_px = np.full((120, 160, 3), (40, 180, 90), dtype=np.uint8)
+    bitmap_px.setflags(write=False)
+    expected_bitmap_hist = histogram_from_pixels(bitmap_px, max_edge=512)
+
+    def make_engine(cam_result: CameraPreviewResult, *, peek_returns=decoded_half) -> PreviewEngine:
+        eng = PreviewEngine()
+        monkeypatch.setattr(
+            eng.cache,
+            "get",
+            lambda path, opts, half_size=True, **kw: decoded_half if half_size else decoded_full,
+        )
+        monkeypatch.setattr(eng.cache, "peek_loaded", lambda pid, opts=None: peek_returns)
+        monkeypatch.setattr(desktop, "extract_camera_preview", lambda *a, **kw: cam_result)
+        return eng
+
+    # Reference true RAW baseline histogram.
+    ref_eng = make_engine(CameraPreviewResult(cam_px, "embedded_jpeg", ""))
+    ref_store = StateStore()
+    ref_st = ref_store.activate(src, "sha-hist-iso", base_rendering="natural_v1")
+    _, _, ref_md = ref_eng.render(ref_st)
+    true_raw_hist = ref_md["display_histogram"]
+    assert true_raw_hist["rgb"] != expected_cam_hist["rgb"]
+
+    # 1. RAW-first must NOT poison Camera As-Shot (default compare_ref_mode).
+    eng_a = make_engine(CameraPreviewResult(cam_px, "embedded_jpeg", ""))
+    st_a = StateStore()
+    cur_a = st_a.activate(src, "sha-hist-iso", base_rendering="natural_v1")
+    _, _, md_raw_a = eng_a.render(cur_a)
+    assert md_raw_a["display_histogram"]["rgb"] == true_raw_hist["rgb"]
+    st_a.set_compare(True)
+    _, _, md_cam_a = eng_a.render(st_a.current, compare_ref_mode="camera_as_shot")
+    assert md_cam_a["display_histogram"]["rgb"] == expected_cam_hist["rgb"]
+    assert md_cam_a["display_histogram"]["white_percent"] == pytest.approx(50.0)
+
+    # 2. Camera-first must NOT poison RAW Baseline or unedited Reset view.
+    eng_b = make_engine(CameraPreviewResult(cam_px, "embedded_jpeg", ""))
+    st_b = StateStore()
+    st_b.activate(src, "sha-hist-iso", base_rendering="natural_v1")
+    st_b.set_compare(True)
+    _, _, md_cam_b = eng_b.render(st_b.current, compare_ref_mode="camera_as_shot")
+    assert md_cam_b["display_histogram"]["rgb"] == expected_cam_hist["rgb"]
+    _, _, md_raw_b = eng_b.render(st_b.current, compare_ref_mode="raw_baseline")
+    assert md_raw_b["display_histogram"]["rgb"] == true_raw_hist["rgb"]
+
+    # 3. Zoomed 100% crop in Camera As-Shot returns whole-photo histogram and never poisons RAW.
+    eng_c = make_engine(CameraPreviewResult(cam_px, "embedded_jpeg", ""))
+    st_c = StateStore()
+    st_c.activate(src, "sha-hist-iso", base_rendering="natural_v1")
+    st_c.set_compare(True)
+    full_cam_calls = 0
+    orig_render_cam = eng_c._render_camera_as_shot
+
+    def counting_render_cam(state, *, uncropped=False, request=None, photo=None):
+        nonlocal full_cam_calls
+        if request is None:
+            full_cam_calls += 1
+        return orig_render_cam(state, uncropped=uncropped, request=request, photo=photo)
+
+    monkeypatch.setattr(eng_c, "_render_camera_as_shot", counting_render_cam)
+    req_crop_1 = DetailRequest(0, (160, 120), (0, 0, 60, 40), 1, (160, 120))
+    req_crop_2 = DetailRequest(1, (160, 120), (80, 60, 140, 100), 1, (160, 120))
+    _, _, md_crop_1 = eng_c.detail(st_c.current, req_crop_1, compare_ref_mode="camera_as_shot")
+    assert md_crop_1["display_histogram"]["rgb"] == expected_cam_hist["rgb"]
+    assert md_crop_1["display_histogram"]["samples"] == expected_cam_hist["samples"]
+    assert full_cam_calls == 1
+    # Panning to a second zoomed crop reuses the cached whole-photo camera histogram.
+    _, _, md_crop_2 = eng_c.detail(st_c.current, req_crop_2, compare_ref_mode="camera_as_shot")
+    assert md_crop_2["display_histogram"]["rgb"] == expected_cam_hist["rgb"]
+    assert full_cam_calls == 1
+    _, _, md_raw_after_crop = eng_c.render(st_c.current, compare_ref_mode="raw_baseline")
+    assert md_raw_after_crop["display_histogram"]["rgb"] == true_raw_hist["rgb"]
+
+    # 4. Cropped Camera As-Shot vs uncropped toggle vs cropped RAW stay isolated.
+    eng_d = make_engine(CameraPreviewResult(cam_px, "embedded_jpeg", ""))
+    st_d = StateStore()
+    st_d.activate(src, "sha-hist-iso", base_rendering="natural_v1")
+    st_d.set_parameter("composition", Composition(crop=(0.0, 0.0, 0.5, 0.5)))
+    st_d.set_compare(True)
+    _, _, md_cam_crop = eng_d.render(st_d.current, compare_ref_mode="camera_as_shot", compare_uncropped=False)
+    _, _, md_cam_uncrop = eng_d.render(st_d.current, compare_ref_mode="camera_as_shot", compare_uncropped=True)
+    _, _, md_raw_crop = eng_d.render(st_d.current, compare_ref_mode="raw_baseline", compare_uncropped=False)
+    assert md_cam_crop["display_histogram"]["rgb"] == expected_quad_hist["rgb"]
+    assert md_cam_uncrop["display_histogram"]["rgb"] == expected_cam_hist["rgb"]
+    assert md_raw_crop["display_histogram"]["rgb"] != expected_quad_hist["rgb"]
+
+    # 5. Direct _display_metadata call for non-pipeline source with cold cache never fabricates RAW histogram.
+    eng_e = make_engine(CameraPreviewResult(bitmap_px, "embedded_bitmap", ""))
+    st_e = StateStore()
+    st_e.activate(src, "sha-hist-iso", base_rendering="natural_v1")
+    st_e.set_compare(True)
+    _, _, md_bm = eng_e.render(st_e.current, compare_ref_mode="camera_as_shot")
+    assert md_bm["display_histogram"]["rgb"] == expected_bitmap_hist["rgb"]
+    md_cold = eng_e._display_metadata(
+        decoded_half, st_e.current.values, full_pixels=None, histogram_source="embedded_jpeg"
+    )
+    assert "display_histogram" not in md_cold
+    # Existing RAW fallback path keeps working when camera thumbnail is unavailable.
+    eng_fb = make_engine(CameraPreviewResult(None, "unavailable", "missing_thumbnail"))
+    _, _, md_fb = eng_fb.render(st_e.current, compare_ref_mode="camera_as_shot")
+    assert md_fb["compare_source"] == "raw_baseline_fallback"
+    assert md_fb["display_histogram"]["rgb"] == true_raw_hist["rgb"]
+
+    # 6. Cold RawOptions() cache in detail() leaves metadata clean without crashing or poisoning.
+    eng_cold = make_engine(CameraPreviewResult(cam_px, "embedded_jpeg", ""), peek_returns=None)
+    _, _, md_cold_detail = eng_cold.detail(st_c.current, req_crop_1, compare_ref_mode="camera_as_shot")
+    assert "display_histogram" not in md_cold_detail
+    assert len(eng_cold._histogram_cache) == 0
+
+
+def test_camera_as_shot_reduced_full_rect_uses_canonical_histogram(tmp_path: Path, monkeypatch):
+    from photocoach.histogram import histogram_from_pixels
+    from photocoach.preview import DetailRequest
+
+    src = tmp_path / "reduced_full.ARW"
+    src.write_bytes(b"raw")
+    # 640x480 camera preview with a 12-row black top border and 20-row bright stripe
+    # so a step-reduced full-rect viewport (step=3 -> 214x160) has a measurably
+    # different sample count and black_percent than the canonical frame.
+    cam_px = np.full((480, 640, 3), (80, 90, 100), dtype=np.uint8)
+    cam_px[:12, :] = 0
+    cam_px[200:220, :] = (255, 240, 200)
+    cam_px.setflags(write=False)
+    expected_cam_hist = histogram_from_pixels(cam_px, max_edge=512)
+
+    linear = np.full((480, 640, 3), (0.2, 0.2, 0.2), dtype=np.float32)
+    linear.setflags(write=False)
+    meta = {
+        "photo_id": "sha-reduced-full",
+        "sha256": "sha-reduced-full",
+        "visible_size": [640, 480],
+        "output_size": [640, 480],
+        "orientation_flip": 0,
+        "half_size": True,
+    }
+    decoded_half = DecodedPhoto(linear, dict(meta), RawOptions(), True, src)
+    decoded_full = DecodedPhoto(linear, dict(meta, half_size=False), RawOptions(), False, src)
+
+    eng = PreviewEngine()
+    monkeypatch.setattr(
+        eng.cache,
+        "get",
+        lambda path, opts, half_size=True, **kw: decoded_half if half_size else decoded_full,
+    )
+    monkeypatch.setattr(eng.cache, "peek_loaded", lambda pid, opts=None: decoded_half)
+    monkeypatch.setattr(
+        desktop, "extract_camera_preview", lambda *a, **kw: CameraPreviewResult(cam_px, "embedded_jpeg", "")
+    )
+
+    full_cam_calls = 0
+    orig_render_cam = eng._render_camera_as_shot
+
+    def counting_render_cam(state, *, uncropped=False, request=None, photo=None):
+        nonlocal full_cam_calls
+        if request is None:
+            full_cam_calls += 1
+        return orig_render_cam(state, uncropped=uncropped, request=request, photo=photo)
+
+    monkeypatch.setattr(eng, "_render_camera_as_shot", counting_render_cam)
+
+    store = StateStore()
+    store.activate(src, "sha-reduced-full", base_rendering="natural_v1")
+    store.set_compare(True)
+
+    # Full rect at step=3 produces a resized 214x160 viewport, NOT the canonical frame.
+    req_reduced_full = DetailRequest(0, (640, 480), (0, 0, 640, 480), 3, (640, 480))
+    px_reduced, _, md_reduced = eng.detail(store.current, req_reduced_full, compare_ref_mode="camera_as_shot")
+    assert px_reduced.shape == (160, 214, 3)
+    assert md_reduced["display_histogram"]["samples"] == expected_cam_hist["samples"]
+    assert md_reduced["display_histogram"]["rgb"] == expected_cam_hist["rgb"]
+    assert md_reduced["display_histogram"]["black_percent"] == expected_cam_hist["black_percent"]
+    assert full_cam_calls == 1
+
+    # Subsequent render() and another reduced full-rect detail() reuse the canonical cache entry.
+    _, _, md_render = eng.render(store.current, compare_ref_mode="camera_as_shot")
+    assert md_render["display_histogram"]["rgb"] == expected_cam_hist["rgb"]
+    assert md_render["display_histogram"]["samples"] == expected_cam_hist["samples"]
+    _, _, md_reduced_2 = eng.detail(store.current, req_reduced_full, compare_ref_mode="camera_as_shot")
+    assert md_reduced_2["display_histogram"]["rgb"] == expected_cam_hist["rgb"]
+    assert full_cam_calls == 2  # +1 from render(), 0 extra from cached detail()
+
+    # Uncropped detail() already renders request=None directly (no extra canonical call).
+    store.set_parameter("composition", Composition(crop=(0.0, 0.0, 0.5, 0.5)))
+    calls_before_uncrop = full_cam_calls
+    _, _, md_uncrop = eng.detail(
+        store.current,
+        DetailRequest(1, (320, 240), (0, 0, 320, 240), 2, (640, 480)),
+        compare_ref_mode="camera_as_shot",
+        compare_uncropped=True,
+    )
+    assert md_uncrop["display_histogram"]["rgb"] == expected_cam_hist["rgb"]
+    # Already cached under (sha, Composition(), 0.0, 'embedded_jpeg'), so only the direct uncropped call ran.
+    assert full_cam_calls == calls_before_uncrop + 1
 
 
 def test_mainwindow_compare_modes_uncropped_and_trial_before_switcher(tmp_path: Path, qt_application_session, monkeypatch):

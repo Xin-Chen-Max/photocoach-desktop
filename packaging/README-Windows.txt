@@ -18,7 +18,10 @@ Double-click a slider to reset it. Scroll over closed lists without changing the
 Choose Apply white balance to commit Warmth, Tint or RGB gains.
 Brush size and feather affect the next stroke. Check the radius in percent.
 Clear list removes recent project paths only. It leaves project files intact.
-Use Save to save a PhotoCoach project; use Export for a JPEG or 16-bit TIFF.
+Keep .photocoach files private. They contain the RAW reference, goal and history.
+Save beside the RAW to store just its filename. Copy both files together.
+Projects saved elsewhere may include a full path with your username.
+If prompted, locate the identical RAW. Use Export image for a JPEG or 16-bit TIFF.
 Inspect sharpening and noise reduction at 100%. Fit naturally hides fine detail.
 Spatial previews now use native pixel radii before display reduction. Fit edits
 with active sharpening/NR can update more slowly than plain tonal controls.

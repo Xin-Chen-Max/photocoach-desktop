@@ -376,7 +376,14 @@ def render_edit(linear_rgb: np.ndarray, values: EditValues, *, cancel=None, time
                 src_lin = linear_rgb
             else:
                 raise ValueError("Active chromatic aberration or spot removals on cropped or transformed regions require source_linear.")
-            prepared_spots = prepare_spots(values.spots, src_lin, geometry.source_size) if active_spots else ()
+            prepared_spots = (
+                prepare_spots(
+                    values.spots, src_lin, geometry.source_size,
+                    ca_red=values.lens_corrections.ca_red,
+                    ca_blue=values.lens_corrections.ca_blue,
+                )
+                if active_spots else ()
+            )
         else:
             src_lin = None
             prepared_spots = ()

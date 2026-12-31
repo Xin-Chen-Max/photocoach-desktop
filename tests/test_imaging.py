@@ -213,6 +213,22 @@ def test_decode_has_explicit_raw_controls_readonly_source_and_one_orientation(fa
     assert not any("path" in key.lower() or "gps" in key.lower() for key in decoded.metadata)
 
 
+@pytest.mark.parametrize("half_size", [True, False])
+def test_decode_rejects_source_change_during_metadata_read(fake_raw_decoder, monkeypatch, half_size) -> None:
+    source = fake_raw_decoder.source
+    cache = DecodedCache()
+
+    def read_changed_metadata(path):
+        path.write_bytes(b"different synthetic RAW")
+        return {"model": "different camera"}
+
+    monkeypatch.setattr(imaging, "_shooting_metadata", read_changed_metadata)
+    with pytest.raises(RuntimeError, match="changed the source file"):
+        cache.get(source, half_size=half_size)
+    assert cache.retained_bytes == 0
+    assert cache.full_identity is None
+
+
 @pytest.mark.parametrize("invalid_pixels", [
     np.zeros((2, 3, 3), dtype=np.uint8),
     np.zeros((2, 3, 3), dtype=np.float32),

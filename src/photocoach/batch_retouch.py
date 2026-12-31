@@ -1,4 +1,4 @@
-"""Batch automated retouching + dual atomic save engine (export image + .photocoach project).
+"""Batch retouching with separate atomic writes for the image and .photocoach project.
 
 Safety & privacy invariants:
 - Original .ARW / .NEF source files are strictly read-only and are never modified or overwritten.
@@ -52,7 +52,7 @@ from .imaging import ExportOptions, RawOptions, decode_raw, export_image
 from .presets import EditPreset, apply_preset_values
 from .preview import oriented_size
 from .project import read_project, snapshot_project, write_project
-from .safe_io import is_supported_raw_suffix
+from .safe_io import is_supported_raw_suffix, sha256_file
 from .state import StateStore
 from .telemetry import collect_path_literals, forbidden_trace_literals, sanitize_trace_value
 
@@ -638,9 +638,13 @@ def _export_and_save_dual(
             raise RuntimeError("The source RAW file changed during export.")
         check_time()
         srgb = render_photo(full_photo.linear_rgb, state.values, cancel=cancel)
-        # Check again after the full RAW render. Once the first write begins,
-        # finish the requested pair instead of abandoning its sidecar.
+        # The RAW may have changed during rendering. Waiting for the optional
+        # project save to notice would leave an image that blocks a retry.
         check_time()
+        source_hash = sha256_file(state.source_path)
+        check_time()
+        if source_hash != state.photo_id:
+            raise RuntimeError("The source RAW file changed during export.")
         export_image(export_path, srgb, source_path=state.source_path, options=config.export_options)
     if project_path is not None:
         project_path.parent.mkdir(parents=True, exist_ok=True)
@@ -665,7 +669,7 @@ def process_single_batch_item(
     on_turn_progress: Callable[[int, int, str], None] | None = None,
     decode_raw_fn: Callable[..., Any] | None = None,
 ) -> BatchItemResult:
-    """Process one photo end-to-end: load -> adaptive verified AI retouch -> dual atomic save.
+    """Load one photo, verify the retouch and save each requested output atomically.
 
     Note: when ``prepare_runtime`` is provided for an Ollama adapter and live capability
     probing reports ``supports_tools=False``, ``adapter.supports_tools`` is downgraded

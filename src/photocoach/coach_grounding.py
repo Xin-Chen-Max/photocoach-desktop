@@ -9,6 +9,7 @@ from __future__ import annotations
 import math
 import re
 from typing import Any
+import unicodedata
 
 import numpy as np
 
@@ -705,6 +706,176 @@ def has_dark_foreground_override_goal(goal: str = "", question: str = "") -> boo
             if m_zh and not _NEGATION_ZH_RE.search(clause[:m_zh.start()]):
                 matched = True
     return matched
+
+
+_ROI_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?\n。！？])|\n+")
+_ROI_CLAUSE_SPLIT_RE = re.compile(
+    r"[,;，；、]+|\b(?:but|however|yet|though|although|while)\b|但是|不过|但|而是|反而|却",
+    re.I,
+)
+_ROI_TARGET_EN = r"(?:(?:the|this|that|my)\s+)?(?:(?:selected|marked|highlighted)\s+(?:region|area|box|roi)|roi)"
+_ROI_CANCEL_TARGET_EN = rf"(?:{_ROI_TARGET_EN}|it)"
+_ROI_POLITE_EN = r"(?:please\s+|(?:i|we)\s+want\s+to\s+)?"
+_ROI_QUAL_EN = r"(?:\s+(?:slightly|a\s+bit|a\s+little))?"
+_ROI_HEDGE_EN_RE = re.compile(
+    r"\b(?:if|unless|whether|maybe|perhaps|possibly|might|could|would|should|probably|"
+    r"check(?:ing)?|inspect(?:ing)?|diagnos\w*|audit(?:ing)?|evaluat\w*|measur\w*|"
+    r"why|how|or|either|neither|too\s+much|rather\s+than|instead\s+of|"
+    r"try|tried|yesterday|said|asked|told)\b",
+    re.I,
+)
+_ROI_LEADING_NEG_EN_RE = re.compile(
+    r"(?:^\s*(?:please\s+)?(?:do\s+not|don't|never|avoid|without)\s*,|"
+    r"\b(?:anything|everything|nothing)\s+but\b|\bexcept\b)",
+    re.I,
+)
+
+
+def _roi_en_brighten_core(target: str) -> str:
+    return (
+        rf"(?:(?:brighten|lighten|lift|raise|boost)(?:\s+up)?\s+{target}"
+        rf"|(?:increase|raise|boost|lift)\s+(?:the\s+)?(?:overall\s+)?(?:brightness|luminance|exposure)\s+(?:of|in)\s+{target}"
+        rf"|make\s+{target}\s+(?:brighter|lighter))"
+    )
+
+
+def _roi_en_darken_core(target: str) -> str:
+    return (
+        rf"(?:(?:darken|dim)(?:\s+down)?\s+{target}"
+        rf"|(?:decrease|lower|reduce)\s+(?:the\s+)?(?:overall\s+)?(?:brightness|luminance|exposure)\s+(?:of|in)\s+{target}"
+        rf"|make\s+{target}\s+(?:darker|dimmer))"
+    )
+
+
+_ROI_BRIGHTEN_EN_RE = re.compile(rf"{_ROI_POLITE_EN}{_roi_en_brighten_core(_ROI_TARGET_EN)}{_ROI_QUAL_EN}", re.I)
+_ROI_DARKEN_EN_RE = re.compile(rf"{_ROI_POLITE_EN}{_roi_en_darken_core(_ROI_TARGET_EN)}{_ROI_QUAL_EN}", re.I)
+_ROI_NEG_PREFIX_EN_RE = re.compile(r"^(?:please\s+)?(?:do\s+not|don't|never)\s+", re.I)
+_ROI_CANCEL_BRIGHTEN_EN_RE = re.compile(rf"{_roi_en_brighten_core(_ROI_CANCEL_TARGET_EN)}{_ROI_QUAL_EN}", re.I)
+_ROI_CANCEL_DARKEN_EN_RE = re.compile(rf"{_roi_en_darken_core(_ROI_CANCEL_TARGET_EN)}{_ROI_QUAL_EN}", re.I)
+_ROI_AVOID_BRIGHTEN_EN_RE = re.compile(
+    rf"(?:please\s+)?avoid\s+(?:brightening|lightening|lifting|raising|boosting)\s+{_ROI_CANCEL_TARGET_EN}{_ROI_QUAL_EN}",
+    re.I,
+)
+_ROI_AVOID_DARKEN_EN_RE = re.compile(
+    rf"(?:please\s+)?avoid\s+(?:darkening|dimming)\s+{_ROI_CANCEL_TARGET_EN}{_ROI_QUAL_EN}",
+    re.I,
+)
+_ROI_HOLD_EN_RE = re.compile(
+    rf"(?:please\s+)?(?:keep|leave)\s+(?:{_ROI_TARGET_EN}|it|this)\s+(?:unchanged|as\s+is|the\s+same|untouched|alone)",
+    re.I,
+)
+
+_ROI_TARGET_ZH = r"(?:(?:这个|该|当前|所选的?|已选的?|框选的?|选中的?)?(?:选区|所选区域|选中区域|框选区域|选择区域))"
+_ROI_CANCEL_TARGET_ZH = rf"(?:{_ROI_TARGET_ZH}|它)"
+_ROI_POLITE_ZH = r"(?:请|麻烦|帮我|我想|我要)?"
+_ROI_QUAL_ZH = r"(?:一点|一些|一下|稍微|略微)?"
+_ROI_HEDGE_ZH_RE = re.compile(
+    r"(?:是否|要不要|是不是|能否|可否|能不能|可不可以|还是|或者|如果|要是|除非|也许|可能|或许|"
+    r"大概|看情况|不一定|检查|查看|诊断|评估|检测|为什么|为何|之前|试过|说过)"
+)
+_ROI_LEADING_NEG_ZH_RE = re.compile(r"^\s*(?:请|麻烦)?(?:不要|别|勿|千万不要|千万别|绝不要|绝不|不建议)\s*[,，]")
+_ROI_BRIGHTEN_ZH_VERBS = r"(?:提亮|调亮|拉亮|增亮|照亮|变亮|弄亮|弄得更亮)"
+_ROI_DARKEN_ZH_VERBS = r"(?:压暗|调暗|减暗|弄暗|变暗|弄得更暗)"
+
+
+def _roi_zh_brighten_core(target: str) -> str:
+    return (
+        rf"(?:(?:提亮|调亮|拉亮|增亮|照亮){target}{_ROI_QUAL_ZH}"
+        rf"|(?:提高|提升|增加){target}的?(?:整体)?(?:亮度|曝光){_ROI_QUAL_ZH}"
+        rf"|(?:把|将|让){target}(?:稍微|略微|适当|再)?{_ROI_BRIGHTEN_ZH_VERBS}{_ROI_QUAL_ZH})"
+    )
+
+
+def _roi_zh_darken_core(target: str) -> str:
+    return (
+        rf"(?:(?:压暗|调暗|减暗|弄暗){target}{_ROI_QUAL_ZH}"
+        rf"|(?:降低|减少|压低){target}的?(?:整体)?(?:亮度|曝光){_ROI_QUAL_ZH}"
+        rf"|(?:把|将|让){target}(?:稍微|略微|适当|再)?(?:{_ROI_DARKEN_ZH_VERBS}|降低亮度){_ROI_QUAL_ZH})"
+    )
+
+
+_ROI_BRIGHTEN_ZH_RE = re.compile(rf"{_ROI_POLITE_ZH}{_roi_zh_brighten_core(_ROI_TARGET_ZH)}")
+_ROI_DARKEN_ZH_RE = re.compile(rf"{_ROI_POLITE_ZH}{_roi_zh_darken_core(_ROI_TARGET_ZH)}")
+_ROI_NEG_PREFIX_ZH_RE = re.compile(r"^(?:请)?(?:不要|别|勿|无需|不必|不用|不需要|不能|不建议|避免)(?:再|去)?")
+_ROI_CANCEL_BRIGHTEN_ZH_RE = re.compile(_roi_zh_brighten_core(_ROI_CANCEL_TARGET_ZH))
+_ROI_CANCEL_DARKEN_ZH_RE = re.compile(_roi_zh_darken_core(_ROI_CANCEL_TARGET_ZH))
+_ROI_PASSIVE_NEG_BRIGHTEN_ZH_RE = re.compile(
+    rf"{_ROI_CANCEL_TARGET_ZH}(?:不用|不需要|不要|别|无需|不必|不能)(?:再|去)?{_ROI_BRIGHTEN_ZH_VERBS}"
+)
+_ROI_PASSIVE_NEG_DARKEN_ZH_RE = re.compile(
+    rf"{_ROI_CANCEL_TARGET_ZH}(?:不用|不需要|不要|别|无需|不必|不能)(?:再|去)?{_ROI_DARKEN_ZH_VERBS}"
+)
+_ROI_HOLD_ZH_RE = re.compile(
+    rf"(?:请)?(?:(?:保持|保留|维持)(?:{_ROI_TARGET_ZH}|它|这个)?(?:不变|原样)|{_ROI_TARGET_ZH}(?:保持)?(?:不变|原样))"
+)
+
+
+def requested_selected_region_direction(goal: str = "", question: str = "") -> str | None:
+    """Limited anchored phrase matcher for direct user requests to brighten/darken the selected region.
+
+    Reads solely user goal/question text (never model output). Matches only an
+    allowlist of complete imperative/request clauses with bounded polite
+    modifiers; skips reported/quoted text, negation, conflicts, unchanged-region
+    holds, hedges, interrogatives, and other targets. Reuses the anchored
+    affirmative cores for symmetric negation checks (allowing targeted it/它
+    only as cancellations). Not general NLP.
+    """
+    positive: set[str] = set()
+    negated: set[str] = set()
+    hold_unchanged = False
+    for text in (goal or "", question or ""):
+        if not text:
+            continue
+        norm = unicodedata.normalize("NFKC", str(text)).translate(_CURLY_APOS_TRANS)
+        for sentence in _ROI_SENTENCE_SPLIT_RE.split(norm):
+            sentence = sentence.strip()
+            if not sentence or "?" in sentence or "？" in sentence:
+                continue
+            if any(ch in sentence for ch in ('"', "\u201c", "\u201d")):
+                continue
+            if _ROI_LEADING_NEG_EN_RE.search(sentence) or _ROI_LEADING_NEG_ZH_RE.search(sentence):
+                continue
+            if _ROI_HEDGE_EN_RE.search(sentence) or _ROI_HEDGE_ZH_RE.search(sentence):
+                continue
+            for raw_clause in _ROI_CLAUSE_SPLIT_RE.split(sentence):
+                clause = raw_clause.strip().strip(".!。！")
+                if not clause:
+                    continue
+                if _ROI_HOLD_EN_RE.fullmatch(clause) or _ROI_HOLD_ZH_RE.fullmatch(clause):
+                    hold_unchanged = True
+                    continue
+                if _ROI_AVOID_BRIGHTEN_EN_RE.fullmatch(clause) or _ROI_PASSIVE_NEG_BRIGHTEN_ZH_RE.fullmatch(clause):
+                    negated.add("increase")
+                    continue
+                if _ROI_AVOID_DARKEN_EN_RE.fullmatch(clause) or _ROI_PASSIVE_NEG_DARKEN_ZH_RE.fullmatch(clause):
+                    negated.add("decrease")
+                    continue
+                en_neg = _ROI_NEG_PREFIX_EN_RE.match(clause)
+                if en_neg:
+                    rem = clause[en_neg.end():]
+                    if _ROI_CANCEL_BRIGHTEN_EN_RE.fullmatch(rem):
+                        negated.add("increase")
+                    elif _ROI_CANCEL_DARKEN_EN_RE.fullmatch(rem):
+                        negated.add("decrease")
+                    continue
+                zh_neg = _ROI_NEG_PREFIX_ZH_RE.match(clause)
+                if zh_neg:
+                    rem = clause[zh_neg.end():]
+                    if _ROI_CANCEL_BRIGHTEN_ZH_RE.fullmatch(rem):
+                        negated.add("increase")
+                    elif _ROI_CANCEL_DARKEN_ZH_RE.fullmatch(rem):
+                        negated.add("decrease")
+                    continue
+                if _ROI_BRIGHTEN_EN_RE.fullmatch(clause) or _ROI_BRIGHTEN_ZH_RE.fullmatch(clause):
+                    positive.add("increase")
+                elif _ROI_DARKEN_EN_RE.fullmatch(clause) or _ROI_DARKEN_ZH_RE.fullmatch(clause):
+                    positive.add("decrease")
+    if hold_unchanged or len(positive) != 1:
+        return None
+    (direction,) = positive
+    if direction in negated:
+        return None
+    return direction
 
 
 def measure_preview(pixels) -> dict:

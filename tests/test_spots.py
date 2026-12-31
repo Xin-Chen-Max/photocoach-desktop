@@ -583,3 +583,210 @@ def test_heal_rejects_partial_ring_obstacle_outliers():
     disc = (xx - tx) ** 2 + (yy - ty) ** 2 <= r_px ** 2
     assert float(np.abs(healed[disc] - clean_sky[disc]).max()) < 1e-4
 
+
+def _synth_ca_edge(w=1200, h=640, edge_x=1020):
+    cx = w / 2.0
+
+    def _edge_at(sx):
+        return (0.04 + 0.72 * (0.5 + 0.5 * np.tanh((sx + 0.5 - edge_x) * 2.5))).astype(np.float32)
+
+    x = np.arange(w, dtype=np.float64)[None, :]
+    g = _edge_at(x)
+    r = _edge_at(cx + (x + 0.5 - cx) / 1.005 - 0.5)
+    b = _edge_at(cx + (x + 0.5 - cx) / 0.995 - 0.5)
+    return np.broadcast_to(np.stack([r, g, b], axis=-1).astype(np.float32), (h, w, 3)).copy()
+
+
+def test_ca_self_source_and_translated_clone_match_ca_oracle(tmp_path: Path):
+    import tifffile
+    from photocoach.imaging import export_image
+
+    w, h = 1200, 640
+    synth = _synth_ca_edge(w, h, edge_x=1020)
+    synth.setflags(write=False)
+    lens_ca = LensCorrections(ca_red=100.0, ca_blue=-100.0)
+    ca_only_lin = render_photo(synth, EditValues(lens_corrections=lens_ca))
+    ca_only_u8 = quantize_srgb(ca_only_lin)
+    ca_only_u16 = quantize_srgb(ca_only_lin, bits=16)
+
+    # Self-source clone matches CA-only oracle bit-for-bit without reintroducing fringes.
+    spot_self = SpotRemoval("sc", target=(0.85, 0.50), source=(0.85, 0.50), radius=0.06, feather=0.0, mode="clone")
+    vals_self = EditValues(lens_corrections=lens_ca, spots=(spot_self,))
+    out_self = render_photo(synth, vals_self)
+    np.testing.assert_allclose(out_self, ca_only_lin, atol=1e-6, rtol=0.0)
+    np.testing.assert_array_equal(quantize_srgb(out_self), ca_only_u8)
+    tif_self = tmp_path / "self_clone.tif"
+    export_image(tif_self, out_self)
+    np.testing.assert_array_equal(tifffile.imread(tif_self), ca_only_u16)
+    edge_crop = quantize_srgb(out_self)[260:380, 960:1080]
+    ca_edge_crop = ca_only_u8[260:380, 960:1080]
+    assert int((edge_crop.max(axis=-1).astype(np.int16) - edge_crop.min(axis=-1).astype(np.int16)).max()) == int(
+        (ca_edge_crop.max(axis=-1).astype(np.int16) - ca_edge_crop.min(axis=-1).astype(np.int16)).max()
+    )
+
+    # Translated clone matches shifted CA-only donor pixels and 1:1 ROI preview.
+    spot_tr = SpotRemoval("tc", target=(0.65, 0.50), source=(0.85, 0.50), radius=0.06, feather=0.0, mode="clone")
+    vals_tr = EditValues(lens_corrections=lens_ca, spots=(spot_tr,))
+    out_tr = render_photo(synth, vals_tr)
+    yy, xx = np.mgrid[:h, :w]
+    disc = ((xx + 0.5 - 780.0) ** 2 + (yy + 0.5 - 320.0) ** 2) <= ((0.06 * h) ** 2)
+    ys, xs = np.where(disc)
+    np.testing.assert_allclose(out_tr[ys, xs], ca_only_lin[ys, xs + 240], atol=1e-6, rtol=0.0)
+    assert np.array_equal(
+        quantize_srgb(out_tr)[260:380, 720:840],
+        render_region(synth, vals_tr, DetailRequest(0, (w, h), (720, 260, 840, 380), 1)),
+    )
+
+
+def test_ca_heal_analytic_affine_ramps():
+    from photocoach.lens import apply_chromatic_aberration
+
+    # Exact analytic test: bilinear interpolation reproduces affine ramps exactly.
+    # Build source around sx=1020 and target around tx=780 so CA-corrected rings satisfy
+    # T_ca(tx+dx, ty+dy) + eps == k_ch * (S_ca(sx+dx, sy+dy) + eps) identically for all 32 ring angles.
+    w, h = 1200, 640
+    cx = w / 2.0
+    eps = 0.01
+    sx0, tx0, cy0 = 1020.0, 780.0, 320.0
+    shift_x = sx0 - tx0
+    scales = (1.005, 1.0, 0.995)
+    slopes = (0.0020, -0.0012, 0.0018)
+    k_gains = (0.65, 1.35, 0.80)
+
+    x_coord = np.arange(w, dtype=np.float64)[None, :] + 0.5
+    scene = np.empty((h, w, 3), dtype=np.float32)
+    expected_tgt = np.empty((h, w, 3), dtype=np.float32)
+    for ch, (sc, m, kg) in enumerate(zip(scales, slopes, k_gains)):
+        # CA-corrected source ramp is linear in sensor x: (0.32 + m * (x - sx0)) - eps.
+        # Put inverse-scaled ramp into source_linear so CA sampling gives the exact affine ramp.
+        src_raw_val = 0.32 + m * (cx + (x_coord - cx) / sc - sx0) - eps
+        # Corresponding CA-corrected target ramp: kg * (0.32 + m * (x + shift_x - sx0)) - eps.
+        tgt_ca_val = kg * (0.32 + m * (x_coord + shift_x - sx0)) - eps
+        tgt_raw_val = kg * (0.32 + m * (cx + (x_coord - cx) / sc + shift_x - sx0)) - eps
+        expected_tgt[..., ch] = tgt_ca_val.astype(np.float32)
+        scene[..., ch] = np.where(x_coord < 900.0, tgt_raw_val, src_raw_val).astype(np.float32)
+
+    # Add dust speck strictly inside target core (radius=0.06*h=38.4, feather=0.5 -> core=19.2).
+    yy, xx = np.mgrid[:h, :w]
+    dust = (xx + 0.5 - tx0) ** 2 + (yy + 0.5 - cy0) ** 2 <= (14.0 ** 2)
+    scene[dust] = 0.02
+    scene.setflags(write=False)
+
+    spot = SpotRemoval("hl", target=(0.65, 0.50), source=(0.85, 0.50), radius=0.06, feather=0.5, mode="heal")
+    lens_ca = LensCorrections(ca_red=100.0, ca_blue=-100.0)
+    healed = render_photo(scene, EditValues(lens_corrections=lens_ca, spots=(spot,)))
+    expected_srgb = render_edit(expected_tgt, EditValues())
+    core = (xx + 0.5 - tx0) ** 2 + (yy + 0.5 - cy0) ** 2 <= (18.0 ** 2)
+    np.testing.assert_allclose(healed[core], expected_srgb[core], atol=1e-5, rtol=0.0)
+    expected_src = np.broadcast_to(
+        (0.32 + np.array(slopes)[None, None, :] * (x_coord[:, 960:1080, None] - sx0) - eps).astype(np.float32),
+        (120, 120, 3),
+    )
+    np.testing.assert_allclose(
+        apply_chromatic_aberration(
+            scene, RenderGeometry.full((w, h), Composition(), (w, h)), 100.0, -100.0, source_linear=scene,
+        )[260:380, 960:1080],
+        expected_src,
+        atol=1e-5,
+    )
+
+
+def test_ca_spots_controls_reduced_roi_and_overlay_guide():
+    from photocoach.composition import output_size
+    from photocoach.gradients import OverlaySpec, effective_mask_weight, perceptual_luma_guide
+    from photocoach.lens import apply_chromatic_aberration
+
+    w, h = 480, 320
+    synth = _synth_ca_edge(w, h, edge_x=408)
+    synth.setflags(write=False)
+    spot_c = SpotRemoval("tc", target=(0.65, 0.50), source=(0.85, 0.50), radius=0.08, feather=0.0, mode="clone")
+    spot_h = SpotRemoval("th", target=(0.65, 0.50), source=(0.85, 0.50), radius=0.08, feather=0.4, mode="heal")
+
+    # Channel isolation & donor match strictly inside the clone core (x=312 <- donor x=408, y=160).
+    base_no_ca = render_photo(synth, EditValues(spots=(spot_c,)))
+    r_lens, b_lens = LensCorrections(ca_red=100.0), LensCorrections(ca_blue=-100.0)
+    r_only = render_photo(synth, EditValues(lens_corrections=r_lens, spots=(spot_c,)))
+    b_only = render_photo(synth, EditValues(lens_corrections=b_lens, spots=(spot_c,)))
+    r_ca_only = render_photo(synth, EditValues(lens_corrections=r_lens))
+    b_ca_only = render_photo(synth, EditValues(lens_corrections=b_lens))
+    core_x = slice(300, 324)
+    donor_x = slice(396, 420)
+    np.testing.assert_allclose(r_only[160, core_x], r_ca_only[160, donor_x], atol=1e-6, rtol=0.0)
+    np.testing.assert_allclose(b_only[160, core_x], b_ca_only[160, donor_x], atol=1e-6, rtol=0.0)
+    np.testing.assert_array_equal(r_only[160, core_x, 1:], base_no_ca[160, core_x, 1:])
+    assert not np.array_equal(r_only[160, core_x, 0], base_no_ca[160, core_x, 0])
+    np.testing.assert_array_equal(b_only[160, core_x, :2], base_no_ca[160, core_x, :2])
+    assert not np.array_equal(b_only[160, core_x, 2], base_no_ca[160, core_x, 2])
+
+    # Active CA with disabled spots is bit-exact with CA-only.
+    ca_both = LensCorrections(ca_red=100.0, ca_blue=-100.0)
+    ca_both_lin = render_photo(synth, EditValues(lens_corrections=ca_both))
+    np.testing.assert_array_equal(
+        render_photo(synth, EditValues(lens_corrections=ca_both, spots=(replace(spot_c, enabled=False),))).view(np.uint32),
+        ca_both_lin.view(np.uint32),
+    )
+
+    geo_id = RenderGeometry.full((w, h), Composition(), (w, h))
+
+    # Non-contiguous float32 & float64 source_linear parity + transformed/reduced strip/ROI parity.
+    padded = np.zeros((h + 2, w + 2, 3), dtype=np.float32)
+    padded[1:-1, 1:-1] = synth
+    nc_f32 = padded[1:-1, 1:-1]
+    nc_f64 = np.asfortranarray(synth.astype(np.float64))
+    vals_mix = EditValues(
+        composition=Composition((0.06, 0.08, 0.94, 0.94), angle=4.0),
+        lens_corrections=LensCorrections(distortion=-20.0, vignetting_ev=0.35, ca_red=90.0, ca_blue=-85.0),
+        spots=(spot_h,),
+    )
+    full_sz = output_size((w, h), vals_mix.composition)
+    geo_f = RenderGeometry.full((w, h), vals_mix.composition, full_sz, vals_mix.lens_corrections.distortion)
+    s_comp = sample_composition(synth, vals_mix.composition, source_size=(w, h), target_size=full_sz, distortion=vals_mix.lens_corrections.distortion)
+    out_c = render_edit(s_comp, vals_mix, geometry=geo_f, source_linear=synth)
+    np.testing.assert_array_equal(out_c, render_edit(s_comp, vals_mix, geometry=geo_f, source_linear=nc_f32))
+    np.testing.assert_array_equal(out_c, render_edit(s_comp, vals_mix, geometry=geo_f, source_linear=nc_f64))
+
+    full_mix = render_photo(synth, vals_mix)
+    roi_rect = (15, 19, full_sz[0] - 13, full_sz[1] - 11)
+    assert np.array_equal(
+        render_region(synth, vals_mix, DetailRequest(0, full_sz, roi_rect, 1), workers=1),
+        quantize_srgb(full_mix)[roi_rect[1]:roi_rect[3], roi_rect[0]:roi_rect[2]],
+    )
+    assert np.array_equal(
+        render_region(synth, vals_mix, DetailRequest(0, full_sz, roi_rect, 1), workers=4),
+        quantize_srgb(full_mix)[roi_rect[1]:roi_rect[3], roi_rect[0]:roi_rect[2]],
+    )
+
+    # Reduced max_edge clone matches shifted CA-only donor pixels at reduced scale (no double resampling).
+    vals_red = EditValues(lens_corrections=LensCorrections(ca_red=100.0, ca_blue=-100.0), spots=(spot_c,))
+    red_actual = render_photo(synth, vals_red, max_edge=240)
+    red_ca = render_photo(synth, EditValues(lens_corrections=LensCorrections(ca_red=100.0, ca_blue=-100.0)), max_edge=240)
+    rh, rw = red_actual.shape[:2]
+    # Exact horizontal shift of 0.20 * rw pixels (240 * 0.20 = 48 integer pixels!).
+    ry, rx = np.mgrid[:rh, :rw]
+    r_disc = ((rx + 0.5 - 0.65 * rw) ** 2 + (ry + 0.5 - 0.50 * rh) ** 2) <= ((0.08 * rh) ** 2)
+    rys, rxs = np.where(r_disc)
+    np.testing.assert_allclose(red_actual[rys, rxs], red_ca[rys, rxs + 48], atol=1e-6, rtol=0.0)
+
+    # app.py pre-mask overlay guide matches CA-only shifted donor luma guide for active CA + clone spot.
+    mask = LinearGradient("m1", "Luma", (0.50, 0.50), (0.95, 0.50), luma_min=0.05, luma_max=0.6, luma_feather=0.08, edge_aware=True, exposure_ev=0.5)
+    photo = DecodedPhoto(
+        synth,
+        {"sha256": "ov-ca", "photo_id": "ov-ca", "half_size": False, "output_size": [w, h], "visible_size": [w, h], "orientation_flip": 0},
+        RawOptions(), False, Path("synth.ARW"),
+    )
+    engine = PreviewEngine()
+    engine.photo = lambda *args, **kwargs: (photo, synth)
+    engine.cache.get = lambda *args, **kwargs: photo
+    engine.overlay_spec = OverlaySpec("mask", mask)
+    ov_rect = (260, 110, 360, 210)
+    _, _, meta = engine.detail(
+        EditState("ov-ca", Path("synth.ARW"), "s", lens_corrections=LensCorrections(ca_red=100.0, ca_blue=-100.0), spots=(spot_c,), local_gradients=(mask,)),
+        DetailRequest(0, (w, h), ov_rect, 1, (w, h)),
+    )
+    ca_full = apply_chromatic_aberration(synth, geo_id, 100.0, -100.0, source_linear=synth)
+    oy, ox = np.mgrid[:h, :w]
+    odisc = ((ox + 0.5 - 0.65 * w) ** 2 + (oy + 0.5 - 0.50 * h) ** 2) <= ((0.08 * h) ** 2)
+    sp_oracle = ca_full.copy()
+    sp_oracle[np.where(odisc)] = ca_full[np.where(odisc)[0], np.where(odisc)[1] + 96]
+    exp_wt = effective_mask_weight(mask, geo_id, guide_l=perceptual_luma_guide(sp_oracle, 0.0))
+    np.testing.assert_array_equal(meta["display_overlay"][0][..., 3], np.rint(exp_wt[ov_rect[1]:ov_rect[3], ov_rect[0]:ov_rect[2]] * 90).astype(np.uint8))

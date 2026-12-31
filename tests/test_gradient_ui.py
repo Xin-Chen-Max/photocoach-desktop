@@ -195,3 +195,51 @@ def test_ai_previews_use_real_mask_parameters_but_never_display_overlays(monkeyp
     context=request_context(request)
     assert context['parameters']['local_gradients'][0]['exposure_ev']==1
     assert 'overlay' not in json.dumps(context).lower()
+
+
+def test_mainwindow_show_mask_overlay_matches_pre_mask_guide_under_natural_v1(window):
+    from PySide6.QtGui import QImage
+    from photocoach.gradients import effective_mask_weight, perceptual_luma_guide
+    from photocoach.imaging import DecodedPhoto, RawOptions
+
+    w = window
+    lin = np.full((200, 300, 3), np.array([0.08, 0.10, 0.14], dtype=np.float32), dtype=np.float32)
+    lin[50:140, 100:200] = np.array([0.010, 0.009, 0.008], dtype=np.float32)
+    lin.setflags(write=False)
+    meta = {
+        "sha256": "photo-a",
+        "photo_id": "photo-a",
+        "half_size": False,
+        "output_size": [300, 200],
+        "visible_size": [300, 200],
+        "orientation_flip": 0,
+    }
+    photo = DecodedPhoto(lin, meta, RawOptions(), False, Path("synthetic.ARW"))
+    w.engine.photo = lambda *args, **kwargs: (photo, lin)
+    w.engine.cache.get = lambda *args, **kwargs: photo
+
+    mask = RadialGradient(
+        "m1", "Subject", (0.20, 0.15), (0.80, 0.80),
+        exposure_ev=1.5, shadows=0.6, feather=0.5,
+        luma_min=0.0, luma_max=0.22, luma_feather=0.06, edge_aware=True,
+    )
+    w.store.activate(Path("synthetic.ARW"), "photo-a", base_rendering="natural_v1")
+    w.store.set_parameter("local_gradients", (mask,))
+    w.local_gradients.show_mask.setChecked(True)
+    w._sync_controls()
+
+    ov_spec = w.local_controller.overlay_spec()
+    assert ov_spec is not None and ov_spec.mode == "mask" and ov_spec.gradient == mask
+    w.engine.overlay_spec = ov_spec
+    pixels, _, rmeta = w.engine.render(w.store.current)
+    w.preview.configure_photo((300, 200))
+    w.preview.display(pixels)
+    w.preview.accept_overlay(rmeta.get("display_overlay"))
+
+    qimg = w.preview._overlay.convertToFormat(QImage.Format.Format_RGBA8888)
+    buf = np.frombuffer(qimg.constBits(), dtype=np.uint8).reshape((qimg.height(), qimg.bytesPerLine()))
+    act_a = buf[:, : qimg.width() * 4].reshape((qimg.height(), qimg.width(), 4))[..., 3]
+
+    geom = RenderGeometry.full((300, 200), Composition(), (300, 200))
+    exp_a = np.rint(effective_mask_weight(mask, geom, guide_l=perceptual_luma_guide(lin, 0.0)) * 90).astype(np.uint8)
+    assert np.array_equal(act_a, exp_a)

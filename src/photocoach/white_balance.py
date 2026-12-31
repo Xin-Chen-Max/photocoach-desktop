@@ -166,6 +166,15 @@ def measure_cfa_headroom(whole_data: np.ndarray, whole_colors: np.ndarray,
     }
 
 
+def _bayer_sample_grid(height: int, width: int) -> tuple[np.ndarray, np.ndarray]:
+    """Take a complete 2x2 Bayer cell every 8 pixels, about 1/16 of the sensor."""
+    def pairs(length: int) -> np.ndarray:
+        starts = np.arange(0, length - 1, 8)
+        return np.column_stack((starts, starts + 1)).ravel()
+
+    return np.ix_(pairs(height), pairs(width))
+
+
 def inspect_sensor_headroom(state, x_norm: float = 0.5, y_norm: float = 0.5, patch_px: int = 64) -> dict:
     """Read-only Bayer sensor headroom inspection at normalized composed coordinates."""
     import rawpy
@@ -193,11 +202,14 @@ def inspect_sensor_headroom(state, x_norm: float = 0.5, y_norm: float = 0.5, pat
                                  distortion=state.lens_corrections.distortion)
         rect = (slice(max(0, sy - half), min(h, sy + half + 1)),
                 slice(max(0, sx - half), min(w, sx + half + 1)))
+        # A uniform stride of four always lands on the same Bayer color.
+        grid = _bayer_sample_grid(h, w)
         stats = measure_cfa_headroom(
-            data[::4, ::4], colors[::4, ::4],
+            data[grid], colors[grid],
             data[rect], colors[rect],
             raw.black_level_per_channel, raw.white_level,
         )
+        stats["note"] += " Whole-frame values are sampled estimates. Clipping counts sites at or above 95%."
         stats["x_norm"] = round(float(x_norm), 3)
         stats["y_norm"] = round(float(y_norm), 3)
     if _fingerprint(source) != before:

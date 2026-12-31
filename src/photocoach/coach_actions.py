@@ -18,7 +18,7 @@ from .coach_grounding import (
 from .color_mixer import AXES, COLOR_KEYS
 from .color_grading import WHEEL_FIELDS, WHEEL_NAMES, _wheel_delta
 from .composition import output_size
-from .gradients import (DEFAULT_LUMA_FEATHER, LinearGradient, RadialGradient,
+from .gradients import (BrushMask, DEFAULT_LUMA_FEATHER, LinearGradient, RadialGradient,
                         validate_gradients, source_point)
 from .state import EditValues, validate_curve
 from .imaging import RawOptions
@@ -1095,6 +1095,10 @@ def make_lighting_action(recipe_id: str, values: EditValues,
     # Default recipe: Overhead 3D Subject Spotlight + Ambient Falloff (anchored on upper subject crest)
     ev = _clamp(custom_ev if custom_ev is not None else 0.46, -3.0, 3.0)
     ang = _clamp(custom_angle if custom_angle is not None else 0.0, -90.0, 90.0)
+    luma_min = 0.0
+    luma_max = 1.0
+    luma_feather = DEFAULT_LUMA_FEATHER
+    edge_aware = False
     if scene and scene.get("subject_candidates"):
         cand = scene["subject_candidates"][0]
         rig = build_overhead_spotlight_actions(
@@ -1102,6 +1106,9 @@ def make_lighting_action(recipe_id: str, values: EditValues,
             (scene["source_x"], scene["source_y"]),
             is_dark_subject=bool(cand.get("is_dark_subject", True)),
             recipe="spotlight",
+            sky_backed_silhouette=bool(cand.get("sky_backed_silhouette", False)),
+            subject_luma_p85=cand.get("subject_luma_p85"),
+            backdrop_luma_p25=cand.get("backdrop_luma_p25"),
         )
         k_spec, f_spec = rig[0], rig[1]
         k_start = tuple(k_spec["start"])
@@ -1116,6 +1123,10 @@ def make_lighting_action(recipe_id: str, values: EditValues,
         sh = float(k_spec["shadows"])
         feather = float(k_spec["feather"])
         w_spot = float(k_spec["warmth"])
+        luma_min = float(k_spec.get("luma_min", 0.0))
+        luma_max = float(k_spec.get("luma_max", 1.0))
+        luma_feather = float(k_spec.get("luma_feather", DEFAULT_LUMA_FEATHER))
+        edge_aware = bool(k_spec.get("edge_aware", False))
     elif scene:
         tx, ty = scene["target_x"], scene["target_y"]
         k_start = (_clamp(tx - 0.24, 0.08, 0.52), _clamp(ty - 0.28, 0.08, 0.52))
@@ -1138,6 +1149,10 @@ def make_lighting_action(recipe_id: str, values: EditValues,
         feather=feather if custom_feather is None else _clamp(custom_feather, 0.0, 1.0),
         warmth=w_spot if custom_warmth is None else _clamp(custom_warmth, -1.0, 1.0),
         angle=ang,
+        luma_min=luma_min,
+        luma_max=luma_max,
+        luma_feather=luma_feather,
+        edge_aware=edge_aware,
     )
     ambient_falloff = RadialGradient(
         id="coach-ambient-falloff",
@@ -2150,22 +2165,210 @@ def _mask_magnitude_check(
     return sorted(out), sorted(mag)
 
 
+def _strokes_same(sa: tuple, sr: tuple) -> bool:
+    return len(sa) == len(sr) and all(
+        bool(a.erase) == bool(b.erase)
+        and _steer_same(a.radius, b.radius)
+        and _steer_same(a.feather, b.feather)
+        and _steer_same(a.points, b.points)
+        for a, b in zip(sa, sr)
+    )
+
+
+def _radial_bounds(mask: RadialGradient) -> tuple[tuple[float, float], tuple[float, float]]:
+    return (
+        (min(float(mask.start[0]), float(mask.end[0])), min(float(mask.start[1]), float(mask.end[1]))),
+        (max(float(mask.start[0]), float(mask.end[0])), max(float(mask.start[1]), float(mask.end[1]))),
+    )
+
+
+def _mask_token(mid: str, field: str) -> str:
+    token = f"local_gradients.{mid}.{field}"
+    return token if len(token) <= 64 else f"local_gradients.{field}"
+
+
+def _mask_warmth_mismatch(a: Any, r: Any) -> str | None:
+    """Return one meaningful warmth or active spatial/guide mismatch, or None if equivalent."""
+    if type(a) is not type(r):
+        return "kind"
+    if abs(float(r.warmth) - float(a.warmth)) > _STEER_EPS:
+        return "warmth"
+    if bool(a.edge_aware) != bool(r.edge_aware):
+        return "edge_aware"
+    for name in ("luma_min", "luma_max"):
+        if not _steer_same(getattr(a, name), getattr(r, name)):
+            return name
+    if a.has_luma_range and r.has_luma_range and not _steer_same(a.luma_feather, r.luma_feather):
+        return "luma_feather"
+    if isinstance(a, RadialGradient):
+        if bool(a.inverted) != bool(r.inverted):
+            return "inverted"
+        a_lo, a_hi = _radial_bounds(a)
+        r_lo, r_hi = _radial_bounds(r)
+        a_ang = 90.0 if abs(float(a.angle) + 90.0) <= _STEER_EPS else float(a.angle)
+        r_ang = 90.0 if abs(float(r.angle) + 90.0) <= _STEER_EPS else float(r.angle)
+        for name, av, rv in (("start", a_lo, r_lo), ("end", a_hi, r_hi), ("feather", a.feather, r.feather), ("angle", a_ang, r_ang)):
+            if not _steer_same(av, rv):
+                return name
+        return None
+    if isinstance(a, BrushMask):
+        if bool(a.inverted) != bool(r.inverted):
+            return "inverted"
+        return None if _strokes_same(a.strokes, r.strokes) else "strokes"
+    if bool(a.inverted) == bool(r.inverted):
+        for name in ("start", "end"):
+            if not _steer_same(getattr(a, name), getattr(r, name)):
+                return name
+        return None
+    return None if (_steer_same(a.start, r.end) and _steer_same(a.end, r.start)) else "inverted"
+
+
+def _active_warm(mask: Any) -> bool:
+    return bool(mask.enabled) and abs(float(mask.warmth)) > _STEER_EPS
+
+
 def _keep_colors_mask_warmth_drift(
     base_masks: tuple,
     anchor_masks: tuple,
     refined_masks: tuple,
 ) -> list[str]:
-    """Flag warmth shifts on local masks when keep_colors steer is active."""
-    pairs, _ = _pair_masks_for_drift(base_masks, anchor_masks, refined_masks)
+    """Flag added, removed, changed, or shifted mask warmth (one bounded token per mask)."""
+    base_ids = {m.id for m in base_masks}
     out: list[str] = []
-    paired_ref_ids = {r.id for _, r in pairs}
-    for a, r in pairs:
-        if abs(float(r.warmth) - float(a.warmth)) > _STEER_EPS:
-            out.append(f"local_gradients.{a.id}.warmth")
-    for r in refined_masks:
-        if r.id not in paired_ref_ids and abs(float(r.warmth)) > _STEER_EPS:
-            out.append(f"local_gradients.{r.id}.warmth")
+
+    # Existing user masks (id in base_ids): strictly match by ID, never remap across IDs.
+    a_existing = {m.id: m for m in anchor_masks if m.id in base_ids}
+    r_existing = {m.id: m for m in refined_masks if m.id in base_ids}
+    for mid in sorted(a_existing.keys() | r_existing.keys()):
+        am, rm = a_existing.get(mid), r_existing.get(mid)
+        if am is None or rm is None:
+            present = am if am is not None else rm
+            if _active_warm(present):
+                out.append(_mask_token(mid, "warmth"))
+        elif not am.enabled and not rm.enabled:
+            if abs(float(rm.warmth) - float(am.warmth)) > _STEER_EPS:
+                out.append(_mask_token(mid, "warmth"))
+        elif bool(am.enabled) != bool(rm.enabled):
+            if abs(float(am.warmth)) > _STEER_EPS or abs(float(rm.warmth)) > _STEER_EPS:
+                out.append(_mask_token(mid, "warmth"))
+        elif _active_warm(am) or _active_warm(rm):
+            field = _mask_warmth_mismatch(am, rm)
+            if field is not None:
+                out.append(_mask_token(mid, field))
+
+    # Uncommitted new masks: match equivalent active warmth across fresh IDs, names, or order.
+    a_new_warm = [m for m in anchor_masks if m.id not in base_ids and _active_warm(m)]
+    r_new_warm = [m for m in refined_masks if m.id not in base_ids and _active_warm(m)]
+    used_ref: set[int] = set()
+    rem_anchor: list[Any] = []
+    for am in a_new_warm:
+        match_idx = next(
+            (i for i, rm in enumerate(r_new_warm)
+             if i not in used_ref and rm.id == am.id and _mask_warmth_mismatch(am, rm) is None),
+            None,
+        )
+        if match_idx is None:
+            match_idx = next(
+                (i for i, rm in enumerate(r_new_warm)
+                 if i not in used_ref and _mask_warmth_mismatch(am, rm) is None),
+                None,
+            )
+        if match_idx is not None:
+            used_ref.add(match_idx)
+        else:
+            rem_anchor.append(am)
+    rem_refined = [rm for i, rm in enumerate(r_new_warm) if i not in used_ref]
+    if rem_anchor or rem_refined:
+        pairs, _ = _pair_masks_for_drift((), tuple(rem_anchor), tuple(rem_refined))
+        paired_a = {a.id for a, _ in pairs}
+        paired_r = {r.id for _, r in pairs}
+        for a, r in pairs:
+            field = _mask_warmth_mismatch(a, r)
+            if field is not None:
+                out.append(_mask_token(a.id, field))
+        out.extend(_mask_token(a.id, "warmth") for a in rem_anchor if a.id not in paired_a)
+        out.extend(_mask_token(r.id, "warmth") for r in rem_refined if r.id not in paired_r)
+
+    # New disabled masks: preserve stored warmth when matched by ID or (type, name).
+    a_new_off = [m for m in anchor_masks if m.id not in base_ids and not m.enabled]
+    r_new_off = [m for m in refined_masks if m.id not in base_ids and not m.enabled]
+    used_off: set[int] = set()
+    for am in a_new_off:
+        idx = next((i for i, rm in enumerate(r_new_off) if i not in used_off and rm.id == am.id), None)
+        if idx is None:
+            idx = next(
+                (i for i, rm in enumerate(r_new_off)
+                 if i not in used_off and type(rm) is type(am) and rm.name.casefold() == am.name.casefold()),
+                None,
+            )
+        if idx is not None:
+            used_off.add(idx)
+            if abs(float(r_new_off[idx].warmth) - float(am.warmth)) > _STEER_EPS:
+                out.append(_mask_token(am.id, "warmth"))
     return sorted(out)
+
+
+def _curve_value_at(points: tuple[tuple[float, float], ...], x: float) -> float:
+    """Evaluate a validated piecewise-linear curve on [0, 1]."""
+    if x <= points[0][0]:
+        return float(points[0][1])
+    for (x0, y0), (x1, y1) in zip(points, points[1:]):
+        if x <= x1:
+            span = x1 - x0
+            if span <= 0.0:
+                return float(y1)
+            return float(y0 + ((x - x0) / span) * (y1 - y0))
+    return float(points[-1][1])
+
+
+def _curve_magnitude_violation(
+    direction: str,
+    base_curve: tuple[tuple[float, float], ...],
+    anchor_curve: tuple[tuple[float, float], ...],
+    refined_curve: tuple[tuple[float, float], ...],
+) -> bool:
+    """Exact continuous [0, 1] monotonic shrink/grow check for piecewise-linear RGB curves.
+
+    On each interval [x_i, x_{i+1}] of the sorted knot union, sel(x)=anchor(x)-base(x) and
+    ref(x)=refined(x)-base(x) are affine. Splitting at sel's interior zero-crossing x_zero
+    guarantees sel does not change sign on any sub-interval, so checking all knots and
+    interior zero-crossings is exact over all of [0, 1].
+    """
+    xs = sorted({float(p[0]) for p in (*base_curve, *anchor_curve, *refined_curve)})
+    eval_xs: list[float] = list(xs)
+    for x0, x1 in zip(xs, xs[1:]):
+        sel0 = _curve_value_at(anchor_curve, x0) - _curve_value_at(base_curve, x0)
+        sel1 = _curve_value_at(anchor_curve, x1) - _curve_value_at(base_curve, x1)
+        if (sel0 < 0.0 < sel1) or (sel1 < 0.0 < sel0):
+            x_zero = x0 + (x1 - x0) * (-sel0) / (sel1 - sel0)
+            if x0 < x_zero < x1:
+                eval_xs.append(x_zero)
+    for x in eval_xs:
+        bv = _curve_value_at(base_curve, x)
+        sel = _curve_value_at(anchor_curve, x) - bv
+        ref = _curve_value_at(refined_curve, x) - bv
+        if _scalar_delta_violation(direction, sel, ref):
+            return True
+    return False
+
+
+def _group_magnitude_violations(
+    direction: str,
+    root: str,
+    fields: tuple[str, ...],
+    base_obj: Any,
+    anchor_obj: Any,
+    refined_obj: Any,
+) -> list[str]:
+    """Check monotonic shrink/grow on numeric subfields of a grouped EditValues control."""
+    mag: list[str] = []
+    for field_name in fields:
+        bv = float(getattr(base_obj, field_name))
+        av = float(getattr(anchor_obj, field_name))
+        rv = float(getattr(refined_obj, field_name))
+        if _scalar_delta_violation(direction, av - bv, rv - bv):
+            mag.append(f"{root}.{field_name}")
+    return mag
 
 
 def _color_magnitude_violations(direction: str, base: EditValues, anchor: EditValues, refined: EditValues) -> list[str]:
@@ -2185,6 +2388,17 @@ def _color_magnitude_violations(direction: str, base: EditValues, anchor: EditVa
             rv = float(getattr(rw, field_name))
             if _scalar_delta_violation(direction, av - bv, rv - bv):
                 mag.append(f"color_grading.{zone}.{field_name}")
+    if not _steer_same(base.color_grading, anchor.color_grading):
+        mag.extend(
+            _group_magnitude_violations(
+                direction,
+                "color_grading",
+                ("blend", "balance"),
+                base.color_grading,
+                anchor.color_grading,
+                refined.color_grading,
+            )
+        )
     return sorted(mag)
 
 
@@ -2288,6 +2502,31 @@ def candidate_style_drift(
             m_oos, m_mag = _mask_magnitude_check(direction, base.local_gradients, anchor.local_gradients, refined.local_gradients)
             out_of_scope.extend(m_oos)
             magnitude.extend(m_mag)
+        if "rgb_curve" in changed and "rgb_curve" not in out_of_scope:
+            if _curve_magnitude_violation(direction, base.rgb_curve, anchor.rgb_curve, refined.rgb_curve):
+                magnitude.append("rgb_curve")
+        if "detail" in changed and "detail" not in out_of_scope:
+            magnitude.extend(
+                _group_magnitude_violations(
+                    direction,
+                    "detail",
+                    ("sharpening", "masking", "luminance_nr", "chroma_nr"),
+                    base.detail,
+                    anchor.detail,
+                    refined.detail,
+                )
+            )
+        if "lens_corrections" in changed and "lens_corrections" not in out_of_scope:
+            magnitude.extend(
+                _group_magnitude_violations(
+                    direction,
+                    "lens_corrections",
+                    ("distortion", "vignetting_ev", "ca_red", "ca_blue"),
+                    base.lens_corrections,
+                    anchor.lens_corrections,
+                    refined.lens_corrections,
+                )
+            )
         if "color_mixer" in changed or "color_grading" in changed:
             magnitude.extend(_color_magnitude_violations(direction, base, anchor, refined))
         if direction == "shrink":

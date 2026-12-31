@@ -161,9 +161,22 @@ def test_final_hash_failure_is_not_reported_as_unchanged(verification_fixture, m
     assert report["technical_probe_completed"] is False
 
 
-@pytest.mark.parametrize("flip,expected", [(0, [12, 8]), (3, [12, 8]), (5, [8, 12]), (6, [8, 12])])
+@pytest.mark.parametrize(
+    "flip,expected",
+    [
+        (0, [12, 8]),
+        (1, [12, 8]),
+        (2, [12, 8]),
+        (3, [12, 8]),
+        (4, [8, 12]),
+        (5, [8, 12]),
+        (6, [8, 12]),
+        (7, [8, 12]),
+    ],
+)
 def test_orientation_dimensions_use_libraw_flip_not_exif_numbers(flip, expected) -> None:
     result = cli._orientation_check({"visible_size": [12, 8], "output_size": expected, "orientation_flip": flip})
+    assert result["expected_full_size_from_orientation"] == expected
     assert result["dimensions_match_orientation"] is True
     assert result["visual_rotation_check"] == "pending_manual"
 

@@ -20,6 +20,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from dataclasses import dataclass
 from functools import lru_cache
+import hashlib
 import importlib.metadata
 import math
 from pathlib import Path
@@ -298,6 +299,11 @@ def _fingerprint(path: Path) -> tuple[int, int, int]:
     return stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
+def _check_source_unchanged(path: Path, before: tuple[int, int, int]) -> None:
+    if _fingerprint(path) != before:
+        raise RuntimeError("Another program changed the source file during reading. Reopen the photo.")
+
+
 def decode_raw(
     path: str | Path, options: RawOptions = RawOptions(), *, half_size: bool = True, cancel=None
 ) -> DecodedPhoto:
@@ -380,8 +386,7 @@ def decode_raw(
         ) from exc
     if cancel is not None and cancel.is_set():
         raise CancelledError()
-    if _fingerprint(source) != before:
-        raise RuntimeError("Another program changed the source file during reading. Reopen the photo.")
+    _check_source_unchanged(source, before)
     if decoded.dtype != np.uint16 or decoded.ndim != 3 or decoded.shape[2] != 3:
         raise ValueError("The decoder did not return the expected 16-bit RGB image.")
     linear = decoded.astype(np.float32)
@@ -389,6 +394,8 @@ def decode_raw(
     linear.setflags(write=False)
     metadata["output_size"] = [int(linear.shape[1]), int(linear.shape[0])]
     metadata.update(_shooting_metadata(source))
+    # The header reader reopens the path and may have seen a replacement file.
+    _check_source_unchanged(source, before)
     return DecodedPhoto(linear, metadata, options, bool(half_size), source)
 
 
@@ -402,26 +409,41 @@ class CameraPreviewResult:
 
 
 def _apply_libraw_flip(arr: np.ndarray, flip: int) -> np.ndarray:
-    if flip == 3:
-        return np.rot90(arr, 2)
-    if flip == 5:
-        return np.rot90(arr, 1)
-    if flip == 6:
-        return np.rot90(arr, 3)
+    """Apply the inverse of white_balance.sensor_position for LibRaw 3-bit flip codes 0..7."""
+    if flip not in (1, 2, 3, 4, 5, 6, 7):
+        return arr
+    if flip & 2:
+        arr = arr[::-1, :]
+    if flip & 1:
+        arr = arr[:, ::-1]
+    if flip & 4:
+        arr = np.swapaxes(arr, 0, 1)
     return arr
+
+
+def _should_apply_libraw_flip(arr: np.ndarray, flip: int, expected_size: tuple[int, int] | None) -> bool:
+    """Decide whether a thumbnail still needs LibRaw flip relative to oriented expected_size."""
+    if flip not in (1, 2, 3, 4, 5, 6, 7):
+        return False
+    if expected_size is None or not (flip & 4):
+        return True
+    if expected_size[0] == expected_size[1] or arr.shape[1] == arr.shape[0]:
+        return True
+    return (arr.shape[1] > arr.shape[0]) != (expected_size[0] > expected_size[1])
 
 
 def extract_camera_preview(
     path: str | Path,
     *,
+    expected_photo_id: str | None = None,
     expected_size: tuple[int, int] | None = None,
     orientation_flip: int | None = None,
     cancel=None,
 ) -> CameraPreviewResult:
     """Extract the read-only camera embedded JPEG/bitmap preview reflecting as-shot camera settings.
 
-    Never modifies source files and never raises on missing/corrupt thumbnails; returns
-    source_kind='unavailable' with an explicit fallback_reason instead.
+    Missing or corrupt thumbnails return 'unavailable' with a fallback reason.
+    A mismatch with the open photo raises before decoding or caching a reference.
     """
     import io
     from PIL import Image, ImageOps
@@ -444,8 +466,18 @@ def extract_camera_preview(
     unsupported_thumb_err = getattr(rawpy, "LibRawUnsupportedThumbnailError", ())
     if not (isinstance(unsupported_thumb_err, type) and issubclass(unsupported_thumb_err, BaseException)):
         unsupported_thumb_err = ()
+    # rawpy reads the entire stream. Verify and decode the same snapshot even if
+    # another program replaces the file between the check and thumbnail extraction.
     try:
-        with source.open("rb") as stream, rawpy.imread(stream) as raw:
+        raw_bytes = source.read_bytes()
+    except OSError:
+        return CameraPreviewResult(None, "unavailable", "decode_failed")
+    if expected_photo_id is not None and hashlib.sha256(raw_bytes).hexdigest() != expected_photo_id:
+        raise RuntimeError("The source file has changed. Reopen the photo.")
+    if cancel is not None and cancel.is_set():
+        raise CancelledError()
+    try:
+        with io.BytesIO(raw_bytes) as stream, rawpy.imread(stream) as raw:
             flip = int(raw.sizes.flip) if orientation_flip is None else int(orientation_flip)
             thumb = raw.extract_thumb()
     except no_thumb_err:
@@ -454,6 +486,8 @@ def extract_camera_preview(
         return CameraPreviewResult(None, "unavailable", "unsupported_thumbnail")
     except (OSError, ValueError, RuntimeError, libraw_error):
         return CameraPreviewResult(None, "unavailable", "decode_failed")
+    # rawpy also holds the input buffer. Release both references before expanding JPEG pixels.
+    del raw, raw_bytes
     if cancel is not None and cancel.is_set():
         raise CancelledError()
     thumb_fmt = getattr(rawpy, "ThumbFormat", None)
@@ -471,14 +505,8 @@ def extract_camera_preview(
         except Exception:
             return CameraPreviewResult(None, "unavailable", "jpeg_decode_failed")
         # Apply RAW orientation_flip only if the embedded JPEG lacked EXIF rotation.
-        if exif_orient in (None, 1) and flip in (3, 5, 6):
-            if expected_size is not None and expected_size[0] != expected_size[1] and arr.shape[1] != arr.shape[0]:
-                if (arr.shape[1] > arr.shape[0]) != (expected_size[0] > expected_size[1]):
-                    arr = _apply_libraw_flip(arr, flip)
-                elif flip == 3:
-                    arr = _apply_libraw_flip(arr, flip)
-            elif expected_size is None:
-                arr = _apply_libraw_flip(arr, flip)
+        if exif_orient in (None, 1) and _should_apply_libraw_flip(arr, flip, expected_size):
+            arr = _apply_libraw_flip(arr, flip)
         arr = np.ascontiguousarray(arr, dtype=np.uint8)
         arr.setflags(write=False)
         return CameraPreviewResult(arr, "embedded_jpeg", "")
@@ -487,11 +515,8 @@ def extract_camera_preview(
             arr = np.asarray(thumb.data, dtype=np.uint8)
             if arr.ndim != 3 or arr.shape[2] != 3 or arr.shape[0] < 16 or arr.shape[1] < 16:
                 return CameraPreviewResult(None, "unavailable", "invalid_dimensions")
-            if flip in (3, 5, 6):
-                if expected_size is None or expected_size[0] == expected_size[1] or (
-                    (arr.shape[1] > arr.shape[0]) != (expected_size[0] > expected_size[1])
-                ) or flip == 3:
-                    arr = _apply_libraw_flip(arr, flip)
+            if _should_apply_libraw_flip(arr, flip, expected_size):
+                arr = _apply_libraw_flip(arr, flip)
             arr = np.ascontiguousarray(arr, dtype=np.uint8)
             arr.setflags(write=False)
             return CameraPreviewResult(arr, "embedded_bitmap", "")

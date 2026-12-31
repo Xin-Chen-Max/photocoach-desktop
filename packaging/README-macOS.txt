@@ -27,6 +27,10 @@ Notes
 - Double-click a slider to reset it. Choose Apply white balance to commit
   Warmth, Tint or RGB gains. Brush size and feather affect the next stroke.
 - Clear list removes recent project paths only. It leaves project files intact.
+- Keep .photocoach files private. They contain the RAW reference, goal and history.
+  Save beside the RAW to store just its filename. Copy both files together.
+  Projects saved elsewhere may include a full path with your username.
+  If prompted, locate the identical RAW. Use Export image for a JPEG or 16-bit TIFF.
 - Original `.ARW` and `.NEF` RAW files stay strictly read-only.
 - Python and required image/UI libraries are bundled inside the `.app`.
 - Ollama and AI model weights are separate downloads. If `Ollama.app` is already

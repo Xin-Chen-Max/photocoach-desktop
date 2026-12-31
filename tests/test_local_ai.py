@@ -468,6 +468,191 @@ def test_windows_vram_detection_nvidia_smi_winreg_and_headroom_fit(monkeypatch):
     assert fit_12b.status == "fits_vram"
 
 
+def test_nvidia_smi_probe_bounds_stalled_launch_dedupes_and_recovers(monkeypatch):
+    # Deterministic self-releasing mock simulating a stalled subprocess launch.
+    exact_cmd = ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"]
+    release = threading.Event()
+    call_started = threading.Event()
+    calls = []
+    threads_seen = []
+    worker_errors = []
+
+    class FakeProc:
+        def __init__(self, stdout, returncode=0):
+            self.stdout = stdout
+            self.returncode = returncode
+
+    def fake_run(cmd, **kwargs):
+        try:
+            assert cmd == exact_cmd
+            assert kwargs.get("capture_output") is True
+            assert kwargs.get("text") is True
+            assert kwargs.get("timeout") and kwargs["timeout"] > 0
+            calls.append(list(cmd))
+            threads_seen.append(threading.current_thread())
+            if len(calls) == 1:
+                call_started.set()
+                # Self-releasing even if unpatched code ignores the timeout.
+                release.wait(timeout=2.5)
+                return FakeProc("NVIDIA GeForce RTX 4090, 24576\n")
+            return FakeProc("NVIDIA GeForce RTX 4080 Super, 16384\n")
+        except BaseException as exc:
+            worker_errors.append(exc)
+            raise
+
+    monkeypatch.setattr(runtime.subprocess, "run", fake_run)
+    monkeypatch.setattr(runtime, "_NVIDIA_SMI_PROBE_TIMEOUT_SECONDS", 0.2, raising=False)
+
+    start = time.monotonic()
+    first = runtime._probe_nvidia_smi_vram()
+    first_elapsed = time.monotonic() - start
+    try:
+        assert call_started.is_set()
+        assert first == (0, "")
+        assert first_elapsed < 0.8, f"stalled probe blocked caller for {first_elapsed:.2f}s"
+
+        # Repeated calls while probe 1 is still wedged must return (0, "") without
+        # invoking subprocess.run again or creating another worker thread.
+        second = runtime._probe_nvidia_smi_vram()
+        third = runtime._probe_nvidia_smi_vram()
+        assert second == (0, "") and third == (0, "")
+        assert len(calls) == 1
+        assert len(threads_seen) == 1
+        assert threads_seen[0] is not threading.current_thread()
+        assert threads_seen[0].daemon is True
+    finally:
+        release.set()
+
+    # Wait for the released worker thread to finish, then confirm recovery gets a fresh
+    # response (not the stale RTX 4090 result from the abandoned timed-out probe).
+    threads_seen[0].join(timeout=2.0)
+    assert not threads_seen[0].is_alive()
+    assert not worker_errors, f"unexpected worker errors: {worker_errors}"
+    reset_deadline = time.monotonic() + 1.0
+    while getattr(runtime, "_nvidia_smi_probe_token", None) is not None and time.monotonic() < reset_deadline:
+        time.sleep(0.01)
+    assert getattr(runtime, "_nvidia_smi_probe_token", None) is None
+    recovered = runtime._probe_nvidia_smi_vram()
+    assert len(calls) == 2
+    assert not worker_errors, f"unexpected worker errors: {worker_errors}"
+    assert recovered == (16384 * 1024 * 1024, "NVIDIA GeForce RTX 4080 Super")
+
+
+def test_nvidia_smi_probe_bounds_timeout_cleanup_with_real_child(monkeypatch):
+    # Real disposable Python child spawning a self-releasing grandchild that inherits
+    # stdout/stderr pipes, so CPython's subprocess.run(..., timeout=1.5) kills the child
+    # and stalls inside communicate() until the grandchild exits at ~2.4s.
+    import subprocess
+    import sys
+
+    exact_cmd = ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"]
+    real_run = subprocess.run
+    child_invoked = threading.Event()
+    child_done = threading.Event()
+    child_errors = []
+    child_exc_types = []
+    child_code = (
+        "import subprocess, sys, time; "
+        "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(2.4)'], close_fds=False); "
+        "print('NVIDIA GeForce RTX 4090, 24576', flush=True); "
+        "time.sleep(2.4)"
+    )
+
+    def redirect_to_disposable_child(cmd, **kwargs):
+        try:
+            assert cmd == exact_cmd
+            child_invoked.set()
+            try:
+                return real_run([sys.executable, "-c", child_code], **kwargs)
+            except Exception as exc:
+                child_exc_types.append(type(exc).__name__)
+                raise
+        except BaseException as exc:
+            if not isinstance(exc, subprocess.TimeoutExpired):
+                child_errors.append(exc)
+            raise
+        finally:
+            child_done.set()
+
+    monkeypatch.setattr(runtime.subprocess, "run", redirect_to_disposable_child)
+    # Uses the real default probe timeout (1.5s), never calling native nvidia-smi.
+    start = time.monotonic()
+    result = runtime._probe_nvidia_smi_vram()
+    elapsed = time.monotonic() - start
+    try:
+        assert child_invoked.is_set(), "disposable child wrapper was never invoked"
+        assert result == (0, "")
+        assert elapsed < 2.0, f"timeout cleanup stalled caller for {elapsed:.2f}s"
+    finally:
+        # Ensure the self-releasing grandchild and worker cleanup completed cleanly.
+        assert child_done.wait(timeout=4.0), "disposable child did not finish within 4.0s"
+        reset_deadline = time.monotonic() + 1.0
+        while getattr(runtime, "_nvidia_smi_probe_token", None) is not None and time.monotonic() < reset_deadline:
+            time.sleep(0.01)
+    assert not child_errors, f"unexpected child wrapper errors: {child_errors}"
+    assert child_exc_types == ["TimeoutExpired"], f"expected TimeoutExpired, got {child_exc_types}"
+    assert getattr(runtime, "_nvidia_smi_probe_token", None) is None
+
+
+def test_nvidia_smi_probe_parsing_edge_cases_and_winreg_fallback(monkeypatch):
+    long_name = "NVIDIA " + ("X" * 100)
+    responses = iter([
+        SimpleNamespace(returncode=1, stdout="NVIDIA GeForce RTX 4090, 24576\n"),
+        SimpleNamespace(returncode=0, stdout=""),
+        SimpleNamespace(returncode=0, stdout="badline\nIntel, notanumber\nZero GPU, 0\n"),
+        SimpleNamespace(returncode=0, stdout=f"{long_name}, 8192\n"),
+    ])
+
+    monkeypatch.setattr(runtime.subprocess, "run", lambda *a, **k: next(responses))
+    assert runtime._probe_nvidia_smi_vram() == (0, "")
+    assert runtime._probe_nvidia_smi_vram() == (0, "")
+    assert runtime._probe_nvidia_smi_vram() == (0, "")
+    vram_b, gpu_name = runtime._probe_nvidia_smi_vram()
+    assert vram_b == 8192 * 1024 * 1024
+    assert len(gpu_name) == 80 and gpu_name == long_name[:80]
+
+    # When nvidia-smi returns (0, ""), detect_local_hardware falls back to winreg,
+    # and returns unknown (0, "") when winreg also finds nothing (never fabricates a GPU).
+    monkeypatch.setattr(runtime, "is_macos", lambda: False)
+    monkeypatch.setattr(runtime, "_probe_nvidia_smi_vram", lambda: (0, ""))
+    monkeypatch.setattr(runtime, "_probe_winreg_vram", lambda: (12 * 1024 ** 3, "WinReg GPU"))
+    monkeypatch.setattr(runtime, "_probe_system_ram", lambda: 32 * 1024 ** 3)
+    monkeypatch.setattr(runtime, "_probe_free_disk_bytes", lambda _d: 50 * 10 ** 9)
+    hw_winreg = runtime.detect_local_hardware()
+    assert hw_winreg.vram_bytes == 12 * 1024 ** 3 and hw_winreg.gpu_name == "WinReg GPU"
+
+    monkeypatch.setattr(runtime, "_probe_winreg_vram", lambda: (0, ""))
+    hw_unknown = runtime.detect_local_hardware()
+    assert hw_unknown.vram_bytes == 0 and hw_unknown.gpu_name == ""
+
+
+def test_nvidia_smi_probe_thread_start_failure_resets_inflight(monkeypatch):
+    class FailingThread:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            raise RuntimeError("cannot start thread")
+
+    # Never invoke native nvidia-smi even if run against unpatched code.
+    monkeypatch.setattr(
+        runtime.subprocess,
+        "run",
+        lambda *a, **k: pytest.fail("subprocess.run must not be called when thread start fails"),
+    )
+    monkeypatch.setattr(runtime.threading, "Thread", FailingThread)
+    assert runtime._probe_nvidia_smi_vram() == (0, "")
+
+    # Next call recovers cleanly once thread creation works again.
+    monkeypatch.undo()
+    monkeypatch.setattr(
+        runtime.subprocess,
+        "run",
+        lambda *a, **k: SimpleNamespace(returncode=0, stdout="NVIDIA GeForce RTX 4070, 12288\n"),
+    )
+    assert runtime._probe_nvidia_smi_vram() == (12288 * 1024 * 1024, "NVIDIA GeForce RTX 4070")
+
+
 def test_pull_progress_tracker_monotonic_multi_layer_and_success_100():
     tracker = client.PullProgressTracker(expected_model_bytes=19_000_000_000)
     e1 = tracker.update({"status": "pulling", "digest": "sha256:layer1", "total": 10_000_000_000, "completed": 5_000_000_000})

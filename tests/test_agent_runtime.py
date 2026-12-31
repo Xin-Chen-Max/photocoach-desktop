@@ -1802,6 +1802,291 @@ def test_agent_runtime_with_selected_region_records_roi_span_and_replay_cleanlin
         assert forbidden not in req2_blob
 
 
+_BEFORE_ONLY_DIAG_KEYS = frozenset({
+    "before_delta",
+    "before_mean_a",
+    "before_mean_b",
+    "before_chroma",
+    "delta_a",
+    "delta_b",
+    "shift_ab",
+})
+
+
+def _collect_before_diag_keys(obj, prefix: str = "") -> list[str]:
+    hits: list[str] = []
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            path = f"{prefix}.{k}" if prefix else str(k)
+            if k in _BEFORE_ONLY_DIAG_KEYS or str(k).startswith("before_"):
+                hits.append(path)
+            hits.extend(_collect_before_diag_keys(v, path))
+    elif isinstance(obj, list):
+        for idx, item in enumerate(obj):
+            hits.extend(_collect_before_diag_keys(item, f"{prefix}[{idx}]"))
+    return hits
+
+
+def _extract_turn_payload_for_tool(protocol: str, doc: dict, tool_name: str) -> tuple[dict, int]:
+    if protocol == "gemini":
+        for content in doc.get("contents", ()):
+            for part in content.get("parts", ()):
+                fr = part.get("functionResponse")
+                if fr and fr.get("name") == tool_name:
+                    return fr["response"], len(fr.get("parts") or ())
+    elif protocol == "responses":
+        items = doc.get("input", ())
+        for idx, item in enumerate(items):
+            if item.get("type") == "function_call_output":
+                img_count = 0
+                if idx + 1 < len(items) and items[idx + 1].get("role") == "user":
+                    img_count = sum(p.get("type") == "input_image" for p in items[idx + 1].get("content", ()))
+                return json.loads(item["output"]), img_count
+    elif protocol == "ollama":
+        msgs = doc.get("messages", ())
+        for idx, msg in enumerate(msgs):
+            if msg.get("role") == "tool" and msg.get("tool_name") == tool_name:
+                img_count = 0
+                if idx + 1 < len(msgs) and msgs[idx + 1].get("role") == "user":
+                    img_count = len(msgs[idx + 1].get("images") or ())
+                return json.loads(msg["content"]), img_count
+    else:
+        msgs = doc.get("messages", ())
+        for idx, msg in enumerate(msgs):
+            if msg.get("role") == "tool":
+                img_count = 0
+                if idx + 1 < len(msgs) and msgs[idx + 1].get("role") == "user":
+                    img_count = sum(p.get("type") == "image_url" for p in msgs[idx + 1].get("content", ()))
+                return json.loads(msg["content"]), img_count
+    raise AssertionError(f"Missing {tool_name} response in {protocol} turn-2 request.")
+
+
+def _extract_turn1_context_and_images(protocol: str, doc: dict) -> tuple[dict, int]:
+    if protocol == "gemini":
+        parts = doc["contents"][0]["parts"]
+        return json.loads(parts[0]["text"]), sum("inlineData" in p for p in parts)
+    if protocol == "responses":
+        content = doc["input"][0]["content"]
+        return json.loads(content[0]["text"]), sum(p.get("type") == "input_image" for p in content)
+    if protocol == "ollama":
+        user_msg = doc["messages"][1]
+        text = user_msg["content"].split("\nImages in order:", 1)[0]
+        return json.loads(text), len(user_msg.get("images") or ())
+    content = doc["messages"][1]["content"]
+    return json.loads(content[0]["text"]), sum(p.get("type") == "image_url" for p in content)
+
+
+@pytest.mark.parametrize("protocol", ["gemini", "responses", "chat_completions", "ollama"])
+def test_current_only_region_diagnostics_withholds_before_pixels_across_protocols(monkeypatch, protocol):
+    import photocoach.agent_tools as agent_tools_mod
+    from photocoach.coach import build_request
+
+    store = StateStore()
+    before_state = store.activate(Path("C:/secret-dir/private-raw.ARW"), "secret-hash-1234")
+    store.set_exposure(0.5)
+    curr_state = store.current
+
+    h, w = 80, 100
+    before_a = np.full((h, w, 3), [40, 50, 75], dtype=np.uint8)
+    before_a[20:60, 25:75] = [120, 122, 124]
+    before_b = np.full((h, w, 3), [220, 175, 130], dtype=np.uint8)
+    before_b[20:60, 25:75] = [255, 210, 165]
+    current = np.full((h, w, 3), [135, 130, 122], dtype=np.uint8)
+    current[20:60, 25:75] = [190, 150, 118]
+    roi = (0.25, 0.25, 0.75, 0.75)
+
+    endpoint = (
+        "http://127.0.0.1:11435/api/chat" if protocol == "ollama"
+        else api.GEMINI_ENDPOINT if protocol == "gemini"
+        else "https://api.openai.com/v1/responses" if protocol == "responses"
+        else "https://api.openai.com/v1/chat/completions"
+    )
+    model = (
+        "qwen3.6:27b" if protocol == "ollama"
+        else "gemini-3.5-flash" if protocol == "gemini"
+        else "gpt-5.4"
+    )
+    cfg = api.ApiConfig(endpoint, model, protocol)
+    api_key = "" if protocol == "ollama" else "k"
+
+    spy_calls: list[dict] = []
+    orig_analyze = agent_tools_mod.analyze_region_diagnostics
+
+    def spy_analyze(*args, **kwargs):
+        spy_calls.append({
+            "before_pixels": kwargs.get("before_pixels"),
+            "before_color_grading": kwargs.get("before_color_grading"),
+            "before_raw_options": kwargs.get("before_raw_options"),
+        })
+        return orig_analyze(*args, **kwargs)
+
+    monkeypatch.setattr(agent_tools_mod, "analyze_region_diagnostics", spy_analyze)
+
+    def _run_two(include_before: bool, tool_args: dict):
+        turn1_docs, turn2_wire, tool_payloads, img_counts = [], [], [], []
+        for before_px in (before_a, before_b):
+            orig_before = before_px.copy()
+            req = build_request(
+                curr_state, before_state, store.events, before_px, current,
+                question="Inspect this region.", source_size=(w, h), roi=roi,
+            )
+            orig_params = json.dumps(req.parameters, sort_keys=True)
+            captured: list[dict] = []
+            captured_bytes: list[bytes] = []
+
+            def transport(c, key, payload_bytes, cancel):
+                raw_bytes = bytes(payload_bytes)
+                captured_bytes.append(raw_bytes)
+                doc = json.loads(raw_bytes.decode("utf-8"))
+                captured.append(doc)
+                if len(captured) == 1:
+                    return 200, _tool_response(protocol, "inspect_region_diagnostics", tool_args)
+                return 200, _final_response(protocol, _final_json(actions=[]))
+
+            spy_calls.clear()
+            res = AgentRuntime(
+                api.ApiCoach(cfg, api_key, transport=transport),
+                build_default_tool_registry(),
+            ).run(req, state=curr_state, include_before=include_before)
+            assert res.aborted_reason == ""
+            assert np.array_equal(req.before_preview, orig_before)
+            assert json.dumps(req.parameters, sort_keys=True) == orig_params
+            assert len(spy_calls) == 1
+            if include_before:
+                assert spy_calls[0]["before_pixels"] is not None
+                assert np.array_equal(spy_calls[0]["before_pixels"], orig_before)
+            else:
+                assert spy_calls[0]["before_pixels"] is None
+                assert spy_calls[0]["before_color_grading"] is None
+                assert spy_calls[0]["before_raw_options"] is None
+
+            turn1_docs.append(captured[0])
+            turn2_wire.append(captured_bytes[1])
+            tp, ic = _extract_turn_payload_for_tool(protocol, captured[1], "inspect_region_diagnostics")
+            tool_payloads.append(tp)
+            img_counts.append(ic)
+        return turn1_docs, turn2_wire, tool_payloads, img_counts
+
+    # Current-only (include_before=False): zero before pixels, measurements, or variation across aligned before frames.
+    t1_docs, t2_wire, payloads, img_counts = _run_two(False, {"include_overlay": True})
+    t1_ctx, t1_imgs = _extract_turn1_context_and_images(protocol, t1_docs[0])
+    assert t1_imgs == 1
+    assert t1_ctx["included_previews"] == ["current"]
+    assert "before_parameters" in t1_ctx
+    assert "before" not in t1_ctx["application_evidence"]
+    assert "before_color_balance" not in t1_ctx["application_evidence"]
+    assert "before_histogram_clipping" not in t1_ctx["application_evidence"]
+    assert "geometry_aligned" not in t1_ctx["application_evidence"]
+    assert t2_wire[0] == t2_wire[1]
+    assert payloads[0] == payloads[1]
+    assert img_counts == [1, 1]
+    assert _collect_before_diag_keys(payloads[0]) == []
+    assert _collect_before_diag_keys(payloads[1]) == []
+    assert payloads[0]["source"] == "user_canvas_roi"
+    for keep in ("luminance_linear", "luminance_perceptual", "channel_clipping", "edge_contrast", "backdrop_ring", "halo_risk", "color_balance", "mask_anchors"):
+        assert keep in payloads[0]
+
+    # Opt-in comparison (include_before=True): retains before_delta, nested shifts, and reflects before-pixel changes.
+    t1_docs_b, t2_wire_b, payloads_b, img_counts_b = _run_two(True, {"include_overlay": True})
+    _, t1_imgs_b = _extract_turn1_context_and_images(protocol, t1_docs_b[0])
+    assert t1_imgs_b == 2
+    assert t2_wire_b[0] != t2_wire_b[1]
+    assert payloads_b[0] != payloads_b[1]
+    assert img_counts_b == [1, 1]
+    assert "before_delta" in payloads_b[0]
+    assert "shift_ab" in payloads_b[0]["color_balance"]["zones"]["midtones"]
+
+
+def test_current_only_explicit_box_unaligned_safeguard_and_default_context():
+    from photocoach.agent_tools import ToolContext
+    from photocoach.coach import build_request
+    from photocoach.state import EditValues
+
+    store = StateStore()
+    before_state = store.activate(Path("C:/secret-dir/private-raw.ARW"), "secret-hash-1234")
+    before_px = np.full((80, 100, 3), 60, dtype=np.uint8)
+    curr_px = np.full((80, 100, 3), 130, dtype=np.uint8)
+    req_aligned = build_request(before_state, before_state, store.events, before_px, curr_px, source_size=(100, 80))
+
+    # Default ToolContext keeps include_before=True for MCP and direct callers.
+    assert ToolContext(state=before_state, request=req_aligned).include_before is True
+
+    # Explicit box with include_before=False omits before data and retains source/current metrics.
+    cfg = api.ApiConfig(api.GEMINI_ENDPOINT, "gemini-3.5-flash", "gemini")
+    captured: list[dict] = []
+
+    def transport(c, key, payload_bytes, cancel):
+        doc = json.loads(payload_bytes.decode("utf-8"))
+        captured.append(doc)
+        if len(captured) == 1:
+            return 200, _tool_response("gemini", "inspect_region_diagnostics", {"box": [0.2, 0.2, 0.8, 0.8]})
+        return 200, _final_response("gemini", _final_json(actions=[]))
+
+    res = AgentRuntime(
+        api.ApiCoach(cfg, "k", transport=transport),
+        build_default_tool_registry(),
+    ).run(req_aligned, state=before_state, include_before=False)
+    assert res.aborted_reason == ""
+    payload, _ = _extract_turn_payload_for_tool("gemini", captured[1], "inspect_region_diagnostics")
+    assert payload["source"] == "explicit_box"
+    assert _collect_before_diag_keys(payload) == []
+
+    # Unaligned crop with include_before=True still suppresses before_delta.
+    from photocoach.composition import Composition
+    store.set_parameter("composition", Composition(crop=(0.1, 0.1, 0.9, 0.9)))
+    cropped_state = store.current
+    req_unaligned = build_request(cropped_state, before_state, store.events, before_px, curr_px, source_size=(100, 80))
+    res_un = build_default_tool_registry().execute(
+        ToolCall("u1", "inspect_region_diagnostics", {"box": [0.2, 0.2, 0.8, 0.8]}),
+        ToolContext(state=cropped_state, request=req_unaligned, include_before=True),
+    )
+    assert res_un.ok and "before_delta" not in res_un.payload
+    assert _collect_before_diag_keys(res_un.payload) == []
+
+    # Propose trial still compares against rendered current baseline even when include_before=False.
+    def render_trial(values: EditValues) -> np.ndarray:
+        return np.full((80, 100, 3), 180 if values.exposure_ev > 0.1 else 130, dtype=np.uint8)
+
+    captured_trial: list[dict] = []
+
+    def trial_transport(c, key, payload_bytes, cancel):
+        doc = json.loads(payload_bytes.decode("utf-8"))
+        captured_trial.append(doc)
+        if len(captured_trial) == 1:
+            return 200, _tool_response("gemini", "propose_and_preview_trial", {
+                "actions": [{"operation": "add", "parameter": "exposure_ev", "value": 0.4}],
+                "workflow": _sample_workflow(),
+            })
+        return 200, _final_response("gemini", _final_json(actions=[]))
+
+    res_t = AgentRuntime(
+        api.ApiCoach(cfg, "k", transport=trial_transport),
+        build_default_tool_registry(),
+    ).run(req_aligned, state=before_state, include_before=False, render_trial=render_trial)
+    assert res_t.aborted_reason == ""
+    t_payload, _ = _extract_turn_payload_for_tool("gemini", captured_trial[1], "propose_and_preview_trial")
+    assert t_payload["rendered"] is True and t_payload["can_apply"] is True
+
+
+def test_tool_context_preserves_legacy_positional_signature():
+    from photocoach.agent_tools import ToolContext
+    from photocoach.coach import build_request
+
+    store = StateStore()
+    state = store.activate(Path("C:/secret-dir/private-raw.ARW"), "secret-hash-1234")
+    px = np.full((64, 96, 3), 90, dtype=np.uint8)
+    req = build_request(state, state, store.events, px, px, source_size=(96, 64))
+    prior_crops = [("center", px[:16, :16].copy())]
+    ev = threading.Event()
+    ctx = ToolContext(req, state, None, None, None, None, ev, 3, True, False, prior_crops)
+    assert ctx.inspected_100pct is True
+    assert ctx.inspected_corner_100pct is False
+    assert len(ctx.inspected_crops) == 1
+    assert ctx.inspected_crops[0][0] == "center"
+    with pytest.raises(TypeError):
+        ToolContext(req, state, None, None, None, None, ev, 3, True, False, prior_crops, (), (), 0, [], None, None, None, False)
+
+
 def test_runtime_vlm_fault_recovery_repeat_stall_and_oscillation():
     from photocoach.coach_actions import resolve_actions
 
@@ -4939,3 +5224,301 @@ def test_auto_trial_budget_exhaustion_prunes_and_preserves_controls():
     ), turn_policy="custom", custom_max_turns=5, custom_max_trials=2)
     assert r7.turns_used == 5 and all("propose_and_preview_trial" in o for o in r7_off[:-1])
     assert r7.fault_recovery["forced_final_reason"] != "trial_budget_exhausted"
+
+
+def test_keep_colors_runtime_repairs_dropped_warm_mask_and_selects_in_scope():
+    from photocoach.coach_actions import build_candidate_refinement_context, resolve_actions, values_after_action
+    from photocoach.gradients import RenderGeometry
+    from photocoach.state import EditValues
+
+    lin = np.full((200, 320, 3), 0.18, dtype=np.float32)
+    store = StateStore()
+    state = store.activate(Path(r"C:\Private\r15_keep_colors.ARW"), "hash-r15-keep-colors", base_rendering="natural_v1")
+    warm_spec = {
+        "operation": "create_mask", "kind": "radial", "name": "Warm Anchor",
+        "start": [0.10, 0.20], "end": [0.45, 0.80],
+        "exposure_ev": 0.0, "highlights": 0.0, "shadows": 0.0, "warmth": 0.8,
+        "inverted": False, "angle": 0.0, "feather": 0.25,
+        "luma_min": 0.0, "luma_max": 1.0, "luma_feather": 0.15, "edge_aware": False,
+    }
+    (anchor_act,) = resolve_actions([warm_spec], state.values)
+    anchor = values_after_action(state.values, anchor_act)
+    assert anchor is not None
+
+    def render_trial(ev: EditValues) -> np.ndarray:
+        geom = RenderGeometry.full((320, 200), ev.composition, (320, 200), ev.lens_corrections.distortion)
+        return quantize_srgb(render_edit(lin, ev, geometry=geom))
+
+    prev = render_trial(state.values)
+    cand_ref = build_candidate_refinement_context(
+        "keep_colors", state.values, anchor,
+        trial_index=1, candidate_score=87.0, candidate_can_apply=True,
+        target_labels=("Warm Anchor · Warmth +0.80",),
+    )
+    req = build_request(
+        state, state, store.events, prev, prev,
+        question="Refine Trial 1 (87.0/100, valid): Keep colors, refine light only.",
+        source_size=(320, 200),
+        candidate_refinement=cand_ref,
+    )
+
+    dropped_actions = [{"operation": "set", "parameter": "exposure_ev", "value": 0.1}]
+    repaired_actions = [
+        {**warm_spec, "name": "Warm Anchor Kept", "exposure_ev": 0.15},
+        {"operation": "set", "parameter": "exposure_ev", "value": 0.1},
+    ]
+
+    # Case 1: Trial 1 drops the warm anchor -> steering_drift triggers repair -> Trial 2 keeps it.
+    turn = 0
+    seen_drift_payload: dict[str, Any] = {}
+
+    def repair_transport(cfg, key, payload_bytes, cancel):
+        nonlocal turn
+        turn += 1
+        doc = json.loads(payload_bytes.decode("utf-8"))
+        if turn == 1:
+            return 200, _tool_response("gemini", "propose_and_preview_trial", {
+                "actions": dropped_actions,
+                "workflow": _sample_workflow("recommend", "visual", "visual"),
+            })
+        if turn == 2:
+            for item in doc.get("contents", []):
+                for part in item.get("parts", []):
+                    fr = part.get("functionResponse")
+                    if fr and fr.get("name") == "propose_and_preview_trial":
+                        seen_drift_payload.update(fr.get("response") or {})
+            return 200, _tool_response("gemini", "propose_and_preview_trial", {
+                "actions": repaired_actions,
+                "workflow": _sample_workflow("recommend", "visual", "visual"),
+            })
+        return 200, _final_response("gemini", _final_json(
+            actions=repaired_actions,
+            workflow=_sample_workflow("recommend", "visual", "visual"),
+        ))
+
+    cfg = api.ApiConfig("https://generativelanguage.googleapis.com/v1beta/models", "gemini-3.8-flash", "gemini")
+    res = AgentRuntime(
+        api.ApiCoach(cfg, "k", transport=repair_transport),
+        build_default_tool_registry(),
+        run_budget=RunBudget(max_llm_turns=5, max_tool_calls=6, max_trial_renders=4, retouch_mode="coach"),
+    ).run(req, state=state, render_trial=render_trial)
+
+    assert seen_drift_payload.get("steering_drift", {}).get("within_scope") is False
+    assert seen_drift_payload.get("steering_drift", {}).get("out_of_scope")
+    assert "steering_drift" in (seen_drift_payload.get("reflexion", {}).get("reasons") or ())
+    assert res.candidate_refinement is not None
+    assert res.candidate_refinement["steer_id"] == "keep_colors"
+    assert res.candidate_refinement["within_scope"] is True
+    assert res.candidate_refinement["out_of_scope"] == []
+    assert any(s.node == "reflect" and s.detail.get("steering_within_scope") is False for s in res.spans)
+    assert any(s.node == "reflect" and s.detail.get("steering_within_scope") is True for s in res.spans)
+    rec = res.to_record(req)
+    assert replay_run_record(rec)["valid"] is True
+    assert store.current.values == EditValues(base_rendering="natural_v1")
+
+    # Case 2: Model finalizes the drifted dropped-warmth candidate (higher observed check score);
+    # runtime must select the valid in-scope repaired candidate instead.
+    turn2 = 0
+
+    def select_transport(cfg, key, payload_bytes, cancel):
+        nonlocal turn2
+        turn2 += 1
+        if turn2 == 1:
+            return 200, _tool_response("gemini", "propose_and_preview_trial", {
+                "actions": repaired_actions,
+                "workflow": _sample_workflow("recommend", "visual", "visual"),
+            })
+        if turn2 == 2:
+            return 200, _tool_response("gemini", "propose_and_preview_trial", {
+                "actions": dropped_actions,
+                "workflow": _sample_workflow("recommend", "mean_luminance", "increase"),
+            })
+        return 200, _final_response("gemini", _final_json(
+            actions=dropped_actions,
+            workflow=_sample_workflow("recommend", "mean_luminance", "increase"),
+        ))
+
+    res2 = AgentRuntime(
+        api.ApiCoach(cfg, "k", transport=select_transport),
+        build_default_tool_registry(),
+        run_budget=RunBudget(max_llm_turns=3, max_tool_calls=4, max_trial_renders=3, retouch_mode="full_retouch"),
+    ).run(req, state=state, render_trial=render_trial)
+
+    assert len(res2.feedback.trial_candidates) == 2
+    assert res2.candidate_refinement is not None
+    assert res2.candidate_refinement["within_scope"] is True
+    assert res2.backtracked_trial is not None
+    assert res2.backtracked_trial["reason"] == "final_steering_drift"
+    assert replay_run_record(res2.to_record(req))["backtracked_trial"]["reason"] == "final_steering_drift"
+
+
+def test_keep_colors_four_mask_full_drift_replays_within_trace_limits():
+    from photocoach.coach_actions import build_candidate_refinement_context, resolve_actions, values_after_action
+    from photocoach.gradients import RenderGeometry
+    from photocoach.state import EditValues
+
+    lin = np.full((120, 160, 3), 0.18, dtype=np.float32)
+    store = StateStore()
+    state = store.activate(Path(r"C:\Private\r15_four_mask.ARW"), "hash-r15-four-mask", base_rendering="natural_v1")
+
+    def mask_spec(i: int, drifted: bool = False) -> dict[str, Any]:
+        dx = 0.02 if drifted else 0.0
+        return {
+            "operation": "create_mask", "kind": "radial", "name": f"Mask {i}",
+            "start": [0.05 + i * 0.20 + dx, 0.15 + dx],
+            "end": [0.20 + i * 0.20 + dx, 0.80 + dx],
+            "exposure_ev": 0.0, "highlights": 0.0, "shadows": 0.0,
+            "warmth": -0.5 if drifted else 0.8,
+            "inverted": drifted, "angle": 20.0 if drifted else 0.0,
+            "feather": 0.65 if drifted else 0.25,
+            "luma_min": 0.10 if drifted else 0.25,
+            "luma_max": 0.70 if drifted else 0.85,
+            "luma_feather": 0.02 if drifted else 0.15,
+            "edge_aware": drifted,
+        }
+
+    (anchor_act,) = resolve_actions([mask_spec(i, False) for i in range(4)], state.values)
+    anchor = values_after_action(state.values, anchor_act)
+    assert anchor is not None
+
+    def render_trial(ev: EditValues) -> np.ndarray:
+        geom = RenderGeometry.full((160, 120), ev.composition, (160, 120), ev.lens_corrections.distortion)
+        return quantize_srgb(render_edit(lin, ev, geometry=geom))
+
+    prev = render_trial(state.values)
+    cand_ref = build_candidate_refinement_context("keep_colors", state.values, anchor, trial_index=1, candidate_score=85.0, candidate_can_apply=True)
+    req = build_request(state, state, store.events, prev, prev, question="Keep colors, refine light only.", source_size=(160, 120), candidate_refinement=cand_ref)
+    drifted_actions = [mask_spec(i, True) for i in range(4)]
+
+    turn = 0
+
+    def transport(cfg, key, payload_bytes, cancel):
+        nonlocal turn
+        turn += 1
+        if turn == 1:
+            return 200, _tool_response("gemini", "propose_and_preview_trial", {
+                "actions": drifted_actions, "workflow": _sample_workflow("recommend", "visual", "visual"),
+            })
+        return 200, _final_response("gemini", _final_json(
+            actions=drifted_actions, workflow=_sample_workflow("recommend", "visual", "visual"),
+        ))
+
+    cfg = api.ApiConfig("https://generativelanguage.googleapis.com/v1beta/models", "gemini-3.8-flash", "gemini")
+    res = AgentRuntime(
+        api.ApiCoach(cfg, "k", transport=transport),
+        build_default_tool_registry(),
+        run_budget=RunBudget(max_llm_turns=3, max_tool_calls=4, max_trial_renders=2, retouch_mode="coach"),
+    ).run(req, state=state, render_trial=render_trial)
+
+    assert res.candidate_refinement is not None
+    assert res.candidate_refinement["within_scope"] is False
+    oos = res.candidate_refinement["out_of_scope"]
+    assert 1 <= len(oos) <= 8 and all(len(t) <= 64 for t in oos)
+    replayed = replay_run_record(res.to_record(req))
+    assert replayed["valid"] is True and replayed["candidate_refinement"]["within_scope"] is False
+
+
+def test_subtler_runtime_repairs_amplified_curve_detail_lens_and_replays():
+    from dataclasses import replace
+    from photocoach.coach_actions import build_candidate_refinement_context
+    from photocoach.detail import DetailControls
+    from photocoach.gradients import RenderGeometry
+    from photocoach.lens import LensCorrections
+    from photocoach.state import EditValues
+
+    lin = np.full((120, 160, 3), 0.18, dtype=np.float32)
+    store = StateStore()
+    state = store.activate(Path(r"C:\Private\r23_subtler_curve_detail_lens.ARW"), "hash-r23-subtler", base_rendering="natural_v1")
+    anchor = replace(
+        state.values,
+        rgb_curve=((0.0, 0.0), (0.5, 0.60), (1.0, 1.0)),
+        detail=DetailControls(sharpening=40.0, masking=20.0, luminance_nr=20.0, chroma_nr=15.0),
+        lens_corrections=LensCorrections(distortion=20.0, vignetting_ev=-0.6, ca_red=30.0, ca_blue=-20.0),
+    )
+
+    def render_trial(ev: EditValues) -> np.ndarray:
+        geom = RenderGeometry.full((160, 120), ev.composition, (160, 120), ev.lens_corrections.distortion)
+        return quantize_srgb(render_edit(lin, ev, geometry=geom))
+
+    prev = render_trial(state.values)
+    cand_ref = build_candidate_refinement_context(
+        "subtler", state.values, anchor,
+        trial_index=1, candidate_score=86.0, candidate_can_apply=True,
+    )
+    req = build_request(
+        state, state, store.events, prev, prev,
+        question="Refine Trial 1 (86.0/100, valid): Make it subtler.",
+        source_size=(160, 120),
+        candidate_refinement=cand_ref,
+    )
+
+    amplified_actions = [
+        {"operation": "set_curve", "points": [[0.0, 0.0], [0.5, 0.95], [1.0, 1.0]]},
+        {"operation": "set", "parameter": "detail.sharpening", "value": 100.0},
+        {"operation": "set", "parameter": "detail.masking", "value": 80.0},
+        {"operation": "set", "parameter": "detail.luminance_nr", "value": 80.0},
+        {"operation": "set", "parameter": "detail.chroma_nr", "value": 90.0},
+        {"operation": "set", "parameter": "lens_corrections.distortion", "value": 80.0},
+        {"operation": "set", "parameter": "lens_corrections.vignetting_ev", "value": -2.0},
+        {"operation": "set", "parameter": "lens_corrections.ca_red", "value": 100.0},
+        {"operation": "set", "parameter": "lens_corrections.ca_blue", "value": -90.0},
+    ]
+    shrunk_actions = [
+        {"operation": "set_curve", "points": [[0.0, 0.0], [0.5, 0.54], [1.0, 1.0]]},
+        {"operation": "set", "parameter": "detail.sharpening", "value": 20.0},
+        {"operation": "set", "parameter": "detail.masking", "value": 10.0},
+        {"operation": "set", "parameter": "detail.luminance_nr", "value": 10.0},
+        {"operation": "set", "parameter": "detail.chroma_nr", "value": 8.0},
+        {"operation": "set", "parameter": "lens_corrections.distortion", "value": 10.0},
+        {"operation": "set", "parameter": "lens_corrections.vignetting_ev", "value": -0.3},
+        {"operation": "set", "parameter": "lens_corrections.ca_red", "value": 15.0},
+        {"operation": "set", "parameter": "lens_corrections.ca_blue", "value": -10.0},
+    ]
+
+    turn = 0
+    seen_drift_payload: dict[str, Any] = {}
+
+    def repair_transport(cfg, key, payload_bytes, cancel):
+        nonlocal turn
+        turn += 1
+        doc = json.loads(payload_bytes.decode("utf-8"))
+        if turn == 1:
+            return 200, _tool_response("gemini", "propose_and_preview_trial", {
+                "actions": amplified_actions,
+                "workflow": _sample_workflow("recommend", "visual", "visual"),
+            })
+        if turn == 2:
+            for item in doc.get("contents", []):
+                for part in item.get("parts", []):
+                    fr = part.get("functionResponse")
+                    if fr and fr.get("name") == "propose_and_preview_trial":
+                        seen_drift_payload.update(fr.get("response") or {})
+            return 200, _tool_response("gemini", "propose_and_preview_trial", {
+                "actions": shrunk_actions,
+                "workflow": _sample_workflow("recommend", "visual", "visual"),
+            })
+        return 200, _final_response("gemini", _final_json(
+            actions=shrunk_actions,
+            workflow=_sample_workflow("recommend", "visual", "visual"),
+        ))
+
+    cfg = api.ApiConfig("https://generativelanguage.googleapis.com/v1beta/models", "gemini-3.8-flash", "gemini")
+    res = AgentRuntime(
+        api.ApiCoach(cfg, "k", transport=repair_transport),
+        build_default_tool_registry(),
+        run_budget=RunBudget(max_llm_turns=5, max_tool_calls=6, max_trial_renders=4, retouch_mode="coach"),
+    ).run(req, state=state, render_trial=render_trial)
+
+    sd = seen_drift_payload.get("steering_drift") or {}
+    assert sd.get("within_scope") is False
+    mag = sd.get("magnitude_violations") or []
+    assert "rgb_curve" in mag
+    assert any(t.startswith("detail.") for t in mag)
+    assert any(t.startswith("lens_corrections.") for t in mag)
+    assert "steering_drift" in (seen_drift_payload.get("reflexion", {}).get("reasons") or ())
+    assert res.candidate_refinement is not None
+    assert res.candidate_refinement["within_scope"] is True
+    assert res.candidate_refinement["magnitude_violations"] == []
+    assert any(s.node == "reflect" and s.detail.get("steering_within_scope") is False for s in res.spans)
+    assert any(s.node == "reflect" and s.detail.get("steering_within_scope") is True for s in res.spans)
+    assert replay_run_record(res.to_record(req))["valid"] is True

@@ -150,38 +150,89 @@ class LocalDiscoveryResult:
     hidden_non_vision_count: int = 0
 
 
+_NVIDIA_SMI_QUERY_ARGS = (
+    "nvidia-smi",
+    "--query-gpu=name,memory.total",
+    "--format=csv,noheader,nounits",
+)
+_NVIDIA_SMI_PROBE_TIMEOUT_SECONDS = 1.5
+_NVIDIA_SMI_PROBE_LOCK = threading.Lock()
+_nvidia_smi_probe_token: object | None = None
+
+
+def _parse_nvidia_smi_output(stdout: str) -> tuple[int, str]:
+    best_bytes = 0
+    best_name = ""
+    for raw_line in stdout.splitlines():
+        parts = [p.strip() for p in raw_line.split(",") if p.strip()]
+        if len(parts) < 2:
+            continue
+        try:
+            mib = float(parts[-1])
+        except ValueError:
+            continue
+        if mib > 0:
+            vram_b = int(mib * 1024 * 1024)
+            if vram_b > best_bytes:
+                best_bytes = vram_b
+                best_name = ", ".join(parts[:-1])[:80]
+    return best_bytes, best_name
+
+
 def _probe_nvidia_smi_vram() -> tuple[int, str]:
-    try:
-        proc = subprocess.run(
-            ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=1.5,
-            stdin=subprocess.DEVNULL,
-            creationflags=subprocess_no_window_flags(),
-        )
-        if proc.returncode != 0 or not proc.stdout:
+    global _nvidia_smi_probe_token
+    timeout = _NVIDIA_SMI_PROBE_TIMEOUT_SECONDS
+    token = object()
+    # Single-flight guard: avoid piling up repeated probes or daemon threads while one is wedged.
+    with _NVIDIA_SMI_PROBE_LOCK:
+        if _nvidia_smi_probe_token is not None:
             return 0, ""
-        best_bytes = 0
-        best_name = ""
-        for raw_line in proc.stdout.splitlines():
-            parts = [p.strip() for p in raw_line.split(",") if p.strip()]
-            if len(parts) < 2:
-                continue
-            try:
-                mib = float(parts[-1])
-            except ValueError:
-                continue
-            if mib > 0:
-                vram_b = int(mib * 1024 * 1024)
-                if vram_b > best_bytes:
-                    best_bytes = vram_b
-                    best_name = ", ".join(parts[:-1])[:80]
-        return best_bytes, best_name
+        _nvidia_smi_probe_token = token
+
+    done = threading.Event()
+    # Per-call outcome container ensures late results from timed-out probes are discarded, never cached.
+    outcome: list[tuple[int, str]] = [(0, "")]
+
+    def _run_probe() -> None:
+        global _nvidia_smi_probe_token
+        try:
+            proc = subprocess.run(
+                list(_NVIDIA_SMI_QUERY_ARGS),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                stdin=subprocess.DEVNULL,
+                creationflags=subprocess_no_window_flags(),
+            )
+            if proc.returncode == 0 and proc.stdout:
+                outcome[0] = _parse_nvidia_smi_output(proc.stdout)
+        except Exception:
+            outcome[0] = (0, "")
+        finally:
+            with _NVIDIA_SMI_PROBE_LOCK:
+                if _nvidia_smi_probe_token is token:
+                    _nvidia_smi_probe_token = None
+            done.set()
+
+    try:
+        worker = threading.Thread(
+            target=_run_probe,
+            name="photocoach-nvidia-smi-probe",
+            daemon=True,
+        )
+        worker.start()
     except Exception:
+        with _NVIDIA_SMI_PROBE_LOCK:
+            if _nvidia_smi_probe_token is token:
+                _nvidia_smi_probe_token = None
         return 0, ""
+
+    # Bounds the caller even if subprocess launch or Windows TimeoutExpired kill()/communicate() wedges.
+    if not done.wait(timeout=timeout):
+        return 0, ""
+    return outcome[0]
 
 
 def _parse_winreg_qw_memory_size(raw_val: Any) -> int:

@@ -68,6 +68,164 @@ def test_inspect_region_100pct_matches_formal_render_region_under_crop_and_detai
     assert not np.array_equal(patch, base_patch)
 
 
+def _engine_with_direct_patch(monkeypatch, patch_u8: np.ndarray):
+    h, w = patch_u8.shape[:2]
+    store = StateStore()
+    state = store.activate(Path("synthetic-noise.ARW"), "synthetic-noise-id")
+    engine = PreviewEngine()
+    monkeypatch.setattr(engine, "_source_size", lambda snap, for_detail=True: (w, h))
+    monkeypatch.setattr(engine, "detail", lambda snap, req, include_metadata=False: (patch_u8, {}))
+    return engine, state
+
+
+def test_inspect_region_100pct_flat_noise_ignores_global_contrast_and_gradients(monkeypatch):
+    h, w = 256, 256
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+
+    def to_rgb_u8(plane: np.ndarray) -> np.ndarray:
+        u8 = np.clip(np.round(plane * 255.0), 0, 255).astype(np.uint8)
+        return np.repeat(u8[..., None], 3, axis=2)
+
+    constant = to_rgb_u8(np.full((h, w), 128.0 / 255.0, dtype=np.float32))
+    two_tone = to_rgb_u8(np.where(xx < w // 2, 0.2, 0.8).astype(np.float32))
+    grad_x = to_rgb_u8(np.broadcast_to(np.linspace(0.05, 0.95, w, dtype=np.float32)[None, :], (h, w)))
+    diag_step = to_rgb_u8(np.where(xx + yy < (w + h) // 2, 0.2, 0.8).astype(np.float32))
+    rn = np.hypot((xx - w / 2.0) / (w / 2.0), (yy - h / 2.0) / (h / 2.0))
+    vignette = to_rgb_u8(np.clip(0.85 - 0.35 * (rn ** 2), 0.05, 0.95))
+
+    for name, img, tol in (
+        ("constant", constant, 0.0),
+        ("two_tone", two_tone, 0.0),
+        ("linear_gradient", grad_x, 0.0),
+        ("diagonal_step", diag_step, 0.0),
+        ("vignette", vignette, 0.003),
+    ):
+        engine, state = _engine_with_direct_patch(monkeypatch, img)
+        patch, metrics = engine.inspect_region_100pct(state, 0.5, 0.5, size_px=256)
+        assert np.array_equal(patch, img)
+        assert metrics["flat_patch_noise_std"] <= tol, (name, metrics["flat_patch_noise_std"])
+        if name in ("two_tone", "diagonal_step"):
+            assert metrics["laplacian_sharpness"] > 0.0
+
+
+@pytest.mark.parametrize("sigma", [0.005, 0.01, 0.02, 0.04])
+def test_inspect_region_100pct_flat_noise_unbiased_on_gaussian_noise(monkeypatch, sigma):
+    rng = np.random.default_rng(12345 + int(round(sigma * 10000)))
+    h, w = 256, 256
+    plane = np.clip(0.5 + rng.normal(0.0, sigma, size=(h, w)).astype(np.float32), 0.0, 1.0)
+    u8 = np.clip(np.round(plane * 255.0), 0, 255).astype(np.uint8)
+    img = np.repeat(u8[..., None], 3, axis=2)
+    actual_std = float((u8.astype(np.float32) / 255.0).std())
+
+    engine, state = _engine_with_direct_patch(monkeypatch, img)
+    _, metrics = engine.inspect_region_100pct(state, 0.5, 0.5, size_px=256)
+    rel_err = abs(metrics["flat_patch_noise_std"] - actual_std) / actual_std
+    assert rel_err <= 0.12, (sigma, actual_std, metrics["flat_patch_noise_std"], rel_err)
+
+
+def test_inspect_region_100pct_flat_noise_noisy_regions_and_tool_registry(monkeypatch):
+    rng = np.random.default_rng(99)
+    h, w = 256, 256
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    two_tone = np.where(xx < w // 2, 0.2, 0.8).astype(np.float32)
+    grad_x = np.broadcast_to(np.linspace(0.05, 0.95, w, dtype=np.float32)[None, :], (h, w)).copy()
+    tex_rows = int(round(h * 0.85))
+    mixed = np.full((h, w), 0.5, dtype=np.float32)
+    mixed[:tex_rows, :] = 0.25 + 0.5 * (((xx[:tex_rows].astype(np.int32) // 4) + (yy[:tex_rows].astype(np.int32) // 4)) % 2)
+
+    reg = build_default_tool_registry()
+    for name, base, sigma, tol in (
+        ("noisy_two_tone", two_tone, 0.02, 0.004),
+        ("noisy_gradient", grad_x, 0.02, 0.004),
+        ("mixed_85pct_4px_checker", mixed, 0.01, 0.005),
+    ):
+        u8 = np.clip(np.round((base + rng.normal(0.0, sigma, size=(h, w)).astype(np.float32)) * 255.0), 0, 255).astype(np.uint8)
+        img = np.repeat(u8[..., None], 3, axis=2)
+        engine, state = _engine_with_direct_patch(monkeypatch, img)
+        patch, metrics = engine.inspect_region_100pct(state, 0.5, 0.5, size_px=256)
+        assert abs(metrics["flat_patch_noise_std"] - sigma) <= tol, (name, sigma, metrics["flat_patch_noise_std"])
+        req = build_request(state, state, [], patch, patch, source_size=(w, h))
+        ctx = ToolContext(
+            request=req, state=state,
+            render_crop_100pct=lambda x, y, s, apply_current_edits=True, _e=engine, _st=state: _e.inspect_region_100pct(
+                _st, x, y, s, apply_current_edits=apply_current_edits
+            ),
+        )
+        tres = reg.execute(ToolCall(f"n-{name}", "inspect_region_100pct", {"x_norm": 0.5, "y_norm": 0.5, "size_px": 256}), ctx)
+        assert tres.ok and tres.payload["flat_patch_noise_std"] == metrics["flat_patch_noise_std"]
+
+
+def test_inspect_region_100pct_flat_noise_rejects_nyquist_and_heavy_texture(monkeypatch):
+    rng = np.random.default_rng(2026)
+    h, w = 256, 256
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.int32)
+    tex_rows = int(round(h * 0.85))
+
+    chk1 = np.full((h, w), 0.5, dtype=np.float32)
+    chk1[:tex_rows, :] = 0.25 + 0.5 * ((xx[:tex_rows] + yy[:tex_rows]) % 2).astype(np.float32)
+    chk1_u8 = np.repeat(np.clip(np.round(chk1 * 255.0), 0, 255).astype(np.uint8)[..., None], 3, axis=2)
+    eng, st = _engine_with_direct_patch(monkeypatch, chk1_u8)
+    _, m_clean = eng.inspect_region_100pct(st, 0.5, 0.5, size_px=256)
+    assert m_clean["flat_patch_noise_std"] == 0.0
+
+    chk1_noisy = np.clip(chk1 + rng.normal(0.0, 0.01, size=(h, w)).astype(np.float32), 0.0, 1.0)
+    chk1_n_u8 = np.repeat(np.clip(np.round(chk1_noisy * 255.0), 0, 255).astype(np.uint8)[..., None], 3, axis=2)
+    eng, st = _engine_with_direct_patch(monkeypatch, chk1_n_u8)
+    _, m_noisy = eng.inspect_region_100pct(st, 0.5, 0.5, size_px=256)
+    assert abs(m_noisy["flat_patch_noise_std"] - 0.01) <= 0.003, m_noisy["flat_patch_noise_std"]
+
+    heavy = np.full((h, w), 0.5, dtype=np.float32)
+    heavy[:tex_rows, :] = 0.5 + rng.normal(0.0, 0.15, size=(tex_rows, w)).astype(np.float32)
+    heavy += rng.normal(0.0, 0.01, size=(h, w)).astype(np.float32)
+    heavy_u8 = np.repeat(np.clip(np.round(heavy * 255.0), 0, 255).astype(np.uint8)[..., None], 3, axis=2)
+    eng, st = _engine_with_direct_patch(monkeypatch, heavy_u8)
+    _, m_heavy = eng.inspect_region_100pct(st, 0.5, 0.5, size_px=256)
+    assert abs(m_heavy["flat_patch_noise_std"] - 0.01) <= 0.003, m_heavy["flat_patch_noise_std"]
+
+
+def test_inspect_region_100pct_flat_noise_tracks_luminance_nr_on_noisy_two_tone(monkeypatch):
+    rng = np.random.default_rng(314)
+    h, w = 256, 256
+    xx = np.broadcast_to(np.arange(w)[None, :], (h, w))
+    base_lin = np.where(xx < w // 2, 0.08, 0.45).astype(np.float32)
+    noisy_lin = np.clip(base_lin + rng.normal(0.0, 0.015, size=(h, w)).astype(np.float32), 0.0, 1.0)
+    lin_rgb = np.repeat(noisy_lin[..., None], 3, axis=2)
+    lin_rgb.setflags(write=False)
+    meta = {
+        "sha256": "syn-nr-two-tone",
+        "photo_id": "syn-nr-two-tone",
+        "half_size": False,
+        "output_size": (w, h),
+        "visible_size": (w, h),
+        "orientation_flip": 0,
+    }
+    decoded = DecodedPhoto(lin_rgb, meta, RawOptions(), False, Path("syn-nr.ARW"))
+    store = StateStore()
+    state0 = store.activate(Path("syn-nr.ARW"), "syn-nr-two-tone")
+    engine = PreviewEngine()
+    monkeypatch.setattr(engine.cache, "get", lambda *a, **kw: decoded)
+
+    _, m0 = engine.inspect_region_100pct(state0.with_values(state0.values.__class__(detail=DetailControls(luminance_nr=0.0))), 0.5, 0.5, size_px=256)
+    _, m80 = engine.inspect_region_100pct(state0.with_values(state0.values.__class__(detail=DetailControls(luminance_nr=80.0))), 0.5, 0.5, size_px=256)
+    assert m0["flat_patch_noise_std"] > 0.005
+    assert m80["flat_patch_noise_std"] < m0["flat_patch_noise_std"] * 0.6, (m0["flat_patch_noise_std"], m80["flat_patch_noise_std"])
+
+
+@pytest.mark.parametrize("shape", [(2, 2), (1, 5), (5, 1), (3, 3), (8, 8), (8, 12)])
+def test_inspect_region_100pct_flat_noise_handles_tiny_patches(monkeypatch, shape):
+    import math
+    rng = np.random.default_rng(7)
+    h, w = shape
+    u8 = np.clip(np.round(rng.normal(0.5, 0.02, size=(h, w)) * 255.0), 0, 255).astype(np.uint8)
+    img = np.repeat(u8[..., None], 3, axis=2)
+    engine, state = _engine_with_direct_patch(monkeypatch, img)
+    _, metrics = engine.inspect_region_100pct(state, 0.5, 0.5, size_px=128)
+    val = metrics["flat_patch_noise_std"]
+    assert math.isfinite(val) and val >= 0.0
+    if h < 3 or w < 3:
+        assert val == 0.0 and metrics["laplacian_sharpness"] == 0.0
+
+
 def test_measure_cfa_headroom_computes_ev_and_clipping_accurately():
     # Bayer RGGB pattern (40x40), black=512, white=16383
     colors = np.zeros((40, 40), dtype=np.uint8)
@@ -92,6 +250,37 @@ def test_measure_cfa_headroom_computes_ev_and_clipping_accurately():
     assert stats2["patch_sensor_clipped_fraction"] == 1.0
     assert stats2["patch_channels"]["r"]["headroom_ev"] == 0.0
     assert stats2["is_reliable_neutral_candidate"] is False
+
+
+@pytest.mark.parametrize("shift", [(0, 0), (0, 1), (1, 0), (1, 1)])
+def test_inspect_raw_headroom_samples_all_bayer_sites(tmp_path, monkeypatch, shift):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    import rawpy
+
+    source = tmp_path / "sensor.NEF"
+    source.write_bytes(b"synthetic sensor")
+    state = StateStore().activate(source, hashlib.sha256(source.read_bytes()).hexdigest())
+    pattern = np.roll(np.array([[0, 1], [3, 2]], dtype=np.uint8), shift, axis=(0, 1))
+    colors = np.tile(pattern, (17, 21))[:33, :41]  # Incomplete cells at the bottom and right.
+    # After black subtraction, R, G1, B and G2 are at 1/4, 1/2, 1/8 and full scale.
+    raw = SimpleNamespace(
+        raw_pattern=pattern, raw_colors_visible=colors,
+        raw_image_visible=np.array([256, 520, 156, 1024], dtype=np.uint16)[colors],
+        black_level_per_channel=[0, 16, 32, 48], white_level=1024,
+        color_desc=b"RGBG", num_colors=3, camera_whitebalance=[1, 1, 1, 1],
+        sizes=SimpleNamespace(flip=0),
+    )
+    monkeypatch.setattr(rawpy, "imread", lambda stream: nullcontext(raw))
+
+    stats = PreviewEngine().inspect_raw_headroom(state, patch_px=16)
+    channels = stats["whole_channels"]
+    assert {c: channels[c]["mean"] for c in "rgb"} == {"r": 0.25, "g": 0.75, "b": 0.125}
+    assert channels["b"]["headroom_ev"] == 3.0
+    assert channels["g"]["clipped_fraction"] == 0.5
+    assert stats["whole_sensor_clipped_fraction"] == 0.25
+    assert stats["patch_sensor_clipped_fraction"] == round(float((colors[8:25, 12:29] == 3).mean()), 5)
 
 
 def test_analyze_color_zones_and_registry_validation():
@@ -1439,6 +1628,209 @@ def test_propose_trial_reports_multiple_cancelling_mask_pairs_with_deduped_codes
     assert render_calls == 0 and ctx.trial_count == 0
 
 
+@pytest.mark.parametrize("angle", [0.0, 30.0, -30.0, 45.0])
+def test_trial_preview_radial_mask_outline_matches_rendered_rotation(angle):
+    import math
 
+    from photocoach.adjustments import render_edit
+    from photocoach.agent_tools import (
+        _render_single_trial_preview,
+        _render_trial_comparison_image,
+    )
+    from photocoach.gradients import RadialGradient, RenderGeometry
+    from photocoach.imaging import quantize_srgb
+    from photocoach.state import EditValues
+
+    w, h = 400, 300
+    lin = np.full((h, w, 3), 0.18, dtype=np.float32)
+    geom = RenderGeometry.full((w, h), Composition(), (w, h))
+    mask = RadialGradient(
+        id="rot-radial",
+        name="Beam",
+        start=(0.15, 0.35),
+        end=(0.85, 0.65),
+        exposure_ev=1.5,
+        angle=angle,
+        feather=0.0,
+    )
+    before = quantize_srgb(render_edit(lin, EditValues(), geometry=geom))
+    after = quantize_srgb(render_edit(lin, EditValues(local_gradients=(mask,)), geometry=geom))
+
+    cx = (mask.start[0] + mask.end[0]) * w / 2.0
+    cy = (mask.start[1] + mask.end[1]) * h / 2.0
+    rx = abs(mask.end[0] - mask.start[0]) * w / 2.0
+    ry = abs(mask.end[1] - mask.start[1]) * h / 2.0
+    rad = math.radians(angle)
+    ca, sa = math.cos(rad), math.sin(rad)
+
+    def _assert_outline_on_mask_edge(overlay, base, x_off=0, y_off=0, tag_rect=None):
+        diff = np.abs(overlay.astype(np.int16) - base.astype(np.int16)).max(axis=2) > 0
+        if tag_rect is not None:
+            tx0, ty0, tx1, ty1 = tag_rect
+            diff[ty0:ty1, tx0:tx1] = False
+        ys, xs = np.nonzero(diff)
+        assert xs.size > 100
+        dx = (xs - x_off) - cx
+        dy = (ys - y_off) - cy
+        ell_r = np.hypot((ca * dx + sa * dy) / rx, (-sa * dx + ca * dy) / ry)
+        on_edge = float(np.mean(np.abs(ell_r - 1.0) <= 0.08))
+        assert on_edge >= 0.98, f"angle={angle}: mean_r={ell_r.mean():.3f}, on_edge={on_edge:.1%}"
+
+    trial_img = _render_single_trial_preview(after, (mask,), 1)
+    _assert_outline_on_mask_edge(trial_img, after, tag_rect=(0, 0, 80, 20))
+
+    comp_img = _render_trial_comparison_image(before, after, (mask,))
+    t_y = h + 4
+    trial_panel = comp_img[t_y : t_y + h, :w]
+    _assert_outline_on_mask_edge(trial_panel, after, tag_rect=(0, 0, 60, 20))
+
+
+@pytest.mark.parametrize(
+    "case_id,src_size,crop,comp_angle,base_dist,cand_dist,kind,start,end,mask_angle",
+    [
+        ("identity_radial", (400, 300), (0.0, 0.0, 1.0, 1.0), 0.0, 0.0, 0.0, "radial", [0.15, 0.30], [0.75, 0.70], 25.0),
+        ("right_crop_radial", (400, 300), (0.5, 0.0, 1.0, 1.0), 0.0, 0.0, 0.0, "radial", [0.10, 0.25], [0.55, 0.65], 0.0),
+        ("right_crop_linear", (400, 300), (0.5, 0.0, 1.0, 1.0), 0.0, 0.0, 0.0, "linear", [0.15, 0.30], [0.55, 0.70], 0.0),
+        ("straighten_crop_radial", (400, 300), (0.2, 0.1, 0.9, 0.95), 12.0, 0.0, 0.0, "radial", [0.15, 0.25], [0.70, 0.65], 25.0),
+        ("straighten_linear", (400, 300), (0.0, 0.0, 1.0, 1.0), -12.0, 0.0, 0.0, "linear", [0.15, 0.25], [0.75, 0.75], 0.0),
+        ("downsized_right_crop_radial", (1200, 900), (0.5, 0.0, 1.0, 1.0), 0.0, 0.0, 0.0, "radial", [0.10, 0.25], [0.55, 0.65], 20.0),
+        ("distortion_pos_radial", (400, 300), (0.0, 0.0, 1.0, 1.0), 0.0, 80.0, 80.0, "radial", [0.10, 0.20], [0.65, 0.70], 20.0),
+        ("cand_distortion_changed_radial", (400, 300), (0.0, 0.0, 1.0, 1.0), 0.0, 0.0, 80.0, "radial", [0.10, 0.20], [0.65, 0.70], 20.0),
+        ("off_axis_distortion_linear", (400, 300), (0.0, 0.0, 1.0, 1.0), 0.0, 100.0, 100.0, "linear", [0.05, 0.08], [0.95, 0.08], 0.0),
+        ("partly_hidden_crop_radial", (400, 300), (0.5, 0.0, 1.0, 1.0), 0.0, 0.0, 0.0, "radial", [0.02, 0.15], [0.50, 0.70], 35.0),
+    ],
+)
+def test_propose_trial_mask_outline_matches_composed_geometry(
+    case_id, src_size, crop, comp_angle, base_dist, cand_dist, kind, start, end, mask_angle
+):
+    from dataclasses import replace
+    import math
+
+    from photocoach.adjustments import render_edit
+    from photocoach.composition import output_size, sample_composition
+    from photocoach.gradients import RenderGeometry
+    from photocoach.imaging import quantize_srgb
+    from photocoach.state import EditValues
+
+    w, h = src_size
+    lin = np.full((h, w, 3), 0.18, dtype=np.float32)
+    comp = Composition(crop=crop, angle=comp_angle)
+    render_calls = 0
+
+    def _render(values: EditValues) -> np.ndarray:
+        nonlocal render_calls
+        render_calls += 1
+        ow, oh = output_size(src_size, values.composition)
+        scale = min(1.0, 768.0 / max(1, ow, oh))
+        tw = max(16, min(768, int(round(ow * scale))))
+        th = max(16, min(768, int(round(oh * scale))))
+        geom = RenderGeometry.full(
+            src_size, values.composition, (tw, th), distortion=values.lens_corrections.distortion
+        )
+        comp_lin = sample_composition(
+            lin,
+            values.composition,
+            source_size=src_size,
+            target_size=(tw, th),
+            distortion=values.lens_corrections.distortion,
+        )
+        return quantize_srgb(render_edit(comp_lin, values, geometry=geom))
+
+    baseline_vals = EditValues(composition=comp, lens_corrections=LensCorrections(distortion=base_dist))
+    store = StateStore()
+    store.activate(Path("synthetic.ARW"), "a" * 64)
+    state = store.current.with_values(baseline_vals)
+    before_px = _render(baseline_vals)
+    render_calls = 0
+    req = build_request(
+        state, state, store.events, before_px, before_px,
+        question="Place mask on preview.", source_size=src_size,
+    )
+    reg = build_default_tool_registry()
+    ctx = ToolContext(request=req, state=state, render_trial=_render)
+    actions = []
+    if cand_dist != base_dist:
+        actions.append({"operation": "set", "parameter": "lens_corrections.distortion", "value": cand_dist})
+    actions.append({
+        "operation": "create_mask",
+        "kind": kind,
+        "name": "Target",
+        "start": start,
+        "end": end,
+        "exposure_ev": 1.5,
+        "warmth": 0.0,
+        "highlights": 0.0,
+        "shadows": 0.0,
+        "inverted": False,
+        "angle": mask_angle,
+        "feather": 0.0,
+        "luma_min": 0.0,
+        "luma_max": 1.0,
+        "luma_feather": 0.15,
+        "edge_aware": False,
+    })
+    wf = {
+        "version": 1, "decision": "recommend", "objective": "Check mask outline placement.",
+        "findings": [{"region": "whole", "observation": "Flat frame.", "interpretation": "Test.", "category": "technical", "confidence": "high"}],
+        "checks": [{"region": "whole", "metric": "visual", "direction": "visual", "expectation": "Outline matches rendered mask."}],
+        "uncertainty": "Synthetic.",
+    }
+    res = reg.execute(ToolCall(f"geom-{case_id}", "propose_and_preview_trial", {"actions": actions, "workflow": wf}), ctx)
+    assert res.ok, res.payload
+    assert render_calls == 2, f"{case_id}: expected 2 renders (before+after), got {render_calls}"
+    resolved_actions, _plan, report = ctx.last_trial
+    bare_trial = report.trial_preview
+    overlay = res.images[0].pixels
+
+    cand_vals = replace(baseline_vals, **dict(resolved_actions[0].changes))
+    new_mask = cand_vals.local_gradients[0]
+
+    diff = np.abs(overlay.astype(np.int16) - bare_trial.astype(np.int16)).max(axis=2) > 0
+    diff[:20, :80] = False
+    ys, xs = np.nonzero(diff)
+    assert xs.size > 80
+
+    ph, pw = overlay.shape[:2]
+    geom = RenderGeometry.full(src_size, cand_vals.composition, (pw, ph), distortion=cand_vals.lens_corrections.distortion)
+    sx, sy = geom.source_grid()
+    psx, psy = sx[ys, xs], sy[ys, xs]
+
+    if kind == "radial":
+        cx = (new_mask.start[0] + new_mask.end[0]) * w / 2.0
+        cy = (new_mask.start[1] + new_mask.end[1]) * h / 2.0
+        rx = abs(new_mask.end[0] - new_mask.start[0]) * w / 2.0
+        ry = abs(new_mask.end[1] - new_mask.start[1]) * h / 2.0
+        dx, dy = psx - cx, psy - cy
+        if new_mask.angle:
+            rad = math.radians(new_mask.angle)
+            ca, sa = math.cos(rad), math.sin(rad)
+            dx, dy = ca * dx + sa * dy, -sa * dx + ca * dy
+        ell_r = np.hypot(dx / rx, dy / ry)
+        on_edge = float(np.mean(np.abs(ell_r - 1.0) <= 0.10))
+        assert on_edge >= 0.96, f"{case_id}: mean_r={ell_r.mean():.3f}, on_edge={on_edge:.1%}"
+        # Direct pixel-level check on the feather-free rendered mask edge (no formula circularity).
+        base_luma = int(round(float(np.median(before_px[:, :, 0]))))
+        trial_r = bare_trial[:, :, 0].astype(np.int16)
+        straddling = 0
+        for y_i, x_i in zip(ys, xs):
+            patch = trial_r[max(0, y_i - 3) : min(ph, y_i + 4), max(0, x_i - 3) : min(pw, x_i + 4)]
+            if int(patch.min()) <= base_luma + 5 and int(patch.max()) >= base_luma + 35:
+                straddling += 1
+        assert straddling / xs.size >= 0.96, f"{case_id}: straddling={straddling / xs.size:.1%}"
+    else:
+        ax, ay = new_mask.start[0] * w, new_mask.start[1] * h
+        dx, dy = (new_mask.end[0] - new_mask.start[0]) * w, (new_mask.end[1] - new_mask.start[1]) * h
+        len2 = dx * dx + dy * dy
+        perp_frac = np.abs((psx - ax) * dy - (psy - ay) * dx) / len2
+        t = ((psx - ax) * dx + (psy - ay) * dy) / len2
+        tol = 0.015 if case_id == "off_axis_distortion_linear" else 0.04
+        on_axis = float(np.mean((perp_frac <= tol) & (t >= -0.05) & (t <= 1.05)))
+        assert on_axis >= 0.96, f"{case_id}: mean_perp={perp_frac.mean():.4f}, max_perp={perp_frac.max():.4f}, on_axis={on_axis:.1%}"
+        if case_id == "off_axis_distortion_linear":
+            # Confirm a straight chord between endpoints would miss the curved axis at the midpoint.
+            mid_y_chord = ((start[1] + end[1]) * 0.5) * ph
+            mid_mask = (xs >= pw * 0.45) & (xs <= pw * 0.55)
+            assert mid_mask.any()
+            assert abs(float(np.mean(ys[mid_mask])) - mid_y_chord) >= 5.0
 
 

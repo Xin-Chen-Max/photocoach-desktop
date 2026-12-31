@@ -2,7 +2,7 @@
 import re
 from decimal import Decimal
 
-from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPointF, QRectF, QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPen
 from PySide6.QtWidgets import QApplication, QComboBox, QDoubleSpinBox, QLineEdit, QSlider, QStyle, QStyleOptionSlider
 
@@ -70,6 +70,15 @@ class EditSlider(QSlider):
         if self._held_key is not None:
             self._held_key = None
             self.setSliderDown(False)
+
+    def release_drag(self) -> None:
+        """Disarm an active press/drag without emitting sliderReleased."""
+        self._drop_page()
+        self._held_key = None
+        self._drag_from_track = False
+        if self.isSliderDown():
+            with QSignalBlocker(self):
+                self.setSliderDown(False)
 
     def _remember_tick(self):
         self._press_tick = self.value()

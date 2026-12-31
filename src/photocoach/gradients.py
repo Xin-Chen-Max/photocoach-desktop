@@ -1,4 +1,5 @@
 """Immutable manual gradients and explicit source-coordinate sampling contexts."""
+from concurrent.futures import CancelledError
 from dataclasses import dataclass, replace
 import math
 import re
@@ -1054,7 +1055,15 @@ class OverlaySpec:
     channel_mode: str = "combined"
 
 
-def overlay_pixels(pixels,geometry,spec):
+def overlay_pixels(
+    pixels,
+    geometry,
+    spec,
+    *,
+    guide_provider=None,
+    cancel=None,
+    pad_full_rect: bool = False,
+):
     """One bounded display-only RGBA overlay; never part of image processing."""
     if spec is None:
         return None
@@ -1066,20 +1075,58 @@ def overlay_pixels(pixels,geometry,spec):
     result=np.zeros((h,w,4),np.uint8)
     uses_guide = bool(spec.mode == "mask" and spec.gradient and spec.gradient.uses_image_guide)
     edge_halo = MASK_EDGE_HALO_PX if (uses_guide and spec.gradient.edge_aware) else 0
+    exact_full_pad = False
+    full_w = full_h = l_i = t_i = r_i = b_i = 0
+    if pad_full_rect and uses_guide and guide_provider is not None and edge_halo > 0:
+        full_w, full_h = output_size(geometry.source_size, geometry.composition)
+        l, t, r, b = geometry.rect
+        l_i, t_i, r_i, b_i = round(l), round(t), round(r), round(b)
+        exact_full_pad = (
+            abs(l - l_i) <= 1e-6
+            and abs(t - t_i) <= 1e-6
+            and abs(r - r_i) <= 1e-6
+            and abs(b - b_i) <= 1e-6
+            and (r_i - l_i, b_i - t_i) == (w, h)
+        )
     for top in range(0,h,128):
+        if cancel is not None and cancel.is_set():
+            raise CancelledError()
         bottom=min(h,top+128); block=result[top:bottom]
         if spec.mode=="mask" and spec.gradient:
             if uses_guide:
-                p_top = max(0, top - edge_halo)
-                p_bottom = min(h, bottom + edge_halo)
-                rgb_strip = pixels[p_top:p_bottom].astype(np.float32) / np.float32(255.0)
-                guide_strip = (
-                    np.float32(0.2126) * rgb_strip[..., 0]
-                    + np.float32(0.7152) * rgb_strip[..., 1]
-                    + np.float32(0.0722) * rgb_strip[..., 2]
-                ).astype(np.float32, copy=False)
-                padded_w = effective_mask_weight(spec.gradient, geometry.rows(p_top, p_bottom), guide_l=guide_strip)
-                weight = padded_w[top - p_top : top - p_top + (bottom - top)]
+                if exact_full_pad:
+                    pl = max(0, l_i - edge_halo)
+                    pr = min(full_w, r_i + edge_halo)
+                    pt = max(0, t_i + top - edge_halo)
+                    pb = min(full_h, t_i + bottom + edge_halo)
+                    p_geom = RenderGeometry(
+                        geometry.source_size,
+                        geometry.composition,
+                        (pl, pt, pr, pb),
+                        (pr - pl, pb - pt),
+                        geometry.distortion,
+                    )
+                    p_grid = p_geom.source_grid()
+                    guide_strip = guide_provider(top, bottom, p_geom, p_grid)
+                    padded_w = effective_mask_weight(spec.gradient, p_geom, grid=p_grid, guide_l=guide_strip)
+                    weight = padded_w[t_i + top - pt : t_i + bottom - pt, l_i - pl : l_i - pl + w]
+                else:
+                    p_top = max(0, top - edge_halo)
+                    p_bottom = min(h, bottom + edge_halo)
+                    p_geom = geometry.rows(p_top, p_bottom)
+                    if guide_provider is not None:
+                        p_grid = p_geom.source_grid()
+                        guide_strip = guide_provider(p_top, p_bottom, p_geom, p_grid)
+                        padded_w = effective_mask_weight(spec.gradient, p_geom, grid=p_grid, guide_l=guide_strip)
+                    else:
+                        rgb_strip = pixels[p_top:p_bottom].astype(np.float32) / np.float32(255.0)
+                        guide_strip = (
+                            np.float32(0.2126) * rgb_strip[..., 0]
+                            + np.float32(0.7152) * rgb_strip[..., 1]
+                            + np.float32(0.0722) * rgb_strip[..., 2]
+                        ).astype(np.float32, copy=False)
+                        padded_w = effective_mask_weight(spec.gradient, p_geom, guide_l=guide_strip)
+                    weight = padded_w[top - p_top : top - p_top + (bottom - top)]
             else:
                 weight=gradient_weight(spec.gradient,geometry.rows(top,bottom))
             block[...,:3]=(70,205,210)

@@ -375,8 +375,51 @@ def test_batch_runner_verified_retouch_stop_needs_review_and_cloud_cap(tmp_path:
     assert cloud_summary.total_calls == 1
 
 
+@pytest.mark.parametrize("save_project", [False, True])
+def test_batch_source_change_during_render_blocks_export_and_allows_retry(tmp_path, monkeypatch, save_project):
+    from photocoach import imaging
+
+    for module in (br, desktop, imaging):
+        monkeypatch.setattr(module, "decode_raw", _fake_decode_raw)
+    source = tmp_path / "private-shoot.NEF"
+    source.write_bytes(b"synthetic RAW A")
+    original = sha256_file(source)
+    render = br.render_photo
+
+    def render_then_replace(*args, **kwargs):
+        pixels = render(*args, **kwargs)
+        source.write_bytes(b"synthetic RAW B")  # Same length, different content.
+        return pixels
+
+    reply = _final_response("ollama", _final_doc(decision="stop"))
+    cfg = api.ApiConfig("http://127.0.0.1:11435/api/chat", "qwen3.6:27b", "ollama")
+    adapter = api.ApiCoach(cfg, "", transport=lambda *_: (200, reply))
+    config = BatchConfig(output_dir=tmp_path / "out", save_project=save_project)
+    runner = BatchRetouchRunner([BatchItemInput(source, "raw", source.name)], config, adapter)
+    with monkeypatch.context() as patch:
+        patch.setattr(br, "render_photo", render_then_replace)
+        (failed,) = runner.run().results
+
+    assert source.read_bytes() == b"synthetic RAW B"
+    assert failed.status == "failed" and failed.export_path is None and failed.project_path is None
+    assert not any(p.is_file() for p in config.output_dir.rglob("*"))
+    assert "changed" in failed.error and source.name not in failed.error and original not in failed.error
+
+    # A stray image would make the default collision policy skip this retry.
+    source.write_bytes(b"synthetic RAW A")
+    (retried,) = runner.run().results
+    assert retried.status == "unchanged_verified" and retried.export_path.is_file()
+    if save_project:
+        assert read_project(retried.project_path).current.photo_id == original
+    else:
+        assert retried.project_path is None
+    assert sha256_file(source) == original and runner.budget.in_flight == 0
+
+
 @pytest.mark.parametrize("model", ["qwen3-vl:8b", "qwen3.6:27b"])
-@pytest.mark.parametrize("stage", ["prepare", "encode", "reply", "render", "cancel_render", "ok"])
+@pytest.mark.parametrize("stage", [
+    "prepare", "encode", "reply", "render", "cancel_render", "hash", "cancel_hash", "ok",
+])
 def test_batch_photo_deadline_starts_at_load_and_guards_publication(tmp_path, monkeypatch, model, stage):
     from types import SimpleNamespace
     from photocoach import agent_runtime, imaging
@@ -424,6 +467,16 @@ def test_batch_photo_deadline_starts_at_load_and_guards_publication(tmp_path, mo
     monkeypatch.setattr(br, "render_photo", render)
     config = BatchConfig(output_dir=tmp_path / "out", per_photo_timeout_seconds=15)
     runner = BatchRetouchRunner([BatchItemInput(source, "raw", source.name)], config, adapter, prepare_runtime=prepare)
+
+    def hash_source(path):
+        digest = sha256_file(path)
+        if stage == "hash":
+            now[0] += 12
+        if stage == "cancel_hash":
+            runner.cancel()
+        return digest
+
+    monkeypatch.setattr(br, "sha256_file", hash_source)
     result = runner.run().results[0]
     assert runner.budget.in_flight == 0 and adapter.config is cfg
     assert attempts == ([] if stage in ("prepare", "encode") else [10.0])
@@ -431,8 +484,9 @@ def test_batch_photo_deadline_starts_at_load_and_guards_publication(tmp_path, mo
         assert result.status == "unchanged_verified"
         assert result.export_path.is_file() and result.project_path.is_file()
     else:
-        assert result.status == ("cancelled" if stage == "cancel_render" else "failed")
-        if stage != "cancel_render":
+        cancelled = stage in ("cancel_render", "cancel_hash")
+        assert result.status == ("cancelled" if cancelled else "failed")
+        if not cancelled:
             assert "timed out" in result.error
         assert not any(path.is_file() for path in config.output_dir.rglob("*"))
     assert source.read_bytes() == b"synthetic batch input"
@@ -1874,6 +1928,48 @@ def test_round57_batch_multi_turn_forwards_presets_snapshots_and_dialog_ui(tmp_p
         assert w._batch_dialog._is_cloud is True
     finally:
         w._local_dialog = None
+        w._close_approved = True
+        w.close()
+        w.deleteLater()
+
+
+@pytest.mark.parametrize("change", ["disable", "clear", "enable"])
+def test_batch_start_uses_current_style_memory(tmp_path, qt_application_session, monkeypatch, change):
+    from photocoach.state import EditValues
+
+    raw = tmp_path / "photo.NEF"
+    raw.write_bytes(b"fixture")
+    cfg = api.ApiConfig("http://127.0.0.1:11435/api/chat", "qwen3-vl:8b", "ollama")
+    w = desktop.MainWindow(settings_store=SettingsStore(tmp_path / "settings.json"), credentials=object())
+    try:
+        monkeypatch.setattr(w, "_batch_connection_summary", lambda: (True, False, "ollama", "Offline", True))
+        monkeypatch.setattr(w, "_build_batch_adapter", lambda: (api.ApiCoach(cfg, ""), cfg))
+        monkeypatch.setattr(w, "_build_batch_runtime_preparer", lambda _: None)
+        w.style_memory_enabled.setChecked(True)
+        for ev in (-0.1, -0.2):
+            w.style_memory.record_applied_edit(EditValues(), EditValues(exposure_ev=ev), scene_tag="high_key")
+        w.style_memory_enabled.setChecked(change != "enable")
+        w.open_batch_retouch()
+        dlg = w._batch_dialog
+        dlg.set_items([BatchItemInput(raw, "raw", raw.name)], source_folder=tmp_path)
+
+        # The editor remains usable while the batch dialog is open.
+        if change == "clear":
+            w.clear_style_memory_button.click()
+        else:
+            w.style_memory_enabled.setChecked(change == "enable")
+        expected = w.style_memory.scene_snapshot() if w.style_memory.enabled else None
+        pending = []
+        monkeypatch.setattr(dlg._pool, "start", pending.append)
+        assert dlg.start_batch(skip_confirm=True)
+        worker, = pending
+        dlg._finish_batch()
+        w.clear_style_memory_button.click()
+        assert worker.runner.scene_style_snapshot == expected
+        if change != "enable":
+            assert not worker.runner.style_memory_snippet
+            assert not worker.runner.style_profile or not worker.runner.style_profile["sample_count"]
+    finally:
         w._close_approved = True
         w.close()
         w.deleteLater()

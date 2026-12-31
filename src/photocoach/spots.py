@@ -8,6 +8,7 @@ import re
 import numpy as np
 
 from .gradients import RenderGeometry
+from .lens import CA_LIMIT, _sample_channel_bilinear, ca_channel_scale
 
 MIN_SPOT_RADIUS = 0.003
 MAX_SPOT_RADIUS = 0.15
@@ -153,6 +154,8 @@ class _PreparedSpot:
     gain_a: np.ndarray | None
     gain_bx: np.ndarray | None
     gain_by: np.ndarray | None
+    ca_red: float = 0.0
+    ca_blue: float = 0.0
 
 
 def _bilinear_sample(source_linear: np.ndarray, x_px: np.ndarray, y_px: np.ndarray,
@@ -179,9 +182,32 @@ def _bilinear_sample(source_linear: np.ndarray, x_px: np.ndarray, y_px: np.ndarr
     return top * ofy[..., None] + bot * fy[..., None]
 
 
+def _sample_source_ca(source_linear: np.ndarray, x_px: np.ndarray, y_px: np.ndarray,
+                      source_size: tuple[int, int], ca_red: float = 0.0, ca_blue: float = 0.0) -> np.ndarray:
+    """Sample source_linear at original-pixel coordinates with optional lateral CA channel scaling."""
+    if not ca_red and not ca_blue:
+        return _bilinear_sample(source_linear, x_px, y_px, source_size)
+    x_arr = np.asarray(x_px, dtype=np.float64)
+    y_arr = np.asarray(y_px, dtype=np.float64)
+    cx = source_size[0] / 2.0
+    cy = source_size[1] / 2.0
+    out = np.empty((*x_arr.shape, 3), dtype=np.float32)
+    for channel, amount in ((0, ca_red), (1, 0.0), (2, ca_blue)):
+        if amount:
+            scale = ca_channel_scale(amount)
+            sx_c = cx + (x_arr - cx) * scale
+            sy_c = cy + (y_arr - cy) * scale
+        else:
+            sx_c = x_arr
+            sy_c = y_arr
+        out[..., channel] = _sample_channel_bilinear(source_linear, channel, sx_c, sy_c, source_size)
+    return out
+
+
 def _fit_heal_log_plane(spot: SpotRemoval, tx_px: float, ty_px: float, sx_px: float, sy_px: float,
                         r_px: float, source_linear: np.ndarray,
-                        source_size: tuple[int, int]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+                        source_size: tuple[int, int], *,
+                        ca_red: float = 0.0, ca_blue: float = 0.0) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Fit a smooth log-linear RGB plane matching source perimeter tone/gradient to target perimeter."""
     src_w, src_h = source_size
     r1 = max(r_px + 1.0, 1.06 * r_px)
@@ -197,10 +223,10 @@ def _fit_heal_log_plane(spot: SpotRemoval, tx_px: float, ty_px: float, sx_px: fl
     s_x2 = sx_px + r2 * _COS_THETA
     s_y2 = sy_px + r2 * _SIN_THETA
 
-    t_ring = 0.5 * (_bilinear_sample(source_linear, t_x1, t_y1, source_size)
-                    + _bilinear_sample(source_linear, t_x2, t_y2, source_size))
-    s_ring = 0.5 * (_bilinear_sample(source_linear, s_x1, s_y1, source_size)
-                    + _bilinear_sample(source_linear, s_x2, s_y2, source_size))
+    t_ring = 0.5 * (_sample_source_ca(source_linear, t_x1, t_y1, source_size, ca_red, ca_blue)
+                    + _sample_source_ca(source_linear, t_x2, t_y2, source_size, ca_red, ca_blue))
+    s_ring = 0.5 * (_sample_source_ca(source_linear, s_x1, s_y1, source_size, ca_red, ca_blue)
+                    + _sample_source_ca(source_linear, s_x2, s_y2, source_size, ca_red, ca_blue))
 
     delta = (np.log(np.maximum(t_ring, np.float32(0.0)) + _HEAL_EPS)
              - np.log(np.maximum(s_ring, np.float32(0.0)) + _HEAL_EPS))
@@ -245,8 +271,11 @@ def _fit_heal_log_plane(spot: SpotRemoval, tx_px: float, ty_px: float, sx_px: fl
 
 
 def prepare_spots(spots: tuple[SpotRemoval, ...], source_linear: np.ndarray,
-                  source_size: tuple[int, int]) -> tuple[_PreparedSpot, ...]:
-    """Precompute strip-invariant spot coefficients strictly from source_linear."""
+                  source_size: tuple[int, int], *,
+                  ca_red: float = 0.0, ca_blue: float = 0.0) -> tuple[_PreparedSpot, ...]:
+    """Precompute strip-invariant spot coefficients from source_linear using active lateral CA."""
+    ca_r = _finite_number(ca_red, -CA_LIMIT, CA_LIMIT, "CA red")
+    ca_b = _finite_number(ca_blue, -CA_LIMIT, CA_LIMIT, "CA blue")
     src_w, src_h = source_size
     ref = float(min(src_w, src_h))
     prepared: list[_PreparedSpot] = []
@@ -262,6 +291,7 @@ def prepare_spots(spots: tuple[SpotRemoval, ...], source_linear: np.ndarray,
         if spot.mode == "heal":
             gain_a, gain_bx, gain_by = _fit_heal_log_plane(
                 spot, tx_px, ty_px, sx_px, sy_px, r_px, source_linear, source_size,
+                ca_red=ca_r, ca_blue=ca_b,
             )
         else:
             gain_a = gain_bx = gain_by = None
@@ -281,6 +311,8 @@ def prepare_spots(spots: tuple[SpotRemoval, ...], source_linear: np.ndarray,
             gain_a=gain_a,
             gain_bx=gain_bx,
             gain_by=gain_by,
+            ca_red=ca_r,
+            ca_blue=ca_b,
         ))
     return tuple(prepared)
 
@@ -337,7 +369,10 @@ def _apply_spots_strip(strip: np.ndarray, prepared: tuple[_PreparedSpot, ...],
         else:
             alpha = np.full((len(sx_in), 1), np.float32(item.opacity), dtype=np.float32)
 
-        src_rgb = _bilinear_sample(source_linear, sx_in + item.shift_x, sy_in + item.shift_y, source_size)
+        src_rgb = _sample_source_ca(
+            source_linear, sx_in + item.shift_x, sy_in + item.shift_y, source_size,
+            item.ca_red, item.ca_blue,
+        )
         if item.mode == "heal":
             assert item.gain_a is not None and item.gain_bx is not None and item.gain_by is not None
             ux = (dx_in / item.r_px).astype(np.float32)[..., None]

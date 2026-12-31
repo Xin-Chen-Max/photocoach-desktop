@@ -125,6 +125,92 @@ def test_project_roundtrip_redo_and_repeated_save(store, tmp_path):
     assert sha256_file(store.current.source_path) == original_hash
 
 
+@pytest.mark.parametrize("prepare", [snapshot_project, project.capture_project])
+def test_project_beside_raw_follows_the_copied_pair(store, tmp_path, prepare):
+    source = store.current.source_path
+    store.set_exposure(.35)
+    store.save_snapshot("Snow")
+    store.undo()
+    pending = prepare(store)
+    path = write_project(tmp_path / "work.photocoach", pending)
+    data = json.loads(path.read_bytes())
+    assert data["source"] == {"path": source.name, "sha256": store.current.photo_id,
+                              "byte_length": source.stat().st_size}
+    assert tmp_path.name not in path.read_text(encoding="utf-8")
+
+    # Both originals still exist. The copy must use its own RAW, even on the same machine.
+    copied = tmp_path / "copy"
+    copied.mkdir()
+    pair = copied / path.name
+    pair.write_bytes(path.read_bytes())
+    with pytest.raises(SourceMissing):
+        read_project(pair)
+    local = copied / source.name
+    local.write_bytes(source.read_bytes())
+    restored = read_project(pair)
+    assert restored.current.source_path == local.resolve()
+    assert restored.snapshots == store.snapshots and restored.redo_stack == store.redo_stack
+    restored.redo()
+    assert restored.current.exposure_ev == .35
+    local.write_bytes(b"x" * source.stat().st_size)
+    with pytest.raises(ValueError, match="hash"):
+        read_project(pair)
+
+    # Reuse the same capture elsewhere. Saving beside the RAW must not change it.
+    separate = write_project(copied / "separate.photocoach", pending)
+    assert json.loads(separate.read_bytes())["source"]["path"] == str(source)
+    assert read_project(separate).current.source_path == source.resolve()
+
+
+@pytest.mark.parametrize("prepare", [snapshot_project, project.capture_project])
+def test_project_relative_source_is_anchored_to_the_project_on_disk(tmp_path, monkeypatch, prepare):
+    monkeypatch.chdir(tmp_path)
+    folder = tmp_path / "private-owner"
+    raw = folder / "原片" / "snow.NEF"
+    raw.parent.mkdir(parents=True)
+    raw.write_bytes(b"synthetic RAW")
+    store = StateStore()
+    store.activate(raw.relative_to(tmp_path), sha256_file(raw))
+    pending = prepare(store)
+    monkeypatch.chdir(folder)
+    path = write_project(folder / "snow.photocoach", pending)
+    data = json.loads(path.read_bytes())
+    assert data["source"]["path"] == "原片/snow.NEF"
+    assert read_project(path).current.source_path == raw.resolve()
+
+    # A detached on-disk document already uses the project as its base, not cwd.
+    monkeypatch.chdir(tmp_path)
+    decoy = tmp_path / "原片" / raw.name
+    decoy.parent.mkdir()
+    decoy.write_bytes(b"unrelated RAW")
+    second = write_project(folder / "another.photocoach", data)
+    assert read_project(second).current.source_path == raw.resolve()
+
+
+def test_project_rejects_non_string_source_before_shortening_it(store, tmp_path):
+    data = snapshot_project(store)
+    data["source"]["path"] = store.current.source_path
+    with pytest.raises(ValueError, match="Invalid source reference"):
+        write_project(tmp_path / "invalid.photocoach", data)
+
+
+def test_relative_save_publishes_in_the_folder_used_for_the_raw_link(store, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    encode = project._encode_project
+
+    def change_directory(data):
+        monkeypatch.chdir(elsewhere)
+        return encode(data)
+
+    monkeypatch.setattr(project, "_encode_project", change_directory)
+    target = tmp_path / "work.photocoach"
+    saved = write_project(target.relative_to(tmp_path), snapshot_project(store))
+    assert saved == target.resolve()
+    assert read_project(saved).current.source_path == store.current.source_path.resolve()
+
+
 @pytest.mark.parametrize("suffix", [".photocoach", ".json"])
 def test_project_limit_counts_exact_utf8_bytes_before_replacement(store, tmp_path, monkeypatch, suffix):
     path = tmp_path / f"雪景{suffix}"
@@ -135,7 +221,8 @@ def test_project_limit_counts_exact_utf8_bytes_before_replacement(store, tmp_pat
     store.set_exposure(.3)
     store.undo()
     data = snapshot_project(store)
-    source = dict(data["source"], byte_length=store.current.source_path.stat().st_size)
+    raw = store.current.source_path
+    source = dict(data["source"], path=raw.name, byte_length=raw.stat().st_size)
     expected = json.dumps(dict(data, source=source), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
     # A multibyte goal fits by character count but exceeds this byte budget by one.
@@ -169,7 +256,8 @@ def test_long_history_encodes_in_batches_without_changing_project_bytes(store, t
         store.undo()
     data = snapshot_project(store)
     data["history"]["extra"] = {"note": "保留 [1,2]"}
-    source = dict(data["source"], byte_length=store.current.source_path.stat().st_size)
+    raw = store.current.source_path
+    source = dict(data["source"], path=raw.name, byte_length=raw.stat().st_size)
     expected = json.dumps(dict(data, source=source), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     path = tmp_path / "batched.photocoach"
     monkeypatch.setattr(project, "MAX_PROJECT_BYTES", len(expected))

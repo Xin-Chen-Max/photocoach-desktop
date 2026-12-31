@@ -283,3 +283,369 @@ def test_schema13_to_14_migration_and_legacy_mask_rejection(tmp_path):
     bad_v13["state"]["parameters"]["local_gradients"] = [v14_mask]
     with pytest.raises(ValueError):
         upgrade_project(bad_v13)
+
+
+def _gt_mask_overlay_alpha(source_linear, values, mask, geometry):
+    from photocoach.composition import sample_composition
+    from photocoach.gradients import MASK_EDGE_HALO_PX, effective_mask_weight, perceptual_luma_guide
+    from photocoach.lens import apply_chromatic_aberration, apply_vignetting
+    from photocoach.spots import apply_spots, prepare_spots
+
+    tw, th = geometry.target_size
+    out = np.empty((th, tw), dtype=np.uint8)
+    edge_halo = MASK_EDGE_HALO_PX if mask.edge_aware else 0
+    active_ca = values.lens_corrections.has_ca
+    active_spots = any(s.active for s in values.spots)
+    prepared = (
+        prepare_spots(
+            values.spots, source_linear, geometry.source_size,
+            ca_red=values.lens_corrections.ca_red,
+            ca_blue=values.lens_corrections.ca_blue,
+        )
+        if active_spots else ()
+    )
+    for top in range(0, th, 128):
+        bottom = min(th, top + 128)
+        p_top = max(0, top - edge_halo)
+        p_bottom = min(th, bottom + edge_halo)
+        p_geom = geometry.rows(p_top, p_bottom)
+        if (
+            values.composition == Composition()
+            and not values.lens_corrections.distortion
+            and p_geom.target_size == (source_linear.shape[1], p_bottom - p_top)
+            and tw == source_linear.shape[1]
+            and th == source_linear.shape[0]
+        ):
+            sampled = source_linear[p_top:p_bottom]
+        else:
+            r_norm = tuple(round(v) for v in p_geom.rect)
+            r_arg = r_norm if all(abs(a - b) <= 1e-6 for a, b in zip(p_geom.rect, r_norm)) else p_geom.rect
+            sampled = sample_composition(
+                source_linear, values.composition, source_size=geometry.source_size,
+                rect=r_arg, target_size=p_geom.target_size,
+                distortion=values.lens_corrections.distortion,
+            )
+        p_grid = p_geom.source_grid()
+        if active_ca:
+            sampled = apply_chromatic_aberration(
+                sampled, p_geom, values.lens_corrections.ca_red, values.lens_corrections.ca_blue,
+                source_linear=source_linear, grid=p_grid,
+            )
+        if active_spots:
+            sampled = apply_spots(
+                sampled, values.spots, p_geom, source_linear,
+                grid=p_grid, prepared=prepared,
+            )
+        if values.lens_corrections.vignetting_ev:
+            sampled = apply_vignetting(sampled, p_geom, values.lens_corrections.vignetting_ev, grid=p_grid)
+        guide_l = perceptual_luma_guide(sampled, values.exposure_ev)
+        padded_w = effective_mask_weight(mask, p_geom, grid=p_grid, guide_l=guide_l)
+        out[top:bottom] = np.rint(padded_w[top - p_top : top - p_top + (bottom - top)] * 90).astype(np.uint8)
+    return out
+
+
+def _make_overlay_engine(linear, photo_id="synth-r20"):
+    from photocoach.app import PreviewEngine
+    from photocoach.imaging import DecodedPhoto, RawOptions
+
+    h, w = linear.shape[:2]
+    buf = np.ascontiguousarray(linear, dtype=np.float32)
+    buf.setflags(write=False)
+    meta = {
+        "sha256": photo_id,
+        "photo_id": photo_id,
+        "half_size": False,
+        "output_size": [w, h],
+        "visible_size": [w, h],
+        "orientation_flip": 0,
+    }
+    photo = DecodedPhoto(buf, meta, RawOptions(), False, Path("synth.ARW"))
+    engine = PreviewEngine()
+    engine.photo = lambda *args, **kwargs: (photo, buf)
+    engine.cache.get = lambda *args, **kwargs: photo
+    return engine, buf
+
+
+def _backlit_scene(h=304, w=400):
+    lin = np.full((h, w, 3), np.array([0.08, 0.10, 0.14], dtype=np.float32), dtype=np.float32)
+    lin[int(h * 0.65):, :] = np.array([0.025, 0.028, 0.022], dtype=np.float32)
+    lin[int(h * 0.25):int(h * 0.62), int(w * 0.35):int(w * 0.65)] = np.array([0.010, 0.009, 0.008], dtype=np.float32)
+    lin.setflags(write=False)
+    return lin
+
+
+def test_mask_overlay_uses_pre_mask_guide_across_render_detail_and_adjusting():
+    from photocoach.detail import DetailControls
+    from photocoach.gradients import RadialGradient
+    from photocoach.lens import LensCorrections
+    from photocoach.spots import SpotRemoval
+    from photocoach.state import EditState
+
+    lin = _backlit_scene()
+    h, w = lin.shape[:2]
+    engine, buf = _make_overlay_engine(lin)
+    mask = RadialGradient(
+        "m1", "Dark Subject", (0.25, 0.15), (0.75, 0.75),
+        exposure_ev=1.8, shadows=0.8, highlights=0.4, warmth=0.3, feather=0.5,
+        luma_min=0.0, luma_max=0.22, luma_feather=0.06, edge_aware=True,
+    )
+    engine.overlay_spec = OverlaySpec("mask", mask)
+
+    # 1. render(): natural_v1 + aggressive mask push must stay identical to pre-mask ground truth.
+    st = EditState("synth-r20", Path("synth.ARW"), "s", base_rendering="natural_v1", local_gradients=(mask,))
+    px, _, meta = engine.render(st)
+    geom = RenderGeometry.full((w, h), Composition(), (px.shape[1], px.shape[0]))
+    exp = _gt_mask_overlay_alpha(buf, st.values, mask, geom)
+    act = meta["display_overlay"][0][..., 3]
+    assert np.array_equal(act, exp)
+
+    # 2. Mask adjustment drag invariance & downstream contrast/curve/base_rendering invariance.
+    mask_zero = replace(mask, exposure_ev=0.0, shadows=0.0, highlights=0.0, warmth=0.0)
+    engine.overlay_spec = OverlaySpec("mask", mask_zero)
+    st_zero = replace(st, local_gradients=(mask_zero,))
+    _, _, meta_zero = engine.render(st_zero)
+    assert np.array_equal(meta_zero["display_overlay"][0][..., 3], act)
+
+    st_down = replace(
+        st,
+        contrast=0.8,
+        highlights=-0.6,
+        shadows=0.8,
+        whites=0.5,
+        blacks=-0.5,
+        rgb_curve=((0.0, 0.0), (0.25, 0.65), (0.75, 0.88), (1.0, 1.0)),
+    )
+    engine.overlay_spec = OverlaySpec("mask", mask)
+    _, _, meta_down = engine.render(st_down)
+    assert np.array_equal(meta_down["display_overlay"][0][..., 3], act)
+
+    for mode in ("neutral_v1", "legacy_v1"):
+        st_mode = replace(st, base_rendering=mode)
+        _, _, meta_mode = engine.render(st_mode)
+        assert np.array_equal(meta_mode["display_overlay"][0][..., 3], act)
+
+    # 3. detail() step=1 & step=2 + spots + CA + vignetting + crop + straighten + distortion.
+    comp = Composition((0.05, 0.06, 0.93, 0.92), -3.0)
+    lens = LensCorrections(distortion=10.0, vignetting_ev=-0.8, ca_red=4.0, ca_blue=-3.0)
+    spots = (SpotRemoval("s1", (0.50, 0.45), (0.50, 0.12), radius=0.06),)
+    st_complex = EditState(
+        "synth-r20", Path("synth.ARW"), "s",
+        base_rendering="natural_v1",
+        exposure_ev=-0.25,
+        composition=comp,
+        lens_corrections=lens,
+        spots=spots,
+        local_gradients=(mask,),
+        detail=DetailControls(sharpening=25.0),
+    )
+    full_sz = output_size((w, h), comp)
+    req1 = DetailRequest(0, full_sz, (18, 22, full_sz[0] - 18, full_sz[1] - 22), 1, (w, h))
+    px1, _, meta1 = engine.detail(st_complex, req1)
+    geom1 = RenderGeometry((w, h), comp, req1.rect, (px1.shape[1], px1.shape[0]), lens.distortion)
+    assert np.array_equal(meta1["display_overlay"][0][..., 3], _gt_mask_overlay_alpha(buf, st_complex.values, mask, geom1))
+
+    # Inactive edge_aware mask in detail(step=1): required_halo==0 so composed_region has no halo.
+    engine.overlay_spec = OverlaySpec("mask", mask_zero)
+    st_inactive = replace(st_complex, local_gradients=(mask_zero,), detail=DetailControls())
+    px_in, _, meta_in = engine.detail(st_inactive, req1)
+    assert np.array_equal(meta_in["display_overlay"][0][..., 3], _gt_mask_overlay_alpha(buf, st_inactive.values, mask_zero, geom1))
+
+    # detail() step=2.
+    engine.overlay_spec = OverlaySpec("mask", mask)
+    st_nodet = replace(st_complex, detail=DetailControls())
+    req2 = DetailRequest(0, full_sz, (0, 0, *full_sz), 2, (w, h))
+    px2, _, meta2 = engine.detail(st_nodet, req2)
+    geom2 = RenderGeometry((w, h), comp, req2.rect, (px2.shape[1], px2.shape[0]), lens.distortion)
+    assert np.array_equal(meta2["display_overlay"][0][..., 3], _gt_mask_overlay_alpha(buf, st_nodet.values, mask, geom2))
+
+    # 4. adjusting() reuses _adjusting_pixels with pre-mask guide.
+    req_adj = DetailRequest(0, full_sz, (0, 0, *full_sz), 1, (w, h), adjusting_edge=320)
+    pxa, _, metaa = engine.adjusting(st_nodet, req_adj)
+    geoma = RenderGeometry((w, h), comp, req_adj.rect, (pxa.shape[1], pxa.shape[0]), lens.distortion)
+    assert np.array_equal(metaa["display_overlay"][0][..., 3], _gt_mask_overlay_alpha(buf, st_nodet.values, mask, geoma))
+
+    # 5. Positive control: global exposure_ev and vignetting_ev MUST change the overlay.
+    st_ev = replace(st_zero, exposure_ev=2.0)
+    _, _, meta_ev = engine.render(st_ev)
+    act_ev = meta_ev["display_overlay"][0][..., 3]
+    assert not np.array_equal(act_ev, act)
+    assert np.array_equal(act_ev, _gt_mask_overlay_alpha(buf, st_ev.values, mask_zero, geom))
+
+    st_vig = replace(st_zero, lens_corrections=LensCorrections(vignetting_ev=-2.0))
+    _, _, meta_vig = engine.render(st_vig)
+    act_vig = meta_vig["display_overlay"][0][..., 3]
+    assert not np.array_equal(act_vig, act)
+    assert np.array_equal(act_vig, _gt_mask_overlay_alpha(buf, st_vig.values, mask_zero, geom))
+
+
+def test_mask_overlay_saturated_patch_and_compare_modes():
+    from photocoach.snapshots import EditSnapshot
+    from photocoach.state import EditState
+
+    lin = np.zeros((160, 240, 3), dtype=np.float32)
+    lin[:, :80] = np.array([0.85, 0.005, 0.005], dtype=np.float32)
+    lin[:, 80:160] = np.array([0.005, 0.005, 0.90], dtype=np.float32)
+    lin[:, 160:] = np.array([0.02, 0.35, 0.02], dtype=np.float32)
+    engine, buf = _make_overlay_engine(lin, photo_id="synth-sat")
+    mask = LinearGradient("ms", "Sat", (0.0, 0.5), (1.0, 0.5), luma_min=0.25, luma_max=0.65, luma_feather=0.05)
+    st = EditState("synth-sat", Path("synth.ARW"), "s", base_rendering="neutral_v1", local_gradients=(mask,))
+    engine.overlay_spec = OverlaySpec("mask", mask)
+
+    px, _, meta = engine.render(st)
+    geom = RenderGeometry.full((240, 160), Composition(), (px.shape[1], px.shape[0]))
+    assert np.array_equal(meta["display_overlay"][0][..., 3], _gt_mask_overlay_alpha(buf, st.values, mask, geom))
+
+    # Compare baseline (raw_baseline) uses displayed baseline pre-mask guide cleanly.
+    st_base = replace(st, exposure_ev=1.5, compare_baseline=True)
+    px_b, _, meta_b = engine.render(st_base, compare_ref_mode="raw_baseline")
+    assert np.array_equal(
+        meta_b["display_overlay"][0][..., 3],
+        _gt_mask_overlay_alpha(buf, EditValues(base_rendering="natural_v1"), mask, geom),
+    )
+
+    # Compare snapshot uses displayed snapshot pre-mask guide cleanly.
+    snap = EditSnapshot("snap1", "Snap", "2026-12-30T00:00:00Z", EditValues(base_rendering="natural_v1", exposure_ev=-1.0))
+    st_snap = replace(st, exposure_ev=1.5, compare_snapshot=snap)
+    _, _, meta_s = engine.render(st_snap)
+    assert np.array_equal(
+        meta_s["display_overlay"][0][..., 3],
+        _gt_mask_overlay_alpha(buf, snap.values, mask, geom),
+    )
+
+
+def test_mask_overlay_respects_cancel_and_plain_overlay_backward_compat():
+    import threading
+    from concurrent.futures import CancelledError
+    from photocoach.state import EditState
+
+    lin = _backlit_scene(h=256, w=256)
+    engine, _ = _make_overlay_engine(lin, photo_id="synth-cancel")
+    mask = LinearGradient("mc", "Luma", (0.0, 0.5), (1.0, 0.5), luma_max=0.25, edge_aware=True)
+    st = EditState("synth-cancel", Path("synth.ARW"), "s", local_gradients=(mask,))
+    engine.overlay_spec = OverlaySpec("mask", mask)
+    ev = threading.Event()
+    geom = RenderGeometry.full((256, 256), Composition(), (256, 256))
+    ev.set()
+    engine.cancel = ev
+    with pytest.raises(CancelledError):
+        engine.render(st)
+
+    # Backward-compatible direct overlay_pixels still works without explicit linear guide.
+    pixels = np.full((16, 24, 3), 120, dtype=np.uint8)
+    g_plain = gradient(start=(0.0, 0.5), end=(1.0, 0.5))
+    g_geom = RenderGeometry.full((24, 16), Composition(), (24, 16))
+    ov = overlay_pixels(pixels, g_geom, OverlaySpec("mask", g_plain))
+    assert np.array_equal(ov[..., 3], np.rint(gradient_weight(g_plain, g_geom) * 90).astype(np.uint8))
+
+
+def test_overlay_pixels_cancels_mid_loop_inside_guide_provider():
+    import threading
+    from concurrent.futures import CancelledError
+
+    ev = threading.Event()
+    calls = 0
+    pixels = np.full((260, 32, 3), 100, dtype=np.uint8)
+    geom = RenderGeometry.full((32, 260), Composition(), (32, 260))
+    mask = LinearGradient("mc2", "Luma", (0.0, 0.5), (1.0, 0.5), luma_max=0.5, edge_aware=True)
+
+    def guide_provider(p_top, p_bottom, p_geom, p_grid):
+        nonlocal calls
+        calls += 1
+        ev.set()
+        return np.full((p_bottom - p_top, 32), 0.2, dtype=np.float32)
+
+    with pytest.raises(CancelledError):
+        overlay_pixels(pixels, geom, OverlaySpec("mask", mask), guide_provider=guide_provider, cancel=ev)
+    assert calls == 1
+
+
+def test_mask_overlay_detail_unrotated_undistorted_and_cropped_render():
+    from photocoach.gradients import RadialGradient
+    from photocoach.state import EditState
+
+    lin = _backlit_scene(h=240, w=320)
+    engine, buf = _make_overlay_engine(lin, photo_id="synth-unrot")
+    mask_luma = RadialGradient(
+        "ml", "LumaOnly", (0.20, 0.15), (0.80, 0.80),
+        exposure_ev=1.2, feather=0.5,
+        luma_min=0.0, luma_max=0.22, luma_feather=0.06, edge_aware=False,
+    )
+    mask_edge = replace(mask_luma, id="me", name="Edge", edge_aware=True)
+
+    # Full-frame and zoomed detail(step=1) with Composition() and distortion=0 (angle=0).
+    for mask in (mask_luma, mask_edge):
+        engine.overlay_spec = OverlaySpec("mask", mask)
+        st = EditState("synth-unrot", Path("synth.ARW"), "s", base_rendering="natural_v1", local_gradients=(mask,))
+        for rect in ((0, 0, 320, 240), (104, 64, 200, 140)):
+            req = DetailRequest(0, (320, 240), rect, 1, (320, 240))
+            px, _, meta = engine.detail(st, req)
+            full_geom = RenderGeometry.full((320, 240), Composition(), (320, 240))
+            full_exp = _gt_mask_overlay_alpha(buf, st.values, mask, full_geom)
+            exp = full_exp[rect[1]:rect[3], rect[0]:rect[2]]
+            assert np.array_equal(meta["display_overlay"][0][..., 3], exp)
+
+        # Crop-only angle=0, distortion=0 in detail(step=1) and render() when small == oriented_size.
+        crop_comp = Composition((0.05, 0.05, 0.90, 0.90), 0.0)
+        crop_sz = output_size((320, 240), crop_comp)
+        st_crop = replace(st, composition=crop_comp)
+        req_c = DetailRequest(0, crop_sz, (16, 12, crop_sz[0] - 16, crop_sz[1] - 12), 1, (320, 240))
+        _, _, meta_c = engine.detail(st_crop, req_c)
+        full_c_geom = RenderGeometry.full((320, 240), crop_comp, crop_sz)
+        full_c_exp = _gt_mask_overlay_alpha(buf, st_crop.values, mask, full_c_geom)
+        assert np.array_equal(
+            meta_c["display_overlay"][0][..., 3],
+            full_c_exp[req_c.rect[1]:req_c.rect[3], req_c.rect[0]:req_c.rect[2]],
+        )
+        px_r, _, meta_r = engine.render(st_crop)
+        geom_r = RenderGeometry.full((320, 240), crop_comp, (px_r.shape[1], px_r.shape[0]))
+        assert np.array_equal(meta_r["display_overlay"][0][..., 3], _gt_mask_overlay_alpha(buf, st_crop.values, mask, geom_r))
+
+
+def test_mask_overlay_detail_zoomed_edge_aware_border_halo_parity():
+    from photocoach.detail import DetailControls
+    from photocoach.gradients import RadialGradient
+    from photocoach.lens import LensCorrections
+    from photocoach.state import EditState
+
+    # Sharp subject border positioned directly inside the 16 px halo around rect=(104, 64, 200, 140).
+    lin = np.full((240, 320, 3), np.array([0.08, 0.10, 0.14], dtype=np.float32), dtype=np.float32)
+    lin[56:148, 96:208] = np.array([0.010, 0.009, 0.008], dtype=np.float32)
+    lin.setflags(write=False)
+    engine, buf = _make_overlay_engine(lin, photo_id="synth-halo")
+    mask = RadialGradient(
+        "mh", "Halo", (0.20, 0.15), (0.80, 0.80),
+        exposure_ev=1.5, shadows=0.5, feather=0.6,
+        luma_min=0.0, luma_max=0.22, luma_feather=0.06, edge_aware=True,
+    )
+    mask_inactive = replace(mask, exposure_ev=0.0, shadows=0.0)
+
+    # Case A: Unrotated/undistorted zoomed crop (96x76) crossing subject edge in halo.
+    rect = (104, 64, 200, 140)
+    full_geom = RenderGeometry.full((320, 240), Composition(), (320, 240))
+    for m in (mask, mask_inactive):
+        engine.overlay_spec = OverlaySpec("mask", m)
+        st = EditState("synth-halo", Path("synth.ARW"), "s", base_rendering="natural_v1", local_gradients=(m,))
+        full_exp = _gt_mask_overlay_alpha(buf, st.values, m, full_geom)
+        req = DetailRequest(0, (320, 240), rect, 1, (320, 240))
+        _, _, meta = engine.detail(st, req)
+        act = meta["display_overlay"][0][..., 3]
+        assert np.array_equal(act, full_exp[rect[1]:rect[3], rect[0]:rect[2]])
+
+    # Case B: Rotated/distorted + vignetting + detail.active zoomed crop.
+    comp = Composition((0.04, 0.04, 0.94, 0.94), -2.5)
+    lens = LensCorrections(distortion=8.0, vignetting_ev=-0.6)
+    full_sz = output_size((320, 240), comp)
+    rect_r = (92, 54, 196, 138)
+    full_geom_r = RenderGeometry.full((320, 240), comp, full_sz, lens.distortion)
+    for m in (mask, mask_inactive):
+        engine.overlay_spec = OverlaySpec("mask", m)
+        st_r = EditState(
+            "synth-halo", Path("synth.ARW"), "s",
+            base_rendering="natural_v1", composition=comp, lens_corrections=lens,
+            local_gradients=(m,), detail=DetailControls(sharpening=20.0),
+        )
+        full_exp_r = _gt_mask_overlay_alpha(buf, st_r.values, m, full_geom_r)
+        req_r = DetailRequest(0, full_sz, rect_r, 1, (320, 240))
+        _, _, meta_r = engine.detail(st_r, req_r)
+        act_r = meta_r["display_overlay"][0][..., 3]
+        assert np.array_equal(act_r, full_exp_r[rect_r[1]:rect_r[3], rect_r[0]:rect_r[2]])

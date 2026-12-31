@@ -63,6 +63,7 @@ from .coach_grounding import (
     measure_color_balance_shift as measure_color_balance_shift,
     measure_preview as measure_preview,
     measure_shadow_crush as measure_shadow_crush,
+    requested_selected_region_direction as requested_selected_region_direction,
     shadow_crush_telemetry as shadow_crush_telemetry,
 )
 from .coach_mask_grounding import (
@@ -486,6 +487,7 @@ def evaluate_trial_candidate(request, plan: AgentPlan, actions, render: Callable
 
     roi_clipping_doc: dict[str, Any] | None = None
     roi_direction: dict[str, Any] | None = None
+    requested_roi_direction: dict[str, Any] | None = None
     foreground_conflict: SelectedRegionForegroundConflict | None = None
     roi_shadow_crush_doc: dict[str, Any] | None = None
     raw_roi = getattr(request, "roi", None)
@@ -495,20 +497,26 @@ def evaluate_trial_candidate(request, plan: AgentPlan, actions, render: Callable
         roi = validate_coach_roi(raw_roi)
         if roi is not None:
             x0, y0, x1, y1 = _roi_pixel_bounds(before.shape, roi)
+            before_roi_px = before[y0:y1, x0:x1]
+            after_roi_px = after[y0:y1, x0:x1]
             region = nearest_grid_region(roi)
             direction = next((r.check.direction for r in results if r.verdict == "observed"
                               and r.check.region == region and r.check.metric == "mean_luminance"
                               and r.check.direction in ("increase", "decrease")), None)
-            if direction:
-                # A grid cell can move as requested while the marked subject moves the other way.
-                before_roi_px = before[y0:y1, x0:x1]
-                after_roi_px = after[y0:y1, x0:x1]
+            requested_direction = requested_selected_region_direction(
+                request.goal, getattr(request, "question", "")
+            )
+            if direction or requested_direction:
                 before_lin = _display_luminance(before_roi_px)
                 after_lin = _display_luminance(after_roi_px)
                 start = float(before_lin.mean())
                 end = float(after_lin.mean())
                 box_delta = end - start
+            grid_opposite = False
+            if direction:
+                # A grid cell can move as requested while the marked subject moves the other way.
                 opposite = box_delta * (1 if direction == "increase" else -1) < -.0005
+                grid_opposite = opposite
                 roi_direction = dict(direction=direction, before=round(start, 7), after=round(end, 7),
                                      opposite=opposite)
                 if opposite:
@@ -518,36 +526,54 @@ def evaluate_trial_candidate(request, plan: AgentPlan, actions, render: Callable
                         f"The selected region moved against the grid check ({start:.4f} → {end:.4f}). Review the local light.",
                         f"选区亮度与网格检查方向相反（{start:.4f} → {end:.4f}），请检查局部光线。",
                     ))
-                elif (
-                    direction == "increase"
-                    and box_delta > 0.0005
-                    and not has_dark_foreground_override_goal(request.goal, getattr(request, "question", ""))
-                ):
-                    split = _encoded_bimodal_foreground_split(_encoded_preview_luma(before_roi_px))
-                    if split is not None and split["fg_mask"].any():
-                        fg_mask = split["fg_mask"]
-                        fg_before = float(before_lin[fg_mask].mean())
-                        fg_after = float(after_lin[fg_mask].mean())
-                        fg_delta = fg_after - fg_before
-                        if fg_delta < -0.0005:
-                            failed = True
-                            failed_checks.append("selected_region_foreground_direction")
-                            foreground_conflict = SelectedRegionForegroundConflict(
-                                box_before=start,
-                                box_after=end,
-                                box_delta=box_delta,
-                                fg_before=fg_before,
-                                fg_after=fg_after,
-                                fg_delta=fg_delta,
-                                fg_fraction=split["fg_fraction"],
-                                p50=split["p50"],
-                                p85=split["p85"],
-                                fg_split=split["fg_split"],
-                            )
-                            notices.append((
-                                "Selected region brightened overall, while its dark foreground darkened. Check whether the subject got darker.",
-                                "选区整体变亮，但暗部变暗。请检查人物是否更暗了。",
-                            ))
+            if (
+                not grid_opposite
+                and (direction == "increase" or requested_direction == "increase")
+                and box_delta > 0.0005
+                and not has_dark_foreground_override_goal(request.goal, getattr(request, "question", ""))
+            ):
+                split = _encoded_bimodal_foreground_split(_encoded_preview_luma(before_roi_px))
+                if split is not None and split["fg_mask"].any():
+                    fg_mask = split["fg_mask"]
+                    fg_before = float(before_lin[fg_mask].mean())
+                    fg_after = float(after_lin[fg_mask].mean())
+                    fg_delta = fg_after - fg_before
+                    if fg_delta < -0.0005:
+                        failed = True
+                        failed_checks.append("selected_region_foreground_direction")
+                        foreground_conflict = SelectedRegionForegroundConflict(
+                            box_before=start,
+                            box_after=end,
+                            box_delta=box_delta,
+                            fg_before=fg_before,
+                            fg_after=fg_after,
+                            fg_delta=fg_delta,
+                            fg_fraction=split["fg_fraction"],
+                            p50=split["p50"],
+                            p85=split["p85"],
+                            fg_split=split["fg_split"],
+                        )
+                        notices.append((
+                            "Selected region brightened overall, while its dark foreground darkened. Check whether the subject got darker.",
+                            "选区整体变亮，但暗部变暗。请检查人物是否更暗了。",
+                        ))
+            if requested_direction:
+                req_opposite = box_delta * (1 if requested_direction == "increase" else -1) < -.0005
+                requested_roi_direction = dict(
+                    direction=requested_direction,
+                    before=round(start, 7),
+                    after=round(end, 7),
+                    opposite=req_opposite,
+                )
+                if req_opposite and not grid_opposite:
+                    failed = True
+                    failed_checks.append("selected_region_requested_direction")
+                    req_en = "brighten" if requested_direction == "increase" else "darken"
+                    req_zh = "提亮" if requested_direction == "increase" else "压暗"
+                    notices.append((
+                        f"The selected region moved opposite to your request to {req_en} it ({start:.4f} → {end:.4f}). Adjust exposure or local light.",
+                        f"选区亮度变化与你要求{req_zh}选区的方向相反（{start:.4f} → {end:.4f}），请调整曝光或局部光线。",
+                    ))
             roi_left = measure_channel_clipping(before[y0:y1, x0:x1])
             roi_right = measure_channel_clipping(after[y0:y1, x0:x1])
             roi_all_delta = roi_right["all_channels_ceiling_fraction"] - roi_left["all_channels_ceiling_fraction"]
@@ -1261,6 +1287,8 @@ def evaluate_trial_candidate(request, plan: AgentPlan, actions, render: Callable
     }
     if roi_direction is not None:
         metrics_delta["roi_direction"] = roi_direction
+    if requested_roi_direction is not None:
+        metrics_delta["requested_roi_direction"] = requested_roi_direction
     if foreground_conflict is not None:
         metrics_delta["selected_region_foreground_conflict"] = foreground_conflict.to_dict()
     if roi_clipping_doc is not None:

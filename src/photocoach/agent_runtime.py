@@ -432,6 +432,7 @@ class AgentRuntime:
                 snapshots=tuple(snapshots or ()),
                 cancel=cancel_event,
                 max_trials=self.run_budget.max_trial_renders,
+                include_before=bool(include_before),
             )
             return self._run_context(ctx, include_before=include_before, progress=progress,
                                      stale_check=stale_check, initial_ticket=initial_ticket)

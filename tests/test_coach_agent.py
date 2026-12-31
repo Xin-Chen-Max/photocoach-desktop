@@ -2531,3 +2531,869 @@ def test_dark_foreground_intent_matrix_via_evaluate_trial_candidate(goal, questi
         assert rep.can_apply is False and rep.foreground_conflict is not None
     else:
         assert rep.can_apply is True and rep.foreground_conflict is None
+
+
+@pytest.mark.parametrize(
+    "goal,question,expected_dir",
+    [
+        ("Brighten the selected region.", "", "increase"),
+        ("", "Brighten the selected region.", "increase"),
+        ("", "Please brighten the selected area.", "increase"),
+        ("", "Please brighten the selected area", "increase"),
+        ("I want to brighten the selected region", "", "increase"),
+        ("Lift the selected region", "", "increase"),
+        ("", "Increase the brightness of the selected region.", "increase"),
+        ("Make the selected region brighter.", "", "increase"),
+        ("提亮选区。", "", "increase"),
+        ("", "请提亮所选区域", "increase"),
+        ("请把所选区域调亮", "", "increase"),
+        ("提亮选区，背景不变", "", "increase"),
+        ("把选区提亮一点", "", "increase"),
+        ("", "提高选区亮度。", "increase"),
+        ("Brighten the selected region, keep sky natural.", "", "increase"),
+        ("Brighten the selected region, do not darken the selected region.", "", "increase"),
+        ("Darken the selected region.", "", "decrease"),
+        ("", "Darken the selected area.", "decrease"),
+        ("Dim the selected region", "", "decrease"),
+        ("", "Reduce the brightness of the selected area.", "decrease"),
+        ("Make the selected region darker.", "", "decrease"),
+        ("压暗选区。", "", "decrease"),
+        ("", "请压暗所选区域", "decrease"),
+        ("将选中区域压暗。", "", "decrease"),
+        ("", "降低选区亮度。", "decrease"),
+    ],
+)
+@pytest.mark.parametrize("check_mode", ["visual_whole", "whole_actual", "other_cell", "opposite_center"])
+def test_explicit_requested_roi_direction_blocks_opposite_independent_of_model_check(
+    goal, question, expected_dir, check_mode
+):
+    from photocoach.coach_agent import evaluate_trial_candidate
+    from photocoach.coach_scoring import build_reflexion_prompt_summary
+
+    _, req = setup_request()
+    roi = (0.45, 0.45, 0.55, 0.55)
+    req = replace(req, goal=goal, question=question, roi=roi)
+    opp_sign = -1 if expected_dir == "increase" else 1
+    opp_dir = "decrease" if expected_dir == "increase" else "increase"
+
+    before = np.full_like(req.current_preview, 100)
+    after = np.full_like(before, 100 + opp_sign * 20)
+    if check_mode == "whole_actual":
+        # Whole frame moves in requested direction while ROI moves opposite.
+        after = np.full_like(before, 100 - opp_sign * 20)
+        after[43:53, 64:80] = 100 + opp_sign * 20
+        check = dict(region="whole", metric="mean_luminance", direction=expected_dir, expectation="Whole moves.")
+    elif check_mode == "other_cell":
+        after[0:32, 0:48] = 100 - opp_sign * 20
+        check = dict(region="top_left", metric="mean_luminance", direction=expected_dir, expectation="Corner moves.")
+    elif check_mode == "opposite_center":
+        check = dict(region="center", metric="mean_luminance", direction=opp_dir, expectation="Opposite center check.")
+    else:
+        check = dict(region="whole", metric="visual", direction="visual", expectation="Visual review.")
+
+    plan = workflow(
+        objective="Model picks opposite direction." if check_mode == "opposite_center" else "Visual review.",
+        checks=[check],
+    )
+    fb = feedback_for(req, plan=plan)
+    report, delta = evaluate_trial_candidate(
+        req, fb.agent_plan, fb.actions, lambda v: after if v.exposure_ev else before
+    )
+    assert report.checks[0].verdict in ("observed", "visual")
+    assert report.can_apply is False
+    assert report.status == "blocked"
+    assert report.trial_preview is not None
+    assert "selected_region_requested_direction" in delta["failed_checks"]
+    assert "selected_region_direction" not in delta["failed_checks"]
+    assert delta["requested_roi_direction"]["direction"] == expected_dir
+    assert delta["requested_roi_direction"]["opposite"] is True
+    assert report.score is not None and report.score.checks_score <= 10.0
+
+    # Bilingual notices and reflexion repair must not make a false grid claim.
+    en_joined = " ".join(en for en, _ in report.notices).lower()
+    zh_joined = " ".join(zh for _, zh in report.notices)
+    assert "grid" not in en_joined and "网格" not in zh_joined
+    assert "selected region" in en_joined and "选区" in zh_joined
+    repair = build_reflexion_prompt_summary(report, delta)
+    assert repair["needs_repair"] is True
+    assert "grid" not in repair["instruction"].lower()
+    assert "selected region" in repair["instruction"].lower()
+
+
+@pytest.mark.parametrize(
+    "goal,question,delta_sign,expect_blocked",
+    [
+        # Exact tolerance boundary (0.0005 linear) is NOT blocked.
+        ("", "Brighten the selected region.", "exact_neg", False),
+        ("", "Brighten the selected region.", "just_over_neg", True),
+        ("压暗选区。", "", "exact_pos", False),
+        ("压暗选区。", "", "just_over_pos", True),
+        # Positive compatible controls pass.
+        ("", "Brighten the selected region.", "pos_large", False),
+        ("压暗选区。", "", "neg_large", False),
+    ],
+)
+def test_explicit_requested_roi_direction_tolerance_and_positive_controls(
+    goal, question, delta_sign, expect_blocked
+):
+    from photocoach.coach_agent import _display_luminance, _roi_pixel_bounds, evaluate_trial_candidate
+
+    _, req = setup_request()
+    roi = (0.45, 0.45, 0.55, 0.55)
+    req = replace(req, goal=goal, question=question, roi=roi)
+    plan = workflow(checks=[dict(region="whole", metric="visual", direction="visual", expectation="Visual check.")])
+    fb = feedback_for(req, plan=plan)
+
+    # Pick exact integer gray values whose linear delta straddles 0.0005:
+    # linear(100) ~= 0.127438; linear(99) ~= 0.124772 (delta ~= -0.002666)
+    # Mix a fraction of ROI pixels to hit <= 0.0005 and > 0.0005 precisely.
+    before = np.full((96, 144, 3), 100, dtype=np.uint8)
+    after = before.copy()
+    x0, y0, x1, y1 = _roi_pixel_bounds(before.shape, roi)
+    roi_view = after[y0:y1, x0:x1].copy()
+    flat = roi_view.reshape(-1, 3)
+    if delta_sign == "exact_neg":
+        # 29 * (0.124772 - 0.127438) / 160 = -0.0004832 (>= -0.0005)
+        flat[:29] = 99
+    elif delta_sign == "just_over_neg":
+        # 31 * (0.124772 - 0.127438) / 160 = -0.0005166 (< -0.0005)
+        flat[:31] = 99
+    elif delta_sign == "exact_pos":
+        # linear(101) ~= 0.130136 (step ~= +0.002699): 29 / 160 * step = +0.0004892 (<= 0.0005)
+        flat[:29] = 101
+    elif delta_sign == "just_over_pos":
+        # 31 / 160 * step = +0.0005229 (> 0.0005)
+        flat[:31] = 101
+    elif delta_sign == "pos_large":
+        flat[:] = 120
+    elif delta_sign == "neg_large":
+        flat[:] = 80
+    after[y0:y1, x0:x1] = roi_view
+    roi_delta = float(_display_luminance(after[y0:y1, x0:x1]).mean() - _display_luminance(before[y0:y1, x0:x1]).mean())
+    if delta_sign == "exact_neg":
+        assert -0.0005 <= roi_delta < 0.0
+    elif delta_sign == "just_over_neg":
+        assert roi_delta < -0.0005
+    elif delta_sign == "exact_pos":
+        assert 0.0 < roi_delta <= 0.0005
+    elif delta_sign == "just_over_pos":
+        assert roi_delta > 0.0005
+
+    report, delta = evaluate_trial_candidate(
+        req, fb.agent_plan, fb.actions, lambda v: after if v.exposure_ev else before
+    )
+    assert report.can_apply is (not expect_blocked)
+    if expect_blocked:
+        assert "selected_region_requested_direction" in delta["failed_checks"]
+    else:
+        assert "selected_region_requested_direction" not in delta["failed_checks"]
+
+
+@pytest.mark.parametrize(
+    "goal,question,objective",
+    [
+        # Negations
+        ("Don't brighten the selected region.", "", "Adjust."),
+        ("", "Do not darken the selected area.", "Adjust."),
+        ("Avoid brightening the selected region.", "", "Adjust."),
+        ("Never darken the selected region.", "", "Adjust."),
+        ("不要提亮选区。", "", "调整。"),
+        ("", "别压暗选区。", "调整。"),
+        ("不需要压暗选区。", "", "调整。"),
+        ("选区不用提亮。", "", "调整。"),
+        # Ambiguous / conflicting
+        ("Brighten the selected region.", "Darken the selected region.", "Adjust."),
+        ("Brighten or darken the selected region.", "", "Adjust."),
+        ("Brighten the selected region and darken the selected region.", "", "Adjust."),
+        ("提亮选区，但是压暗选区。", "", "调整。"),
+        # Qualified / conditional / interrogative
+        ("Brighten the selected region?", "", "Adjust."),
+        ("", "Should I brighten the selected region?", "Adjust."),
+        ("If needed, brighten the selected region.", "", "Adjust."),
+        ("Brighten the selected region, if needed.", "", "Adjust."),
+        ("如果太暗，提亮选区。", "", "调整。"),
+        ("Brighten the selected region.", "Don't brighten the selected region.", "Adjust."),
+        ("提亮选区。", "不要提亮选区。", "调整。"),
+        ("Maybe brighten the selected region.", "", "Adjust."),
+        ("Check if the selected region needs brightening.", "", "Adjust."),
+        ("Brighten the selected region rather than darken it.", "", "Adjust."),
+        ("提亮选区吗？", "", "调整。"),
+        ("如果太暗就提亮选区", "", "调整。"),
+        ("也许可以压暗选区", "", "调整。"),
+        ("检查选区是否需要提亮", "", "调整。"),
+        # Unrelated / outside / sub-element
+        ("Brighten the sky.", "", "Adjust."),
+        ("Darken the background.", "", "Adjust."),
+        ("Brighten the area outside the selected region.", "", "Adjust."),
+        ("Brighten the shadows in the selected region.", "", "Adjust."),
+        ("Brighten the selected region's background.", "", "Adjust."),
+        ("提亮选区以外的背景。", "", "调整。"),
+        ("提亮选区里的天空。", "", "调整。"),
+        # Model prose must never count as user intent
+        ("", "", "Brighten the selected region."),
+        ("Keep natural look.", "", "Darken the selected region."),
+        # Reported speech, past attempts, other targets, negation with parenthetical, advice, unchanged conflicts
+        ("", "She said: \u201cBrighten the selected region.\u201d", "Adjust."),
+        ("", "I tried to darken the selected area yesterday.", "Adjust."),
+        ("", "Boost the selected region saturation.", "Adjust."),
+        ("", "Do not, under any circumstances, brighten the selected area.", "Adjust."),
+        ("提亮选区外的背景。", "", "调整。"),
+        ("", "只提亮选区外天空", "调整。"),
+        ("提亮选区阴影。", "", "调整。"),
+        ("", "压暗选区背景。", "调整。"),
+        ("不建议提亮选区。", "", "调整。"),
+        ("", "我之前试过压暗选区。", "调整。"),
+        ("", "能否提亮选区", "调整。"),
+        ("提亮选区。", "保持选区不变。", "调整。"),
+        ("Brighten the selected region.", "Leave the selected region unchanged.", "Adjust."),
+        ("Brighten the selected region.", "Leave it unchanged.", "Adjust."),
+        ("Brighten the selected region.", "Keep it as is.", "Adjust."),
+        ("Brighten the selected region, leave it unchanged.", "", "Adjust."),
+        ("压暗选区。", "保持不变。", "调整。"),
+        ("He asked me to \"darken the selected region\".", "", "Adjust."),
+    ],
+)
+def test_explicit_requested_roi_direction_skips_negated_ambiguous_qualified_and_model_prose(
+    goal, question, objective
+):
+    from photocoach.coach_agent import evaluate_trial_candidate
+
+    _, req = setup_request()
+    roi = (0.45, 0.45, 0.55, 0.55)
+    req = replace(req, goal=goal, question=question, roi=roi)
+    plan = workflow(
+        objective=objective,
+        checks=[dict(region="whole", metric="visual", direction="visual", expectation="Visual check.")],
+    )
+    fb = feedback_for(req, plan=plan)
+    before = np.full_like(req.current_preview, 100)
+    after_dark = np.full_like(before, 80)
+    after_bright = np.full_like(before, 120)
+    for after in (after_dark, after_bright):
+        report, delta = evaluate_trial_candidate(
+            req, fb.agent_plan, fb.actions, lambda v, px=after: px if v.exposure_ev else before
+        )
+        assert report.can_apply is True
+        assert "selected_region_requested_direction" not in delta["failed_checks"]
+        assert "requested_roi_direction" not in delta
+
+
+def test_explicit_requested_roi_direction_engine_tool_path_and_safeguards(monkeypatch):
+    from photocoach.agent_tools import ToolCall, ToolContext, build_default_tool_registry
+    from photocoach.coach_agent import evaluate_trial_candidate
+
+    store, base_req = setup_request()
+    engine = PreviewEngine()
+    linear = np.full((96, 144, 3), 0.08, dtype=np.float32)
+    photo = DecodedPhoto(
+        linear,
+        dict(sha256=store.current.photo_id, output_size=[144, 96], visible_size=[144, 96], half_size=False),
+        RawOptions(),
+        False,
+        store.current.source_path,
+    )
+    monkeypatch.setattr(engine.cache, "get", lambda *a, **k: photo)
+    roi = (0.45, 0.45, 0.55, 0.55)
+    req = replace(base_req, question="Brighten the selected region.", roi=roi)
+    plan_doc = workflow(
+        objective="Darken frame visually.",
+        checks=[dict(region="whole", metric="visual", direction="visual", expectation="Visual check.")],
+    )
+    fb = feedback_for(
+        req,
+        plan=plan_doc,
+        items=[dict(operation="set", parameter="exposure_ev", value=-0.35)],
+    )
+    state_before = store.current.values.to_dict()
+    renders = {"count": 0}
+    orig_render = engine.render_trial_values
+
+    def _counting_render(st, values, **kw):
+        renders["count"] += 1
+        return orig_render(st, values, **kw)
+
+    monkeypatch.setattr(engine, "render_trial_values", _counting_render)
+    checked = engine.check_coach_trial(store.current, req, fb)
+    assert store.current.values.to_dict() == state_before
+    assert renders["count"] == 2
+    assert checked.agent_report is not None
+    assert checked.agent_report.can_apply is False
+    assert checked.agent_report.status == "blocked"
+    assert checked.agent_report.trial_preview is not None
+
+    # Shared multi-turn propose_and_preview_trial tool path matches identically.
+    reg = build_default_tool_registry()
+    ctx = ToolContext(
+        request=req,
+        state=store.current,
+        render_trial=lambda values: renderer(values),
+        max_trials=3,
+    )
+    t_res = reg.execute(
+        ToolCall(
+            call_id="roi_dir_1",
+            name="propose_and_preview_trial",
+            arguments={
+                "workflow": plan_doc,
+                "actions": [{"operation": "set", "parameter": "exposure_ev", "value": -0.35}],
+            },
+        ),
+        ctx,
+    )
+    assert t_res.ok is True
+    assert t_res.payload["can_apply"] is False
+    assert t_res.payload["status"] == "blocked"
+    assert "selected_region_requested_direction" in t_res.payload["metrics_delta"]["failed_checks"]
+    assert t_res.payload["metrics_delta"]["requested_roi_direction"]["opposite"] is True
+    assert t_res.payload["reflexion"]["needs_repair"] is True
+    assert "grid" not in t_res.payload["reflexion"]["instruction"].lower()
+    assert store.current.values.to_dict() == state_before
+
+    # No-ROI and unaligned crop safeguards preserved.
+    no_roi_req = replace(req, roi=None)
+    no_roi_rep, no_roi_delta = evaluate_trial_candidate(no_roi_req, fb.agent_plan, fb.actions, renderer)
+    assert no_roi_rep.can_apply is True
+    assert "requested_roi_direction" not in no_roi_delta
+
+    from photocoach.coach_actions import CoachAction
+    from photocoach.composition import Composition
+
+    crop_action = (
+        CoachAction(
+            id="crop-change",
+            label="Crop",
+            parameter="composition",
+            new_value=Composition(crop=(0.1, 0.1, 0.9, 0.9)),
+            changes=(("composition", Composition(crop=(0.1, 0.1, 0.9, 0.9))),),
+        ),
+    )
+    crop_rep, crop_delta = evaluate_trial_candidate(req, fb.agent_plan, crop_action, renderer)
+    assert "selected_region_requested_direction" not in crop_delta["failed_checks"]
+    assert "requested_roi_direction" not in crop_delta
+    assert crop_rep.trial_preview is not None
+
+    # Existing grid mismatch stays selected_region_direction (with grid notice), not duplicated.
+    before_px = np.full_like(req.current_preview, 100)
+    after_px = np.full_like(before_px, 120)
+    after_px[43:53, 64:80] = 80
+    grid_plan = parse_plan(workflow(
+        checks=[dict(region="center", metric="mean_luminance", direction="increase", expectation="Center brighter.")],
+    ))
+    grid_rep, grid_delta = evaluate_trial_candidate(
+        req, grid_plan, fb.actions, lambda v: after_px if v.exposure_ev else before_px
+    )
+    assert grid_rep.can_apply is False
+    assert grid_delta["failed_checks"] == ["selected_region_direction"]
+    assert grid_delta["roi_direction"]["opposite"] is True
+    assert grid_delta["requested_roi_direction"]["opposite"] is True
+    assert any("grid check" in en.lower() for en, _ in grid_rep.notices)
+
+    # Existing backlit dark-foreground protection remains intact even with explicit brighten request.
+    bm_before = np.full((60, 60, 3), 220, dtype=np.uint8)
+    bm_before[15:35, 15:45, :] = 40
+    bm_after = bm_before.copy()
+    bm_after[35:45, 15:45, :] = 250
+    bm_after[15:35, 15:45, :] = 35
+    bm_req = replace(
+        build_request(store.current, store.current, [], bm_before, bm_before,
+                      question="Brighten the selected region.", source_size=(60, 60), roi=(0.25, 0.25, 0.75, 0.75))
+    )
+    bm_fb = feedback_for(bm_req, plan=workflow(
+        checks=[dict(region="center", metric="mean_luminance", direction="increase", expectation="Lift center.")],
+    ))
+    bm_rep, bm_delta = evaluate_trial_candidate(
+        bm_req, bm_fb.agent_plan, bm_fb.actions, lambda v: bm_after if v.exposure_ev else bm_before
+    )
+    assert bm_rep.can_apply is False
+    assert bm_rep.foreground_conflict is not None
+    assert "selected_region_foreground_direction" in bm_delta["failed_checks"]
+
+
+@pytest.mark.parametrize(
+    "goal,question",
+    [
+        ("Brighten the selected region.", "Do not make the selected region brighter."),
+        ("Brighten the selected region.", "Do not increase the brightness of the selected region."),
+        ("Brighten the selected region.", "Do not brighten it."),
+        ("Darken the selected area.", "Do not make the selected area darker."),
+        ("提亮选区。", "不要把选区提亮。"),
+        ("提亮选区。", "不要提高选区亮度。"),
+        ("提亮选区。", "不建议提亮选区。"),
+        ("压暗选区。", "别把选区压暗。"),
+        ("压暗选区。", "不要压暗它。"),
+        ("", "Do anything but brighten the selected region."),
+        ("", "Please do not, under any circumstances, brighten the selected area."),
+        ("", "请不要，千万不要，提亮选区。"),
+    ],
+)
+def test_explicit_requested_roi_direction_r3_symmetric_negations_and_split_guards(goal, question):
+    from photocoach.coach_agent import evaluate_trial_candidate
+
+    _, req = setup_request()
+    req = replace(req, goal=goal, question=question, roi=(0.45, 0.45, 0.55, 0.55))
+    plan = workflow(checks=[dict(region="whole", metric="visual", direction="visual", expectation="Visual check.")])
+    fb = feedback_for(req, plan=plan)
+    before = np.full_like(req.current_preview, 100)
+    for px in (80, 120):
+        after = np.full_like(before, px)
+        report, delta = evaluate_trial_candidate(
+            req, fb.agent_plan, fb.actions, lambda v, img=after: img if v.exposure_ev else before
+        )
+        assert report.can_apply is True
+        assert "selected_region_requested_direction" not in delta["failed_checks"]
+        assert "requested_roi_direction" not in delta
+
+
+@pytest.mark.parametrize(
+    "goal,question,expected_dir",
+    [
+        ("提亮选区。", "别压暗背景。", "increase"),
+        ("Brighten the selected region.", "Do not darken the background.", "increase"),
+        ("压暗选区。", "不要提亮天空。", "decrease"),
+    ],
+)
+def test_explicit_requested_roi_direction_r3_unrelated_negation_preserves_request(goal, question, expected_dir):
+    from photocoach.coach_agent import evaluate_trial_candidate
+
+    _, req = setup_request()
+    req = replace(req, goal=goal, question=question, roi=(0.45, 0.45, 0.55, 0.55))
+    plan = workflow(checks=[dict(region="whole", metric="visual", direction="visual", expectation="Visual check.")])
+    fb = feedback_for(req, plan=plan)
+    before = np.full_like(req.current_preview, 100)
+    opp_px = 80 if expected_dir == "increase" else 120
+    after = np.full_like(before, opp_px)
+    report, delta = evaluate_trial_candidate(
+        req, fb.agent_plan, fb.actions, lambda v: after if v.exposure_ev else before
+    )
+    assert report.can_apply is False
+    assert "selected_region_requested_direction" in delta["failed_checks"]
+    assert delta["requested_roi_direction"]["direction"] == expected_dir
+    assert delta["requested_roi_direction"]["opposite"] is True
+
+
+def test_explicit_requested_roi_direction_r3_tool_path_contradiction_and_no_extra_positive():
+    from photocoach.agent_tools import ToolCall, ToolContext, build_default_tool_registry
+    from photocoach.coach_agent import evaluate_trial_candidate
+
+    store, base_req = setup_request()
+    roi = (0.45, 0.45, 0.55, 0.55)
+    plan_doc = workflow(
+        objective="Visual check.",
+        checks=[dict(region="whole", metric="visual", direction="visual", expectation="Visual check.")],
+    )
+    # Contradicting question cancels stored positive goal through real ToolRegistry.execute.
+    req = replace(
+        base_req,
+        goal="Brighten the selected region.",
+        question="Do not make the selected region brighter.",
+        roi=roi,
+    )
+    reg = build_default_tool_registry()
+    ctx = ToolContext(request=req, state=store.current, render_trial=renderer, max_trials=3)
+    res = reg.execute(
+        ToolCall(
+            call_id="r3_contra_1",
+            name="propose_and_preview_trial",
+            arguments={
+                "workflow": plan_doc,
+                "actions": [{"operation": "set", "parameter": "exposure_ev", "value": -0.35}],
+            },
+        ),
+        ctx,
+    )
+    assert res.ok is True
+    assert res.payload["can_apply"] is True
+    assert "selected_region_requested_direction" not in res.payload["metrics_delta"]["failed_checks"]
+    assert "requested_roi_direction" not in res.payload["metrics_delta"]
+
+    # Advice-only ZH phrasing ("建议提亮选区。") and bare pronouns ("Brighten it.") must not trigger a constraint.
+    before = np.full_like(base_req.current_preview, 100)
+    after_dark = np.full_like(before, 80)
+    for goal, q in (("", "建议提亮选区。"), ("", "Brighten it."), ("", "压暗它。")):
+        extra_req = replace(base_req, goal=goal, question=q, roi=roi)
+        fb = feedback_for(extra_req, plan=plan_doc)
+        rep, delta = evaluate_trial_candidate(
+            extra_req, fb.agent_plan, fb.actions, lambda v: after_dark if v.exposure_ev else before
+        )
+        assert rep.can_apply is True
+        assert "requested_roi_direction" not in delta
+
+
+def _r16_backlit_fixture():
+    from photocoach.adjustments import render_photo
+    from photocoach.imaging import quantize_srgb
+
+    src = np.empty((200, 200, 3), dtype=np.float32)
+    src[:120, :] = 0.012
+    src[120:, :] = 0.58
+    base_ev = EditValues(base_rendering="legacy_v1")
+    before = quantize_srgb(render_photo(src, base_ev))
+    mixed_raw = [
+        {"operation": "set", "parameter": "exposure_ev", "value": 0.50},
+        {
+            "operation": "create_mask",
+            "kind": "linear",
+            "name": "DarkenSubject",
+            "start": [0.5, 0.0],
+            "end": [0.5, 0.99],
+            "exposure_ev": -1.20,
+            "warmth": 0.0,
+            "highlights": 0.0,
+            "shadows": 0.0,
+            "inverted": False,
+            "angle": 0.0,
+            "feather": 0.0,
+            "luma_min": 0.0,
+            "luma_max": 0.35,
+            "luma_feather": 0.05,
+            "edge_aware": False,
+        },
+    ]
+
+    def _render_fn(ev: EditValues) -> np.ndarray:
+        return quantize_srgb(render_photo(src, ev))
+
+    return base_ev, before, mixed_raw, _render_fn
+
+
+@pytest.mark.parametrize(
+    "case_name,goal,question,check_region,check_metric,check_direction",
+    [
+        ("en_visual_only", "", "Brighten the selected region.", "center", "visual", "visual"),
+        ("en_whole_check", "", "Brighten the selected region.", "whole", "mean_luminance", "increase"),
+        ("en_other_cell_pass", "", "Brighten the selected region.", "bottom_center", "mean_luminance", "increase"),
+        ("en_goal_visual_only", "Please brighten the selected area", "", "center", "visual", "visual"),
+        ("zh_visual_only", "", "提亮选区。", "center", "visual", "visual"),
+        ("zh_whole_check", "请把所选区域调亮", "", "whole", "mean_luminance", "increase"),
+    ],
+)
+def test_explicit_brighten_roi_blocks_backlit_dark_foreground_conflict_independent_of_model_check(
+    case_name,
+    goal,
+    question,
+    check_region,
+    check_metric,
+    check_direction,
+):
+    from photocoach.agent_tools import ToolCall, ToolContext, build_default_tool_registry
+    from photocoach.coach import CoachRequest
+    from photocoach.coach_agent import SelectedRegionForegroundConflict
+
+    base_ev, before, mixed_raw, _render_fn = _r16_backlit_fixture()
+    workflow = {
+        "version": 1,
+        "decision": "recommend",
+        "objective": "Brighten the selected area.",
+        "findings": [
+            {
+                "region": check_region,
+                "observation": "Mixed dark foreground and bright sky.",
+                "interpretation": "Balance brightness carefully.",
+                "category": "technical",
+                "confidence": "high",
+            }
+        ],
+        "checks": [
+            {
+                "region": check_region,
+                "metric": check_metric,
+                "direction": check_direction,
+                "expectation": "Check brightness.",
+            }
+        ],
+        "uncertainty": "Reduced preview only.",
+    }
+    store = StateStore()
+    store.activate(Path(f"r16-{case_name}.ARW"), "d" * 64)
+    state = store.current
+    assert state is not None
+    req = CoachRequest(
+        request_id=f"r16-{case_name}",
+        photo_id=state.photo_id,
+        session_id=state.session_id,
+        state_version=state.revision,
+        before_state_version=state.revision,
+        pipeline_version="phase1-sdr-srgb-v15",
+        goal=goal,
+        question=question,
+        parameters=base_ev.to_dict(),
+        before_parameters=base_ev.to_dict(),
+        recent_operations=(),
+        current_preview=before,
+        before_preview=before,
+        source_size=(200, 200),
+        roi=(0.0, 0.0, 1.0, 1.0),
+    )
+    registry = build_default_tool_registry(include_trial=True)
+    ctx = ToolContext(
+        request=req,
+        cancel=threading.Event(),
+        render_trial=_render_fn,
+        max_trials=3,
+    )
+    t_res = registry.execute(
+        ToolCall("c1", "propose_and_preview_trial", {"workflow": workflow, "actions": mixed_raw}),
+        ctx,
+    )
+    assert t_res.ok is True
+    payload = t_res.payload
+    assert payload["can_apply"] is False
+    assert payload["status"] == "blocked"
+    m_delta = payload["metrics_delta"]
+    assert "selected_region_foreground_direction" in m_delta["failed_checks"]
+    assert m_delta["selected_region_foreground_conflict"]["box_delta"] > 0.0005
+    assert m_delta["selected_region_foreground_conflict"]["fg_delta"] < -0.0005
+    assert m_delta["requested_roi_direction"]["opposite"] is False
+    assert ctx.last_trial is not None
+    rep = ctx.last_trial[2]
+    assert isinstance(rep.foreground_conflict, SelectedRegionForegroundConflict)
+    assert rep.trial_preview is not None
+    assert sum(1 for en, _ in rep.notices if "dark foreground darkened" in en) == 1
+
+
+def test_explicit_brighten_roi_backlit_foreground_controls_and_no_duplicate_notice():
+    from photocoach.coach import CoachRequest
+    from photocoach.coach_actions import CoachAction
+    from photocoach.coach_agent import AgentPlan, Finding, VerificationCheck, evaluate_trial_candidate
+    from photocoach.composition import Composition
+
+    base_ev, before, mixed_raw, _render_fn = _r16_backlit_fixture()
+    mixed_acts = resolve_actions(mixed_raw, base_ev, (200, 200))
+    clean_acts = resolve_actions([{"operation": "set", "parameter": "exposure_ev", "value": 0.50}], base_ev, (200, 200))
+    crop_acts = (
+        CoachAction(
+            id="crop-change",
+            label="Crop",
+            parameter="composition",
+            new_value=Composition(crop=(0.1, 0.0, 1.0, 1.0)),
+            changes=(("composition", Composition(crop=(0.1, 0.0, 1.0, 1.0))),),
+        ),
+    )
+    plan_grid = AgentPlan(
+        "recommend", "Brighten ROI.",
+        (Finding("center", "Mixed.", "Lift.", "technical", "high"),),
+        (VerificationCheck("center", "mean_luminance", "increase", "Lift center."),),
+        "Unit test.",
+    )
+    plan_vis = AgentPlan(
+        "recommend", "Brighten ROI.",
+        (Finding("center", "Mixed.", "Lift.", "technical", "high"),),
+        (VerificationCheck("center", "visual", "visual", "Inspect visually."),),
+        "Unit test.",
+    )
+
+    def _req(question: str, roi: tuple[float, float, float, float] | None = (0.0, 0.0, 1.0, 1.0)):
+        return CoachRequest(
+            request_id="r16-ctrl",
+            photo_id="p",
+            session_id="s",
+            state_version=0,
+            before_state_version=0,
+            pipeline_version="phase1-sdr-srgb-v15",
+            goal="",
+            question=question,
+            parameters=base_ev.to_dict(),
+            before_parameters=base_ev.to_dict(),
+            recent_operations=(),
+            current_preview=before,
+            before_preview=before,
+            source_size=(200, 200),
+            roi=roi,
+        )
+
+    # Matching grid check + explicit brighten emits exactly ONE foreground conflict & notice.
+    g_rep, g_delta = evaluate_trial_candidate(_req("Brighten the selected region."), plan_grid, mixed_acts, _render_fn)
+    assert g_rep.can_apply is False
+    assert g_delta["failed_checks"] == ["selected_region_foreground_direction"]
+    assert sum(1 for en, _ in g_rep.notices if "dark foreground darkened" in en) == 1
+
+    # Grid increase + explicit darken preserves pre-existing foreground diagnostic alongside requested direction.
+    d_rep, d_delta = evaluate_trial_candidate(_req("Darken the selected region."), plan_grid, mixed_acts, _render_fn)
+    assert d_rep.can_apply is False
+    assert d_rep.foreground_conflict is not None
+    assert d_delta["failed_checks"] == [
+        "selected_region_foreground_direction",
+        "selected_region_requested_direction",
+    ]
+    assert sum(1 for en, _ in d_rep.notices if "dark foreground darkened" in en) == 1
+
+    # Positive/override/non-explicit/no-ROI/unaligned controls remain clean.
+    for label, req, plan, acts in (
+        ("uniform_brighten", _req("Brighten the selected region."), plan_vis, clean_acts),
+        ("silhouette_override", _req("Brighten the selected region. Keep the silhouette."), plan_vis, mixed_acts),
+        ("non_explicit_visual", _req("Lift the subject."), plan_vis, mixed_acts),
+        ("no_roi", _req("Brighten the selected region.", roi=None), plan_vis, mixed_acts),
+        ("crop_unaligned", _req("Brighten the selected region."), plan_vis, crop_acts),
+    ):
+        c_rep, _ = evaluate_trial_candidate(req, plan, acts, _render_fn)
+        assert c_rep.can_apply is True and c_rep.foreground_conflict is None, label
+
+
+def _r17_color_mixer_fixture():
+    import numpy as np
+    from photocoach.adjustments import render_photo
+    from photocoach.coach import build_request
+    from photocoach.imaging import quantize_srgb
+    from photocoach.state import EditValues, StateStore
+
+    yy = np.linspace(0.0, 1.0, 64, dtype=np.float32)[:, None]
+    xx = np.linspace(0.0, 1.0, 96, dtype=np.float32)[None, :]
+    lin = np.empty((64, 96, 3), dtype=np.float32)
+    sky = yy < 0.55
+    lin[..., 0] = np.where(sky, 0.08 + 0.06 * yy, 0.16 + 0.06 * (1.0 - xx))
+    lin[..., 1] = np.where(sky, 0.19 + 0.10 * yy, 0.16 + 0.06 * (1.0 - xx))
+    lin[..., 2] = np.where(sky, 0.42 + 0.18 * (1.0 - yy), 0.16 + 0.06 * (1.0 - xx))
+
+    base = EditValues(base_rendering="natural_v1")
+
+    def render_u8(ev: EditValues) -> np.ndarray:
+        return quantize_srgb(render_photo(lin, ev, workers=1))
+
+    before = render_u8(base)
+    store = StateStore()
+    store.activate("C:/synthetic/r17_sky.arw", "a" * 64, base_rendering="natural_v1")
+    st = store.current
+    assert st is not None
+    req = build_request(st, st, (), before, before, "Balance sky color and exposure.")
+    return base, st, req, render_u8
+
+
+@pytest.mark.parametrize(
+    "axis,first_val,second_val",
+    [
+        ("saturation", 30, 32),
+        ("lightness", -20, -22),
+    ],
+)
+def test_color_mixer_sat_lightness_distance_scale_and_trial_near_duplicate(axis, first_val, second_val):
+    import math
+    from photocoach.agent_tools import ToolCall, ToolContext, build_default_tool_registry
+    from photocoach.coach_agent import NEAR_DUPLICATE_DISTANCE, candidate_edit_distance
+
+    _base, st, req, render_u8 = _r17_color_mixer_fixture()
+    registry = build_default_tool_registry(include_trial=True)
+    ctx = ToolContext(request=req, state=st, render_trial=render_u8, max_trials=6)
+    wf = {
+        "version": 1,
+        "decision": "recommend",
+        "objective": f"Tune blue {axis}",
+        "findings": [
+            {
+                "region": "whole",
+                "observation": "Blue sky can be refined slightly.",
+                "interpretation": "Compare subtle Color Mixer variants.",
+                "category": "technical",
+                "confidence": "high",
+            }
+        ],
+        "checks": [
+            {
+                "region": "whole",
+                "metric": "visual",
+                "direction": "visual",
+                "expectation": "Inspect sky tone visually.",
+            }
+        ],
+        "uncertainty": "Reduced SDR preview only.",
+    }
+    param = f"color_mixer.blue.{axis}"
+    r1 = registry.execute(
+        ToolCall("t1", "propose_and_preview_trial", {"actions": [{"operation": "set", "parameter": param, "value": first_val}], "workflow": wf}),
+        ctx,
+    )
+    r2 = registry.execute(
+        ToolCall("t2", "propose_and_preview_trial", {"actions": [{"operation": "set", "parameter": param, "value": second_val}], "workflow": wf}),
+        ctx,
+    )
+    assert r1.ok and r2.ok
+    c1, c2 = ctx.trial_ledger.candidates
+    expected_dist = round(math.sqrt(((abs(second_val - first_val) / 50.0) ** 2) / 8.0), 4)
+    dist = candidate_edit_distance(c1, c2)
+    assert dist == expected_dist
+    assert 0.0 < dist < NEAR_DUPLICATE_DISTANCE
+    assert r2.payload["comparison"]["near_duplicate_of"] == 1
+    assert r2.payload["reflexion"]["near_duplicate_of"] == 1
+    # Tied clean candidates rank the newer trial (#2) first, so #1 is marked near-duplicate of #2.
+    summary_by_idx = {row["trial_index"]: row for row in ctx.trial_ledger.to_summary_list()}
+    assert summary_by_idx[1]["near_duplicate_of"] == 2
+    assert "near_duplicate_of" not in summary_by_idx[2]
+
+
+def test_color_mixer_diversity_ranking_eviction_and_controls():
+    import math
+    from photocoach.coach_actions import resolve_actions
+    from photocoach.coach_agent import (
+        AgentPlan,
+        AgentReport,
+        CheckResult,
+        Finding,
+        NEAR_DUPLICATE_DISTANCE,
+        TrialCandidate,
+        TrialLedger,
+        TrialScore,
+        VerificationCheck,
+        candidate_edit_distance,
+        rank_diverse_candidates,
+    )
+
+    base, _st, _req, _render_u8 = _r17_color_mixer_fixture()
+    plan = AgentPlan(
+        "recommend",
+        "Explore options",
+        (Finding("whole", "Sky adjustment.", "Explore diversity.", "technical", "high"),),
+        (VerificationCheck("whole", "visual", "visual", "Inspect visually."),),
+        "Unit test.",
+    )
+    vis = CheckResult(plan.checks[0], None, None, "visual")
+
+    def _cand(idx: int, items: list[dict], total: float) -> TrialCandidate:
+        acts = resolve_actions(items, base, (96, 64))
+        rep = AgentReport("review", True, checks=(vis,))
+        sc = TrialScore(total, 80.0, 0.0, 0.0, total - 80.0, 1, 1, 0, 0)
+        return TrialCandidate(idx, acts, plan, rep, {}, sc, action_label=f"T{idx}", rendered=True)
+
+    c_sat30 = _cand(1, [{"operation": "set", "parameter": "color_mixer.blue.saturation", "value": 30}], 90.0)
+    c_sat32 = _cand(2, [{"operation": "set", "parameter": "color_mixer.blue.saturation", "value": 32}], 89.5)
+    c_exp = _cand(3, [{"operation": "set", "parameter": "exposure_ev", "value": 0.35}], 84.0)
+
+    ranked = rank_diverse_candidates((c_sat30, c_sat32, c_exp))
+    assert [c.trial_index for c in ranked] == [1, 3, 2]
+
+    ledger = TrialLedger()
+    ledger.record(c_sat30)
+    ledger.record(c_exp)
+    for i in range(10, 17):
+        s_val = 30.0 + 0.5 * (i - 9)
+        ledger.record(_cand(i, [{"operation": "set", "parameter": "color_mixer.blue.saturation", "value": s_val}], 89.5 - 0.1 * (i - 9)))
+    kept = {c.trial_index for c in ledger.candidates}
+    assert 1 in kept and 3 in kept and 16 in kept and len(ledger) == 8
+
+    # Large ColorMixer deltas remain distinct and unclamped; other controls keep exact distances.
+    c_sat100 = _cand(4, [{"operation": "set", "parameter": "color_mixer.blue.saturation", "value": 100}], 85.0)
+    c_lit100 = _cand(5, [{"operation": "set", "parameter": "color_mixer.blue.lightness", "value": 100}], 85.0)
+    d_sat70 = candidate_edit_distance(c_sat30, c_sat100)
+    d_cross = candidate_edit_distance(c_sat30, c_lit100)
+    assert d_sat70 == round(math.sqrt(((70.0 / 50.0) ** 2) / 8.0), 4)
+    assert d_cross == round(math.sqrt(((30.0 / 50.0) ** 2 + (100.0 / 50.0) ** 2) / 8.0), 4)
+    assert d_sat70 >= NEAR_DUPLICATE_DISTANCE and d_cross >= NEAR_DUPLICATE_DISTANCE
+
+    c_hue10 = _cand(6, [{"operation": "set", "parameter": "color_mixer.blue.hue", "value": 10}], 85.0)
+    c_hue12 = _cand(7, [{"operation": "set", "parameter": "color_mixer.blue.hue", "value": 12}], 85.0)
+    assert candidate_edit_distance(c_hue10, c_hue12) == round(math.sqrt(((2.0 / 30.0) ** 2) / 8.0), 4)
+
+    c_cg1 = _cand(8, [{"operation": "set", "parameter": "color_grading.midtones.saturation", "value": 0.10}], 85.0)
+    c_cg2 = _cand(9, [{"operation": "set", "parameter": "color_grading.midtones.saturation", "value": 0.12}], 85.0)
+    assert candidate_edit_distance(c_cg1, c_cg2) == 0.04
+
+    c_e1 = _cand(10, [{"operation": "set", "parameter": "exposure_ev", "value": 0.30}], 85.0)
+    c_e2 = _cand(11, [{"operation": "set", "parameter": "exposure_ev", "value": 0.32}], 85.0)
+    assert candidate_edit_distance(c_e1, c_e2) == 0.01
+
+    # Single-band 11-point vs 12-point delta straddles NEAR_DUPLICATE_DISTANCE (0.08).
+    c_s41 = _cand(12, [{"operation": "set", "parameter": "color_mixer.blue.saturation", "value": 41}], 85.0)
+    c_s42 = _cand(13, [{"operation": "set", "parameter": "color_mixer.blue.saturation", "value": 42}], 85.0)
+    d_11 = candidate_edit_distance(c_sat30, c_s41)
+    d_12 = candidate_edit_distance(c_sat30, c_s42)
+    assert d_11 == round(math.sqrt(((11.0 / 50.0) ** 2) / 8.0), 4)
+    assert d_12 == round(math.sqrt(((12.0 / 50.0) ** 2) / 8.0), 4)
+    assert d_11 < NEAR_DUPLICATE_DISTANCE <= d_12

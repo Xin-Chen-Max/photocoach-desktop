@@ -206,8 +206,6 @@ def test_history_rebuilds_for_language_photo_and_replaced_store(window):
 
 def test_project_save_serializes_off_gui_and_tracks_only_captured_snapshots(window, tmp_path, monkeypatch):
     import threading
-    import time
-    from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QFileDialog
     from photocoach.project import read_project
     from photocoach.safe_io import sha256_file
@@ -236,9 +234,10 @@ def test_project_save_serializes_off_gui_and_tracks_only_captured_snapshots(wind
     assert window._exporting and not window.save_project_button.isEnabled()
     # A late snapshot changes the document without changing the edit revision.
     store.save_snapshot("Later")
-    deadline = time.monotonic() + 5
-    while window._exporting and time.monotonic() < deadline:
-        QTest.qWait(10)
+    # QTest.qWait can hold the GIL needed by the Python save worker.
+    # Wait for the worker, then deliver its queued completion on the GUI thread.
+    assert window.pool.waitForDone(5000), "Project save worker did not finish"
+    QApplication.processEvents()
     assert not window._exporting and window.save_project_button.isEnabled()
     assert window._project_path == dest and store.dirty and window.unsaved_label.isVisible()
     assert threads and gui not in threads

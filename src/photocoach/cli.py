@@ -87,8 +87,8 @@ def _orientation_check(metadata: dict[str, Any]) -> dict[str, Any]:
     visible = list(metadata["visible_size"])
     actual = list(metadata["output_size"])
     flip = int(metadata["orientation_flip"])
-    expected = visible[::-1] if flip in (5, 6) else visible
-    known = flip in (0, 3, 5, 6)
+    known = flip in (0, 1, 2, 3, 4, 5, 6, 7)
+    expected = visible[::-1] if (known and (flip & 4)) else visible
     return {
         "raw_flip": flip,
         "visible_size_width_height": visible,

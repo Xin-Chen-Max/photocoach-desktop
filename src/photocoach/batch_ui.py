@@ -346,6 +346,7 @@ class BatchRetouchDialog(QDialog):
         style_memory_snippet: str = "",
         style_profile: dict[str, Any] | None = None,
         scene_style_snapshot: dict[str, Any] | None = None,
+        style_snapshot_provider: Callable[[], dict[str, Any] | None] | None = None,
         initial_export_options: ExportOptions = ExportOptions(),
         initial_export_format: str = "jpeg",
         agent_preferences: dict[str, object] | None = None,
@@ -364,6 +365,7 @@ class BatchRetouchDialog(QDialog):
         self._style_memory_snippet = style_memory_snippet
         self._style_profile = style_profile
         self._scene_style_snapshot = dict(scene_style_snapshot) if isinstance(scene_style_snapshot, dict) else None
+        self._style_snapshot_provider = style_snapshot_provider
         self._agent_preferences = dict(agent_preferences or {})
 
         self._items: list[BatchItemInput] = []
@@ -1766,6 +1768,11 @@ class BatchRetouchDialog(QDialog):
             return False
         try:
             adapter, api_cfg = self._adapter_factory()
+            # Start and Retry share this boundary. A live opt-out must also suppress static fallbacks.
+            if self._style_snapshot_provider is not None:
+                snippet, profile, snapshot = "", None, self._style_snapshot_provider()
+            else:
+                snippet, profile, snapshot = self._style_memory_snippet, self._style_profile, self._scene_style_snapshot
         except Exception as exc:
             QMessageBox.warning(self, self.windowTitle(), str(exc))
             return False
@@ -1785,9 +1792,9 @@ class BatchRetouchDialog(QDialog):
             config,
             adapter,
             playbook=self._playbook,
-            style_memory_snippet=self._style_memory_snippet,
-            style_profile=self._style_profile,
-            scene_style_snapshot=self._scene_style_snapshot,
+            style_memory_snippet=snippet,
+            style_profile=profile,
+            scene_style_snapshot=snapshot,
             user_presets=self._user_presets,
             prepare_runtime=prep_fn,
             inference_lock=lock_obj,

@@ -23,7 +23,8 @@ from .coach_agent import (PLAN_SCHEMA, REGIONS, AgentPlan,
                           measure_local_mask_stack,
                           parse_plan, score_trial_candidate)
 from .color_mixer import COLOR_KEYS
-from .gradients import BrushMask, LinearGradient, RadialGradient
+from .composition import Composition, output_size
+from .gradients import BrushMask, LinearGradient, RadialGradient, source_point
 from .imaging import RawOptions
 from .presets import (
     MAX_PRESETS,
@@ -102,6 +103,7 @@ class ToolContext:
     trial_ledger: TrialLedger = field(default_factory=TrialLedger)
     best_trial: tuple[tuple[Any, ...], AgentPlan, AgentReport] | None = None
     last_trial: tuple[tuple[Any, ...], AgentPlan, AgentReport] | None = None
+    include_before: bool = field(default=True, kw_only=True)
 
 
 class _ToolArgumentError(ValueError):
@@ -769,15 +771,16 @@ def _handle_inspect_region_diagnostics(args: dict[str, Any], ctx: ToolContext) -
     assert roi is not None
     before_ev = EditValues.from_dict(ctx.request.before_parameters)
     curr_ev = EditValues.from_dict(ctx.request.parameters)
+    include_before = bool(ctx.include_before)
     diag = analyze_region_diagnostics(
         ctx.request.current_preview,
         roi,
-        before_pixels=ctx.request.before_preview,
+        before_pixels=ctx.request.before_preview if include_before else None,
         geometry_aligned=_aligned(before_ev, curr_ev),
         color_grading=curr_ev.color_grading,
-        before_color_grading=before_ev.color_grading,
+        before_color_grading=before_ev.color_grading if include_before else None,
         raw_options=curr_ev.raw_options,
-        before_raw_options=before_ev.raw_options,
+        before_raw_options=before_ev.raw_options if include_before else None,
         local_gradients=curr_ev.local_gradients,
         composition=curr_ev.composition,
         distortion=curr_ev.lens_corrections.distortion,
@@ -854,13 +857,56 @@ def _render_som_lighting_overlay(preview: np.ndarray, anchors: dict[str, Any]) -
     return out
 
 
-def _draw_mask_outline(draw: ImageDraw.ImageDraw, mask: Any, x_off: int, y_off: int, pw: int, ph: int) -> None:
+def _draw_mask_outline(
+    draw: ImageDraw.ImageDraw,
+    mask: Any,
+    x_off: int,
+    y_off: int,
+    pw: int,
+    ph: int,
+    *,
+    source_size: tuple[int, int] | None = None,
+    composition: Composition | None = None,
+    distortion: float = 0.0,
+) -> None:
     color = (255, 200, 95) if mask.inverted else (80, 225, 255)
+    dist = float(distortion or 0.0)
+    use_composed = (
+        composition is not None
+        and source_size is not None
+        and len(source_size) == 2
+        and min(source_size) > 0
+        and (
+            getattr(composition, "angle", 0.0) != 0.0
+            or getattr(composition, "crop", (0.0, 0.0, 1.0, 1.0)) != (0.0, 0.0, 1.0, 1.0)
+            or dist != 0.0
+        )
+    )
+    if use_composed:
+        src_w, src_h = source_size
+        out_w, out_h = output_size(source_size, composition)
+        sx_scale = pw / max(1.0, float(out_w))
+        sy_scale = ph / max(1.0, float(out_h))
+
+        def _project_src(sx: float, sy: float) -> tuple[float, float] | None:
+            mapped = source_point(
+                (sx, sy), source_size, composition, inverse=True, distortion=dist
+            )
+            if mapped is None:
+                return None
+            return (x_off + mapped[0] * sx_scale, y_off + mapped[1] * sy_scale)
+
     if isinstance(mask, RadialGradient):
-        cx = (mask.start[0] + mask.end[0]) * pw / 2.0
-        cy = (mask.start[1] + mask.end[1]) * ph / 2.0
-        rx = max(2.0, abs(mask.end[0] - mask.start[0]) * pw / 2.0)
-        ry = max(2.0, abs(mask.end[1] - mask.start[1]) * ph / 2.0)
+        if use_composed:
+            cx = (mask.start[0] + mask.end[0]) * src_w / 2.0
+            cy = (mask.start[1] + mask.end[1]) * src_h / 2.0
+            rx = max(1e-3, abs(mask.end[0] - mask.start[0]) * src_w / 2.0)
+            ry = max(1e-3, abs(mask.end[1] - mask.start[1]) * src_h / 2.0)
+        else:
+            cx = (mask.start[0] + mask.end[0]) * pw / 2.0
+            cy = (mask.start[1] + mask.end[1]) * ph / 2.0
+            rx = max(2.0, abs(mask.end[0] - mask.start[0]) * pw / 2.0)
+            ry = max(2.0, abs(mask.end[1] - mask.start[1]) * ph / 2.0)
         rad = math.radians(mask.angle)
         ca, sa = math.cos(rad), math.sin(rad)
         pts = []
@@ -869,11 +915,13 @@ def _draw_mask_outline(draw: ImageDraw.ImageDraw, mask: Any, x_off: int, y_off: 
             th = (2.0 * math.pi * k) / steps
             lx = rx * math.cos(th)
             ly = ry * math.sin(th)
-            px = x_off + cx + ca * lx + sa * ly
-            py = y_off + cy - sa * lx + ca * ly
-            pts.append((px, py))
+            # Inverse of gradients.gradient_weight's (ca*dx + sa*dy, -sa*dx + ca*dy).
+            ex = cx + ca * lx - sa * ly
+            ey = cy + sa * lx + ca * ly
+            pts.append(_project_src(ex, ey) if use_composed else (x_off + ex, y_off + ey))
         for k in range(0, steps, 2):
-            draw.line([pts[k], pts[k + 1]], fill=color, width=2)
+            if pts[k] is not None and pts[k + 1] is not None:
+                draw.line([pts[k], pts[k + 1]], fill=color, width=2)
     elif isinstance(mask, BrushMask):
         for stroke in mask.strokes:
             if stroke.erase or not stroke.points:
@@ -884,6 +932,14 @@ def _draw_mask_outline(draw: ImageDraw.ImageDraw, mask: Any, x_off: int, y_off: 
                 draw.ellipse([px - 3, py - 3, px + 3, py + 3], outline=color, width=2)
             else:
                 draw.line(pts, fill=color, width=2)
+    elif use_composed:
+        ax, ay = mask.start[0] * src_w, mask.start[1] * src_h
+        bx, by = mask.end[0] * src_w, mask.end[1] * src_h
+        segs = 32 if dist != 0.0 else 1
+        pts = [_project_src(ax + (bx - ax) * (k / segs), ay + (by - ay) * (k / segs)) for k in range(segs + 1)]
+        for k in range(segs):
+            if pts[k] is not None and pts[k + 1] is not None:
+                draw.line([pts[k], pts[k + 1]], fill=color, width=2)
     else:
         p0 = (x_off + mask.start[0] * pw, y_off + mask.start[1] * ph)
         p1 = (x_off + mask.end[0] * pw, y_off + mask.end[1] * ph)
@@ -894,6 +950,10 @@ def _render_single_trial_preview(
     trial: np.ndarray,
     new_masks: tuple[Any, ...],
     trial_index: int = 1,
+    *,
+    source_size: tuple[int, int] | None = None,
+    composition: Composition | None = None,
+    distortion: float = 0.0,
 ) -> np.ndarray:
     """Create a full <=768px TRIAL preview with optional mask outlines so models see fine tone/color clearly."""
     h, w = trial.shape[:2]
@@ -910,7 +970,17 @@ def _render_single_trial_preview(
     draw.text((5, 3), tag, fill=(140, 220, 255))
     for mask in new_masks:
         if isinstance(mask, LinearGradient):
-            _draw_mask_outline(draw, mask, 0, 0, pw, ph)
+            _draw_mask_outline(
+                draw,
+                mask,
+                0,
+                0,
+                pw,
+                ph,
+                source_size=source_size,
+                composition=composition,
+                distortion=distortion,
+            )
 
     out = np.asarray(t_img, dtype=np.uint8)
     out.setflags(write=False)
@@ -1638,7 +1708,14 @@ def _handle_propose_trial(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
                         break
             if isinstance(candidate, tuple):
                 new_masks = tuple(g for g in candidate if getattr(g, "id", None) not in old_ids)
-        trial_img = _render_single_trial_preview(report.trial_preview, new_masks, ctx.trial_count)
+        trial_img = _render_single_trial_preview(
+            report.trial_preview,
+            new_masks,
+            ctx.trial_count,
+            source_size=ctx.request.source_size,
+            composition=candidate_ev.composition if candidate_ev is not None else baseline.composition,
+            distortion=candidate_ev.lens_corrections.distortion if candidate_ev is not None else baseline.lens_corrections.distortion,
+        )
         images = (ToolImage(
             f"Rendered trial #{ctx.trial_count} preview (full 768px — compare with initial Before preview; not applied)",
             trial_img,

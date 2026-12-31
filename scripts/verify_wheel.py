@@ -46,6 +46,10 @@ def main():
         actual = {n for n in names if n.startswith("photocoach/assets/") and not n.endswith("/")}
         assert actual == expected, actual ^ expected
         assert archive.read("photocoach/assets/denali.jpg") == (root / "src/photocoach/assets/denali.jpg").read_bytes()
+        assert archive.read("photocoach/imaging.py") == (root / "src/photocoach/imaging.py").read_bytes()
+        assert archive.read("photocoach/app.py") == (root / "src/photocoach/app.py").read_bytes()
+        assert archive.read("photocoach/batch_ui.py") == (root / "src/photocoach/batch_ui.py").read_bytes()
+        assert archive.read("photocoach/batch_retouch.py") == (root / "src/photocoach/batch_retouch.py").read_bytes()
         assert not any(n.lower().endswith(("source.png", "recent_projects.json", ".arw", ".nef", ".photocoach"))
                        for n in names)
         expected_modules = {p.relative_to(root/"src").as_posix() for p in (root/"src/photocoach").rglob("*.py")}
@@ -74,6 +78,7 @@ from photocoach.lens import LensCorrections, apply_chromatic_aberration, apply_v
 from photocoach.detail import CAMERA_RAW_DETAIL, DETAIL_HALO_PX, DetailControls, _detail_patch, apply_detail
 from photocoach.gradients import MASK_EDGE_HALO_PX, RadialGradient, RenderGeometry, OverlaySpec, clipping_overlay_rgba, local_mask_fields, overlay_pixels
 from photocoach.histogram import channel_clipping_stats, highlight_indicator_color, histogram_from_pixels, shadow_indicator_color
+from photocoach.white_balance import _bayer_sample_grid
 from photocoach.preview import DetailRequest, render_region, DISPLAY_CACHE_BYTES
 from photocoach.preview_view import MAX_COMBINED_DISPLAY_BYTES
 from photocoach.detail_cache import DetailGeometryCache
@@ -436,7 +441,14 @@ _r30_px = _r30_np.full((64, 80, 3), 140, dtype=_r30_np.uint8)
 _r30_diag = analyze_region_diagnostics(_r30_px, _r30_roi)
 assert "luminance_perceptual" in _r30_diag and "mask_anchors" in _r30_diag
 _r30_tool = _r30_reg().execute(_R30ToolCall("w", "inspect_region_diagnostics", {"box": list(_r30_roi), "include_overlay": True}), _R30ToolContext(state=_r30_st, request=_r30_build_req(_r30_st, _r30_st, [], _r30_px, _r30_px, question="Check region", roi=_r30_roi)))
-assert _r30_tool.ok and len(_r30_tool.images) == 1
+assert _r30_tool.ok and len(_r30_tool.images) == 1 and "before_delta" in _r30_tool.payload
+_r30_curr_only = _r30_reg().execute(_R30ToolCall("w-curr", "inspect_region_diagnostics", {"box": list(_r30_roi), "include_overlay": True}), _R30ToolContext(state=_r30_st, request=_r30_build_req(_r30_st, _r30_st, [], _r30_np.full((64, 80, 3), 40, dtype=_r30_np.uint8), _r30_px, question="Check region", roi=_r30_roi), include_before=False))
+assert _r30_curr_only.ok and len(_r30_curr_only.images) == 1 and "before_delta" not in _r30_curr_only.payload
+assert "shift_ab" not in _r30_curr_only.payload["color_balance"]["zones"]["midtones"]
+assert "before_mean_a" not in _r30_curr_only.payload["color_balance"]["zones"]["midtones"]
+import threading as _r30_threading
+_r30_pos_ctx = _R30ToolContext(_r30_build_req(_r30_st, _r30_st, [], _r30_px, _r30_px), _r30_st, None, None, None, None, _r30_threading.Event(), 3, True, False, [("center", _r30_px[:8, :8])])
+assert _r30_pos_ctx.inspected_100pct is True and _r30_pos_ctx.inspected_corner_100pct is False and len(_r30_pos_ctx.inspected_crops) == 1 and _r30_pos_ctx.include_before is True
 _trial_registry = _r30_reg()
 _trial_context = _R30ToolContext(state=_r30_st, request=_r30_build_req(_r30_st, _r30_st, [], _r30_px, _r30_px))
 _bad_trial = _trial_registry.execute(_R30ToolCall("w-invalid", "propose_and_preview_trial", {
@@ -502,11 +514,20 @@ with TemporaryDirectory(dir=sys.argv[2]) as _project_dir:
     _project_store.set_exposure(.4)
     _project_file = write_project(Path(_project_dir) / "snow.photocoach", _captured)
     _payload = _project_file.read_bytes()
+    assert json.loads(_payload)["source"]["path"] == _source.name
     assert _payload == json.dumps(json.loads(_payload), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     _reopened = read_project(_project_file)
+    assert _reopened.current.source_path == _source.resolve()
     assert tuple(_reopened.undo_stack) == _captured.undo
     assert tuple(_reopened.redo_stack) == _captured.redo
     assert _reopened.current.values == _captured.state.values
+    _source.write_bytes(b"replacement synthetic input")
+    try:
+        PreviewEngine().camera_preview(_reopened.current)
+    except RuntimeError as _error:
+        assert "Reopen the photo" in str(_error)
+    else:
+        raise AssertionError("Camera comparison accepted a different RAW")
 assert hasattr(w.local_gradients, "luma_min") and hasattr(w.local_gradients, "edge_aware")
 assert MAX_SNAPSHOTS == 24 and MAX_SPOTS == 64 and MAX_PRESETS == 64
 assert hasattr(w, "snapshots_panel") and w.snapshots_panel.count_label.text() == "0 / 24"
@@ -586,6 +607,10 @@ assert _smoke_out_sharpen(spot_probe, "screen", scratch=smoke_sc, workers=2).sha
 assert MAX_COMBINED_DISPLAY_BYTES == DISPLAY_CACHE_BYTES and DecodedCache().eviction_count == 0
 assert w.preview.retained_display_bytes <= MAX_COMBINED_DISPLAY_BYTES
 assert histogram_from_pixels(np.full((4, 4, 3), 128, dtype=np.uint8))["samples"] == 16
+# The global RAW estimate must sample all four Bayer sites at about 1/16 density.
+_cfa = np.tile([[0, 1], [3, 2]], (8, 12))
+_sampled_cfa = _cfa[_bayer_sample_grid(*_cfa.shape)]
+assert np.bincount(_sampled_cfa.ravel()).tolist() == [6, 6, 6, 6]
 _r32_px = np.array([[[255, 140, 40], [0, 0, 0]]], dtype=np.uint8)
 _r32_hist = histogram_from_pixels(_r32_px)
 assert _r32_hist["channel_white_percent"]["r"] == 50.0 and _r32_hist["all_white_percent"] == 0.0
@@ -1359,8 +1384,15 @@ from photocoach.coach_agent import (
     candidate_edit_distance as _p6_dist,
     candidate_rank_key as _p6_rank,
     rank_diverse_candidates as _p6_diverse,
+    requested_selected_region_direction as _req_roi_dir,
 )
 assert "selected_region_direction" in _P5_BLOCKS
+assert "selected_region_requested_direction" in _P5_BLOCKS
+assert _req_roi_dir("", "Brighten the selected region.") == "increase"
+assert _req_roi_dir("压暗选区。", "") == "decrease"
+assert _req_roi_dir("If needed, brighten the selected region.", "") is None
+assert _req_roi_dir("Brighten the selected region.", "Darken the selected region.") is None
+assert _req_roi_dir("不要提亮选区。", "") is None
 _p5_scene = _r38_np.full((120, 180, 3), 160, dtype=_r38_np.uint8)
 _p5_scene[40:90, 70:110] = 35
 _p5_roi = (0.1, 0.2, 0.35, 0.7)

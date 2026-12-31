@@ -8,13 +8,13 @@ White balance starts from camera metadata when valid. Warmth, Tint and relative 
 
 Use Light, Color, Curve, Crop and straighten, Lens corrections, Detail and Local adjustments. Slider drags group into one undo step. Crop and masks follow source coordinates. Lens corrections are manual; no lens profile is inferred. A mask can adjust exposure, highlights, shadows and warmth. Up to four masks are supported.
 
-Baseline retains the current base rendering and geometry for comparison, with creative adjustments neutral. It is not the embedded camera JPEG. Reset edits keeps the selected base rendering. Save preserves the source reference, edits and undo/redo history; it does not embed RAW pixels. Opening an older project migrates it in memory without rewriting that file.
+Baseline retains the current base rendering and geometry for comparison, with creative adjustments neutral. It is not the embedded camera JPEG. Reset edits keeps the selected base rendering. Save preserves the source reference, edits and undo/redo history; it does not embed RAW pixels. Opening an older project migrates it in memory without rewriting that file. The integration candidate stores a relative source path for RAW files within the project folder; move the project and source together. Keep project files private because they contain editing history, goals and source references. If an expected RAW is replaced or altered, reopen the intended source before comparing or exporting.
 
 ## Preview quality
 
 **Adjusting** identifies a temporary visible-region update. **Refining** keeps the last image visible while formal processing runs. **Full detail** marks the settled rendering path.
 
-At 100%, source pixels map to physical display pixels. Inspect sharpening and NR there. Native filtering occurs before display reduction, including during detail gestures; Fit can update more slowly. The first native render may require one full-resolution decode. Camera/WB changes may require another. Source, state and viewport checks reject obsolete frames.
+At 100%, source pixels map to physical display pixels. Inspect sharpening and NR there. Native filtering occurs before display reduction, including during detail gestures; Fit can update more slowly. The first native render may require one full-resolution decode. Camera/WB changes may require another. Source, state and viewport checks reject obsolete frames. In the integration candidate, reduced editor and Coach detail previews also align sampling rows with whole-region reduction for non-divisible image heights; evaluate final details at 100%.
 
 ## Export
 
@@ -26,7 +26,7 @@ Open the right-side **Coach** dock and open **Choose coach**. Select a saved con
 
 Type a question or choose a starter question. Enter adds a line; Ctrl+Enter (`⌘Return` on macOS) or **Analyze photo** starts the manual flow. **More / Edit goal** reveals an optional goal. **Usage and diagnostics** contains budgets and troubleshooting.
 
-The cloud review shows the destination, model, matching preview images and editing context before sending. The original RAW, source path and source EXIF/GPS are not attached. Text entered into the goal or question is part of the displayed request. Provider retention rules and possible charges still apply. Session-only direct sending requires an explicit choice and is reset by connection changes or restart.
+The cloud review shows the destination, model, matching preview images and editing context before sending. The original RAW, source path and source EXIF/GPS are not attached. In the integration candidate, selecting current-only also omits before-anchored pixels and measurements from subsequent regional tool diagnostics; the current image and disclosed editing parameters may still be sent. Text entered into the goal or question is part of the displayed request. Provider retention rules and possible charges still apply. Session-only direct sending requires an explicit choice and is reset by connection changes or restart.
 
 Replies separate the answer, suggestion and checks, with evidence, reasoning, the multi-step tool execution trace timeline, and 1:1 crop inspection thumbnails expandable. When a trial candidate has been rendered through the visual reflexion loop, **Preview trial** opens a non-modal side-by-side comparison before you commit. Validated target values appear beside **Apply suggestion**. Long lists are available through **Reply options / View changes**. Applying submits the complete action list in one undo step and cannot repeat the same action. Advice remains reference-only after the photo, edit, question or coach changes. Cancel discards late replies and halts active agent turns, though it cannot retract a request already received by a provider.
 

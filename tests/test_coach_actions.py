@@ -675,6 +675,131 @@ def test_round35_adversarial_style_drift_edge_cases():
     assert candidate_style_drift("tighter_mask", base, anchor_lin, replace(anchor_lin, local_gradients=(noop_lf,)))["within_scope"] is False
 
 
+def test_subtler_stronger_curve_detail_lens_and_grading_magnitude_drift():
+    from photocoach.coach_actions import candidate_style_drift, format_refine_drift_notice
+    from photocoach.color_grading import ColorGrading, ColorWheel
+    from photocoach.color_mixer import ColorMixer
+    from photocoach.detail import DetailControls
+    from photocoach.lens import LensCorrections
+
+    base = EditValues(base_rendering="natural_v1")
+
+    # 1. rgb_curve: amplified, flipped, added overshooting knot, valid shrink/grow
+    anc_curve = replace(base, rgb_curve=((0.0, 0.0), (0.5, 0.60), (1.0, 1.0)))
+    dr_amp = candidate_style_drift("subtler", base, anc_curve, replace(base, rgb_curve=((0.0, 0.0), (0.5, 0.95), (1.0, 1.0))))
+    assert dr_amp["within_scope"] is False and dr_amp["out_of_scope"] == [] and dr_amp["magnitude_violations"] == ["rgb_curve"]
+    dr_flip = candidate_style_drift("subtler", base, anc_curve, replace(base, rgb_curve=((0.0, 0.0), (0.5, 0.10), (1.0, 1.0))))
+    assert dr_flip["within_scope"] is False and "rgb_curve" in dr_flip["magnitude_violations"]
+    dr_ok_sub = candidate_style_drift("subtler", base, anc_curve, replace(base, rgb_curve=((0.0, 0.0), (0.5, 0.54), (1.0, 1.0))))
+    assert dr_ok_sub["within_scope"] is True and dr_ok_sub["magnitude_violations"] == []
+    dr_ok_sub_knot = candidate_style_drift(
+        "subtler", base, anc_curve, replace(base, rgb_curve=((0.0, 0.0), (0.25, 0.27), (0.5, 0.55), (1.0, 1.0)))
+    )
+    assert dr_ok_sub_knot["within_scope"] is True
+    dr_bad_knot = candidate_style_drift(
+        "subtler", base, anc_curve, replace(base, rgb_curve=((0.0, 0.0), (0.25, 0.35), (0.5, 0.55), (1.0, 1.0)))
+    )
+    assert dr_bad_knot["within_scope"] is False and dr_bad_knot["magnitude_violations"] == ["rgb_curve"]
+    dr_str_shrunk = candidate_style_drift("stronger", base, anc_curve, replace(base, rgb_curve=((0.0, 0.0), (0.5, 0.52), (1.0, 1.0))))
+    assert dr_str_shrunk["within_scope"] is False and "rgb_curve" in dr_str_shrunk["magnitude_violations"]
+    dr_str_flip = candidate_style_drift("stronger", base, anc_curve, replace(base, rgb_curve=((0.0, 0.0), (0.5, 0.30), (1.0, 1.0))))
+    assert dr_str_flip["within_scope"] is False and "rgb_curve" in dr_str_flip["magnitude_violations"]
+    dr_str_ok = candidate_style_drift("stronger", base, anc_curve, replace(base, rgb_curve=((0.0, 0.0), (0.5, 0.72), (1.0, 1.0))))
+    assert dr_str_ok["within_scope"] is True
+
+    # Exact piecewise-linear S-curve zero-crossing strictly between knots (0.3, 0.7) -> x_zero = 0.5
+    anc_scurve = replace(base, rgb_curve=((0.0, 0.0), (0.3, 0.20), (0.7, 0.80), (1.0, 1.0)))
+    scurve_ok = replace(base, rgb_curve=((0.0, 0.0), (0.3, 0.25), (0.7, 0.75), (1.0, 1.0)))
+    assert candidate_style_drift("subtler", base, anc_scurve, scurve_ok)["within_scope"] is True
+    # Both knots shrink toward identity (-0.04 vs -0.10, +0.06 vs +0.10), yet crossing shifts from 0.5 -> 0.46
+    scurve_shift_sub = replace(base, rgb_curve=((0.0, 0.0), (0.3, 0.26), (0.7, 0.76), (1.0, 1.0)))
+    dr_shift_sub = candidate_style_drift("subtler", base, anc_scurve, scurve_shift_sub)
+    assert dr_shift_sub["within_scope"] is False and dr_shift_sub["magnitude_violations"] == ["rgb_curve"]
+    # Both knots grow (-0.15 vs -0.10, +0.12 vs +0.10), yet crossing shifts at x_zero = 0.5 (ref = -0.015)
+    scurve_shift_str = replace(base, rgb_curve=((0.0, 0.0), (0.3, 0.15), (0.7, 0.82), (1.0, 1.0)))
+    dr_shift_str = candidate_style_drift("stronger", base, anc_scurve, scurve_shift_str)
+    assert dr_shift_str["within_scope"] is False and dr_shift_str["magnitude_violations"] == ["rgb_curve"]
+
+    # 2. detail: all 4 numeric fields
+    anc_det = replace(base, detail=DetailControls(sharpening=40.0, masking=20.0, luminance_nr=20.0, chroma_nr=15.0))
+    det_amp = replace(base, detail=DetailControls(sharpening=100.0, masking=80.0, luminance_nr=80.0, chroma_nr=90.0))
+    dr_det_amp = candidate_style_drift("subtler", base, anc_det, det_amp)
+    assert dr_det_amp["within_scope"] is False and dr_det_amp["out_of_scope"] == []
+    assert dr_det_amp["magnitude_violations"] == [
+        "detail.sharpening", "detail.masking", "detail.luminance_nr", "detail.chroma_nr",
+    ]
+    det_sub_ok = replace(base, detail=DetailControls(sharpening=20.0, masking=10.0, luminance_nr=10.0, chroma_nr=8.0))
+    assert candidate_style_drift("subtler", base, anc_det, det_sub_ok)["within_scope"] is True
+    det_str_shrunk = replace(base, detail=DetailControls(sharpening=10.0, masking=5.0, luminance_nr=5.0, chroma_nr=5.0))
+    dr_det_str = candidate_style_drift("stronger", base, anc_det, det_str_shrunk)
+    assert dr_det_str["within_scope"] is False and len(dr_det_str["magnitude_violations"]) == 4
+    det_str_ok = replace(base, detail=DetailControls(sharpening=60.0, masking=30.0, luminance_nr=35.0, chroma_nr=25.0))
+    assert candidate_style_drift("stronger", base, anc_det, det_str_ok)["within_scope"] is True
+    base_det = replace(base, detail=DetailControls(masking=40.0))
+    anc_det_neg = replace(base, detail=DetailControls(masking=20.0))
+    assert candidate_style_drift("subtler", base_det, anc_det_neg, replace(base, detail=DetailControls(masking=50.0)))["within_scope"] is False
+
+    # 3. lens_corrections: all 4 numeric fields
+    anc_lens = replace(base, lens_corrections=LensCorrections(distortion=20.0, vignetting_ev=-0.6, ca_red=30.0, ca_blue=-20.0))
+    lens_amp = replace(base, lens_corrections=LensCorrections(distortion=80.0, vignetting_ev=-2.0, ca_red=100.0, ca_blue=-90.0))
+    dr_lens_amp = candidate_style_drift("subtler", base, anc_lens, lens_amp)
+    assert dr_lens_amp["within_scope"] is False and dr_lens_amp["out_of_scope"] == []
+    assert dr_lens_amp["magnitude_violations"] == [
+        "lens_corrections.distortion", "lens_corrections.vignetting_ev",
+        "lens_corrections.ca_red", "lens_corrections.ca_blue",
+    ]
+    lens_flip = replace(base, lens_corrections=LensCorrections(distortion=-10.0, vignetting_ev=0.4, ca_red=-15.0, ca_blue=15.0))
+    dr_lens_flip = candidate_style_drift("subtler", base, anc_lens, lens_flip)
+    assert dr_lens_flip["within_scope"] is False and len(dr_lens_flip["magnitude_violations"]) == 4
+    lens_sub_ok = replace(base, lens_corrections=LensCorrections(distortion=10.0, vignetting_ev=-0.3, ca_red=15.0, ca_blue=-10.0))
+    assert candidate_style_drift("subtler", base, anc_lens, lens_sub_ok)["within_scope"] is True
+    dr_lens_str = candidate_style_drift("stronger", base, anc_lens, lens_sub_ok)
+    assert dr_lens_str["within_scope"] is False and len(dr_lens_str["magnitude_violations"]) == 4
+    lens_str_ok = replace(base, lens_corrections=LensCorrections(distortion=35.0, vignetting_ev=-0.9, ca_red=45.0, ca_blue=-35.0))
+    assert candidate_style_drift("stronger", base, anc_lens, lens_str_ok)["within_scope"] is True
+
+    # 4. color_grading.{blend, balance}
+    anc_cg = replace(base, color_grading=ColorGrading(shadows=ColorWheel(210.0, 0.30, 0.0), blend=0.7, balance=0.3))
+    cg_amp = replace(base, color_grading=ColorGrading(shadows=ColorWheel(210.0, 0.15, 0.0), blend=1.0, balance=0.8))
+    dr_cg_amp = candidate_style_drift("subtler", base, anc_cg, cg_amp)
+    assert dr_cg_amp["within_scope"] is False
+    assert dr_cg_amp["magnitude_violations"] == ["color_grading.balance", "color_grading.blend"]
+    cg_ok = replace(base, color_grading=ColorGrading(shadows=ColorWheel(210.0, 0.15, 0.0), blend=0.6, balance=0.15))
+    assert candidate_style_drift("subtler", base, anc_cg, cg_ok)["within_scope"] is True
+    dr_cg_str = candidate_style_drift("stronger", base, anc_cg, cg_ok)
+    assert dr_cg_str["within_scope"] is False
+    assert {"color_grading.blend", "color_grading.balance"} <= set(dr_cg_str["magnitude_violations"])
+
+    # 5. Scope guard: uninvited roots appear ONLY in out_of_scope (no duplicate magnitude_violations)
+    anc_mix = replace(base, color_mixer=ColorMixer(bands=((0.2, 0.0, 0.0),) + ((0.0, 0.0, 0.0),) * 7))
+    uninv = replace(
+        base,
+        rgb_curve=anc_curve.rgb_curve,
+        detail=anc_det.detail,
+        lens_corrections=anc_lens.lens_corrections,
+        color_grading=ColorGrading(blend=0.8, balance=0.4),
+    )
+    dr_uninv = candidate_style_drift("subtler", base, anc_mix, uninv)
+    assert dr_uninv["within_scope"] is False
+    assert set(dr_uninv["out_of_scope"]) >= {"rgb_curve", "detail", "lens_corrections", "color_grading"}
+    assert dr_uninv["magnitude_violations"] == []
+
+    # 6. Token bounds & EN/ZH user-facing notice formatting (no raw snake_case tokens)
+    for dr, en_label, zh_label in (
+        (dr_amp, "RGB curve", "RGB 曲线"),
+        (dr_det_amp, "Detail", "细节"),
+        (dr_lens_amp, "Lens corrections", "镜头校正"),
+        (dr_cg_amp, "Color Grading", "三色调色"),
+    ):
+        assert len(dr["magnitude_violations"]) <= 32
+        assert all(len(t) <= 64 for t in dr["magnitude_violations"])
+        en_txt = format_refine_drift_notice(dr, zh=False)
+        zh_txt = format_refine_drift_notice(dr, zh=True)
+        assert en_label in en_txt and zh_label in zh_txt
+        for raw_tok in ("rgb_curve", "luminance_nr", "chroma_nr", "vignetting_ev", "lens_corrections", "color_grading"):
+            assert raw_tok not in en_txt and raw_tok not in zh_txt
+
+
 def test_order_independent_mask_staging_and_duplicate_control_errors():
     base_mask = LinearGradient(
         "m1", "Shadow Band", (0.1, 0.8), (0.9, 0.2),
@@ -1252,3 +1377,417 @@ def test_detect_action_conflicts_reversed_linear_chromatic_multipair_and_recipes
         local_gradients=(dormant_base.local_gradients[0], replace(dormant_base.local_gradients[1], enabled=True)),
     )
     assert len(detect_action_conflicts(None, dormant_base, enabled_cand)) == 1
+
+
+def _kc_apply(start: EditValues, specs: list[dict]) -> EditValues:
+    from photocoach.coach_actions import values_after_action
+    (act,) = resolve_actions(specs, start)
+    after = values_after_action(start, act)
+    assert after is not None
+    return after
+
+
+def _kc_rad(name: str = "Warm Anchor", **kw) -> dict:
+    base = {
+        "operation": "create_mask", "kind": "radial", "name": name,
+        "start": [0.10, 0.20], "end": [0.45, 0.80],
+        "exposure_ev": 0.0, "highlights": 0.0, "shadows": 0.0, "warmth": 0.8,
+        "inverted": False, "angle": 0.0, "feather": 0.25,
+        "luma_min": 0.0, "luma_max": 1.0, "luma_feather": 0.15, "edge_aware": False,
+    }
+    base.update(kw)
+    return base
+
+
+def test_keep_colors_rejects_lost_or_shifted_local_warmth_and_luma_gates():
+    from photocoach.adjustments import render_edit
+    from photocoach.coach_actions import candidate_style_drift
+    from photocoach.gradients import BrushMask, BrushStroke, LinearGradient, RadialGradient, RenderGeometry
+    from photocoach.imaging import quantize_srgb
+
+    base = EditValues(base_rendering="natural_v1")
+    ev = {"operation": "set", "parameter": "exposure_ev", "value": 0.1}
+    anchor = _kc_apply(base, [_kc_rad()])
+    control = _kc_apply(base, [_kc_rad("Retained Warm"), ev])
+    omitted = _kc_apply(base, [ev])
+
+    lin = np.full((200, 320, 3), 0.18, dtype=np.float32)
+    geom_c = RenderGeometry.full((320, 200), control.composition, (320, 200), control.lens_corrections.distortion)
+    geom_o = RenderGeometry.full((320, 200), omitted.composition, (320, 200), omitted.lens_corrections.distortion)
+    ctrl_px = quantize_srgb(render_edit(lin, control, geometry=geom_c))
+    omit_px = quantize_srgb(render_edit(lin, omitted, geometry=geom_o))
+    assert int(np.any(ctrl_px != omit_px, axis=2).sum()) > 5000
+    assert candidate_style_drift("keep_colors", base, anchor, control)["within_scope"] is True
+
+    # Spatial, warmth, guide, and kind changes on positive warm radial anchor
+    bad_specs = [
+        [ev],
+        [_kc_rad(start=[0.50, 0.20], end=[0.85, 0.80]), ev],
+        [_kc_rad(inverted=True), ev],
+        [_kc_rad(feather=0.75), ev],
+        [_kc_rad(angle=45.0), ev],
+        [_kc_rad(warmth=0.3), ev],
+        [_kc_rad(warmth=-0.8), ev],
+        [_kc_rad(luma_min=0.3), ev],
+        [_kc_rad(luma_max=0.7), ev],
+        [_kc_rad(edge_aware=True), ev],
+        [{**_kc_rad("Warm Linear", feather=0.0), "kind": "linear"}, ev],
+    ]
+    for specs in bad_specs:
+        dr = candidate_style_drift("keep_colors", base, anchor, _kc_apply(base, specs))
+        assert dr["within_scope"] is False and dr["out_of_scope"]
+
+    # Active luma_feather change rejected; negative warmth and added warmth rejected
+    anchor_lr = _kc_apply(base, [_kc_rad(luma_min=0.25, luma_max=0.85, luma_feather=0.15)])
+    bad_lf = _kc_apply(base, [_kc_rad(luma_min=0.25, luma_max=0.85, luma_feather=0.02), ev])
+    assert candidate_style_drift("keep_colors", base, anchor_lr, bad_lf)["within_scope"] is False
+    anchor_neg = _kc_apply(base, [_kc_rad("Cool Anchor", warmth=-0.8)])
+    neg_bad = (
+        [ev],
+        [_kc_rad("Cool Anchor", warmth=-0.8, inverted=True), ev],
+        [_kc_rad("Cool Anchor", warmth=-0.8, start=[0.5, 0.2], end=[0.85, 0.8]), ev],
+    )
+    for specs in neg_bad:
+        assert candidate_style_drift("keep_colors", base, anchor_neg, _kc_apply(base, specs))["within_scope"] is False
+    assert candidate_style_drift("keep_colors", base, base, _kc_apply(base, [_kc_rad(warmth=0.5), ev]))["within_scope"] is False
+    assert candidate_style_drift("keep_colors", base, base, _kc_apply(base, [_kc_rad(warmth=-0.5), ev]))["within_scope"] is False
+
+    # Disabled toggle, matched disabled stored-warmth edit, retarget, duplicate drop, brush & linear
+    warm_ex = RadialGradient("w_ex", "Existing Warm", (0.10, 0.20), (0.45, 0.80), enabled=True, warmth=0.8, feather=0.25)
+    base_ex = replace(base, local_gradients=(warm_ex,))
+    anchor_ex = replace(base_ex, exposure_ev=0.05)
+    dis_off = replace(base_ex, exposure_ev=0.15, local_gradients=(replace(warm_ex, enabled=False),))
+    assert candidate_style_drift("keep_colors", base_ex, anchor_ex, dis_off)["within_scope"] is False
+    base_off = replace(base, local_gradients=(replace(warm_ex, enabled=False),))
+    dis_on = replace(base_off, exposure_ev=0.1, local_gradients=(replace(warm_ex, enabled=True),))
+    dis_warm_chg = replace(base_off, exposure_ev=0.1, local_gradients=(replace(warm_ex, enabled=False, warmth=0.2),))
+    assert candidate_style_drift("keep_colors", base_off, base_off, dis_on)["within_scope"] is False
+    assert candidate_style_drift("keep_colors", base_off, base_off, dis_warm_chg)["within_scope"] is False
+    retarget = _kc_apply(base_ex, [
+        {"operation": "set", "parameter": "local_gradients.w_ex.warmth", "value": 0.0},
+        _kc_rad("Moved Warm", start=[0.50, 0.20], end=[0.85, 0.80]),
+        ev,
+    ])
+    assert candidate_style_drift("keep_colors", base_ex, anchor_ex, retarget)["within_scope"] is False
+    dup_anchor = replace(base, local_gradients=(
+        RadialGradient("d1", "W1", (0.1, 0.2), (0.45, 0.8), warmth=0.5, feather=0.25),
+        RadialGradient("d2", "W2", (0.1, 0.2), (0.45, 0.8), warmth=0.5, feather=0.25),
+    ))
+    dup_one = replace(dup_anchor, exposure_ev=0.1, local_gradients=(dup_anchor.local_gradients[0],))
+    assert candidate_style_drift("keep_colors", base, dup_anchor, dup_one)["within_scope"] is False
+    sa = BrushStroke(points=((0.20, 0.30), (0.35, 0.65)), radius=0.08, feather=0.5, erase=False)
+    br_a = BrushMask("br_a", "Warm Brush", strokes=(sa,), warmth=0.7)
+    anchor_br = replace(base, local_gradients=(br_a,))
+    for bad_br in (
+        BrushMask("br_b", "Warm Brush", strokes=(BrushStroke(((0.60, 0.30), (0.75, 0.65)), 0.08, 0.5, False),), warmth=0.7),
+        BrushMask("br_b", "Warm Brush", strokes=(replace(sa, radius=0.12),), warmth=0.7),
+        BrushMask("br_b", "Warm Brush", strokes=(replace(sa, feather=0.1),), warmth=0.7),
+        BrushMask("br_b", "Warm Brush", strokes=(sa,), warmth=0.7, inverted=True),
+    ):
+        cand_br = replace(base, exposure_ev=0.1, local_gradients=(bad_br,))
+        assert candidate_style_drift("keep_colors", base, anchor_br, cand_br)["within_scope"] is False
+    assert candidate_style_drift(
+        "keep_colors", base, anchor_br, replace(base, exposure_ev=0.1, local_gradients=()),
+    )["within_scope"] is False
+    lin_a = LinearGradient("la", "Warm Sky", (0.10, 0.20), (0.10, 0.80), warmth=0.6, inverted=False)
+    lin_inv = replace(lin_a, id="lb", inverted=True)
+    assert candidate_style_drift(
+        "keep_colors", base, replace(base, local_gradients=(lin_a,)), replace(base, exposure_ev=0.1, local_gradients=(lin_inv,)),
+    )["within_scope"] is False
+
+
+def test_keep_colors_preserves_existing_base_mask_identity():
+    from photocoach.coach_actions import candidate_style_drift
+    from photocoach.gradients import RadialGradient
+
+    mine = RadialGradient("mine", "User Warm", (0.10, 0.20), (0.45, 0.80), enabled=True, exposure_ev=0.15, warmth=0.8, feather=0.25)
+    base = EditValues(base_rendering="natural_v1", local_gradients=(mine,))
+    anchor = _kc_apply(base, [{"operation": "set", "parameter": "shadows", "value": 0.05}])
+
+    # Zeroing existing user mask warmth while adding an identical new mask must NOT pass
+    replaced = _kc_apply(base, [
+        {"operation": "set", "parameter": "shadows", "value": 0.10},
+        {"operation": "set", "parameter": "local_gradients.mine.warmth", "value": 0.0},
+        _kc_rad("Subject", exposure_ev=0.15, warmth=0.8, feather=0.25),
+    ])
+    dr_zero = candidate_style_drift("keep_colors", base, anchor, replaced)
+    assert dr_zero["within_scope"] is False
+    assert "local_gradients.mine.warmth" in dr_zero["out_of_scope"]
+
+    # Disabling or removing existing user mask while recreating same footprint also fails
+    disabled_rep = replace(
+        base, shadows=0.10,
+        local_gradients=(replace(mine, enabled=False), replace(mine, id="new_subj", name="Subject")),
+    )
+    assert candidate_style_drift("keep_colors", base, anchor, disabled_rep)["within_scope"] is False
+    removed_rep = replace(base, shadows=0.10, local_gradients=(replace(mine, id="new_subj", name="Subject"),))
+    assert candidate_style_drift("keep_colors", base, anchor, removed_rep)["within_scope"] is False
+
+    # Control: keeping existing ID with light-only edit passes
+    kept = _kc_apply(base, [
+        {"operation": "set", "parameter": "shadows", "value": 0.10},
+        {"operation": "set", "parameter": "local_gradients.mine.exposure_ev", "value": 0.25},
+    ])
+    assert candidate_style_drift("keep_colors", base, anchor, kept)["within_scope"] is True
+
+
+def test_keep_colors_allows_light_only_neutral_mixed_and_equivalent_masks():
+    from photocoach.coach_actions import candidate_style_drift
+    from photocoach.gradients import BrushMask, BrushStroke, LinearGradient, RadialGradient
+
+    base = EditValues(base_rendering="natural_v1")
+    ev = {"operation": "set", "parameter": "exposure_ev", "value": 0.1}
+    anchor = _kc_apply(base, [_kc_rad()])
+
+    # Light-only edit, inactive luma_feather edit, and omitted disabled mask
+    ok_light = _kc_apply(base, [_kc_rad("Renamed Warm", exposure_ev=0.25, highlights=-0.1, shadows=0.1), ev])
+    assert candidate_style_drift("keep_colors", base, anchor, ok_light)["within_scope"] is True
+    ok_inact = _kc_apply(base, [_kc_rad(luma_min=0.0, luma_max=1.0, luma_feather=0.02), ev])
+    assert candidate_style_drift("keep_colors", base, anchor, ok_inact)["within_scope"] is True
+    warm_off = RadialGradient("w_ex", "Existing Warm", (0.10, 0.20), (0.45, 0.80), enabled=False, warmth=0.8, feather=0.25)
+    base_off = replace(base, local_gradients=(warm_off,))
+    assert candidate_style_drift("keep_colors", base_off, base_off, replace(base_off, exposure_ev=0.1, local_gradients=()))["within_scope"] is True
+
+    # Mixed masks: neutral add/drop/rename/reorder without positional false positive
+    anchor_mixed = _kc_apply(base, [
+        _kc_rad("Neutral Fill", start=[0.55, 0.20], end=[0.90, 0.80], warmth=0.0, exposure_ev=0.3),
+        _kc_rad("Warm Key", start=[0.10, 0.20], end=[0.45, 0.80], warmth=0.8, exposure_ev=0.1),
+    ])
+    mixed_cases = (
+        [_kc_rad("Key Renamed", exposure_ev=0.25), _kc_rad("New Neutral", start=[0.60, 0.15], end=[0.95, 0.65], warmth=0.0, exposure_ev=-0.2), ev],
+        [_kc_rad("Key Renamed", exposure_ev=0.25), ev],
+    )
+    for specs in mixed_cases:
+        assert candidate_style_drift("keep_colors", base, anchor_mixed, _kc_apply(base, specs))["within_scope"] is True
+
+    # Swapped names/order/IDs on two new warm masks, swapped radial corners & ±90°, linear reversal+invert, brush light-only
+    m_l = RadialGradient("wl", "Left Warm", (0.10, 0.20), (0.40, 0.80), warmth=0.6, feather=0.25)
+    m_r = RadialGradient("wr", "Right Cool", (0.55, 0.20), (0.90, 0.80), warmth=-0.4, feather=0.25)
+    swapped = replace(base, exposure_ev=0.1, local_gradients=(
+        replace(m_r, id="n1", name="Left Warm"),
+        replace(m_l, id="n2", name="Right Cool", exposure_ev=0.2),
+    ))
+    assert candidate_style_drift("keep_colors", base, replace(base, local_gradients=(m_l, m_r)), swapped)["within_scope"] is True
+    anchor_rot = replace(base, local_gradients=(RadialGradient("r1", "Rot", (0.10, 0.20), (0.45, 0.80), warmth=0.7, feather=0.25, angle=-90.0),))
+    eq_rot = replace(base, exposure_ev=0.1, local_gradients=(RadialGradient("r2", "Rot", (0.45, 0.80), (0.10, 0.20), warmth=0.7, feather=0.25, angle=90.0),))
+    assert candidate_style_drift("keep_colors", base, anchor_rot, eq_rot)["within_scope"] is True
+    lin_a = LinearGradient("la", "Warm Sky", (0.10, 0.20), (0.10, 0.80), warmth=0.6, inverted=False)
+    lin_eq = LinearGradient("lb", "Sky", (0.10, 0.80), (0.10, 0.20), warmth=0.6, inverted=True, exposure_ev=0.2)
+    assert candidate_style_drift("keep_colors", base, replace(base, local_gradients=(lin_a,)), replace(base, exposure_ev=0.1, local_gradients=(lin_eq,)))["within_scope"] is True
+    sa = BrushStroke(points=((0.20, 0.30), (0.35, 0.65)), radius=0.08, feather=0.5, erase=False)
+    br_a = BrushMask("br_a", "Warm Brush", strokes=(sa,), warmth=0.7)
+    br_ok = replace(br_a, id="br_b", name="Renamed", exposure_ev=0.2)
+    assert candidate_style_drift("keep_colors", base, replace(base, local_gradients=(br_a,)), replace(base, exposure_ev=0.1, local_gradients=(br_ok,)))["within_scope"] is True
+
+
+def test_keep_colors_bounds_out_of_scope_tokens_for_four_masks_and_long_ids():
+    from photocoach.coach_actions import candidate_style_drift
+    from photocoach.gradients import RadialGradient
+
+    base = EditValues(base_rendering="natural_v1")
+    anchors = tuple(
+        RadialGradient(
+            f"{'m' * 62}{i:02d}", f"Mask {i}",
+            (0.05 + i * 0.2, 0.15), (0.20 + i * 0.2, 0.80),
+            warmth=0.8, feather=0.25, luma_min=0.25, luma_max=0.85, luma_feather=0.15,
+        )
+        for i in range(4)
+    )
+    refined = tuple(
+        replace(
+            m, id=f"{'r' * 62}{i:02d}",
+            start=(m.start[0] + 0.02, m.start[1] + 0.02), end=(m.end[0] + 0.02, m.end[1] + 0.02),
+            inverted=True, angle=20.0, feather=0.65, luma_min=0.10, luma_max=0.70, luma_feather=0.02,
+            edge_aware=True, warmth=-0.5,
+        )
+        for i, m in enumerate(anchors)
+    )
+    dr = candidate_style_drift("keep_colors", base, replace(base, local_gradients=anchors), replace(base, local_gradients=refined))
+    assert dr["within_scope"] is False
+    assert 1 <= len(dr["out_of_scope"]) <= 8
+    assert all(isinstance(t, str) and len(t) <= 64 for t in dr["out_of_scope"])
+
+
+@pytest.mark.parametrize(
+    "sky_rgb,subj_rgb,ground_rgb,expected_sky_changed_max",
+    [
+        ((0.35, 0.48, 0.72), (0.015, 0.014, 0.013), (0.05, 0.045, 0.04), 0),
+        ((0.16, 0.22, 0.34), (0.012, 0.011, 0.010), (0.04, 0.036, 0.032), 200),
+    ],
+)
+def test_spotlight_recipe_preserves_halo_guards_and_silhouette_caps(
+    sky_rgb, subj_rgb, ground_rgb, expected_sky_changed_max
+):
+    from photocoach.adjustments import render_photo
+    from photocoach.coach_actions import build_overhead_spotlight_actions
+    from photocoach.coach_mask_grounding import measure_local_mask_stack
+    from photocoach.imaging import quantize_srgb
+
+    h, w = 240, 320
+    lin = np.full((h, w, 3), sky_rgb, dtype=np.float32)
+    lin[70:220, 120:200] = subj_rgb
+    lin[220:, :] = ground_rgb
+    base = EditValues(base_rendering="natural_v1")
+    before_u8 = quantize_srgb(render_photo(lin, base), bits=8)
+    scene = analyze_scene_lighting(before_u8)
+    cand = scene["subject_candidates"][0]
+    assert cand["sky_backed_silhouette"] is True
+
+    oracle_specs = build_overhead_spotlight_actions(
+        cand["bbox"],
+        (scene["source_x"], scene["source_y"]),
+        is_dark_subject=bool(cand.get("is_dark_subject", True)),
+        recipe="spotlight",
+        sky_backed_silhouette=bool(cand.get("sky_backed_silhouette", False)),
+        subject_luma_p85=cand.get("subject_luma_p85"),
+        backdrop_luma_p25=cand.get("backdrop_luma_p25"),
+    )
+    oracle_key = resolve_actions(oracle_specs, base, (w, h))[0].new_value[0]
+    act = make_lighting_action("spotlight", base, preview=before_u8, source_size=(w, h))
+    key_light, ambient_falloff = act.new_value
+
+    for field in (
+        "start", "end", "enabled", "inverted", "exposure_ev", "highlights", "shadows",
+        "warmth", "feather", "angle", "luma_min", "luma_max", "luma_feather", "edge_aware",
+    ):
+        assert getattr(key_light, field) == getattr(oracle_key, field), field
+    assert key_light.id == "coach-key-light"
+    assert key_light.name == "Key Light"
+    assert key_light.edge_aware is True
+    assert key_light.luma_max < 1.0
+    assert key_light.warmth <= 0.12
+    assert (
+        ambient_falloff.id, ambient_falloff.exposure_ev, ambient_falloff.highlights,
+        ambient_falloff.shadows, ambient_falloff.warmth, ambient_falloff.feather,
+        ambient_falloff.inverted, ambient_falloff.edge_aware,
+    ) == ("coach-ambient-falloff", -0.28, -0.14, -0.12, -0.10, 0.78, True, False)
+
+    act_f32 = render_photo(lin, replace(base, local_gradients=(key_light,)))
+    ora_f32 = render_photo(lin, replace(base, local_gradients=(oracle_key,)))
+    act_u8 = quantize_srgb(act_f32, bits=8)
+    ora_u8 = quantize_srgb(ora_f32, bits=8)
+    assert np.array_equal(act_u8, ora_u8)
+    assert np.array_equal(quantize_srgb(act_f32, bits=16), quantize_srgb(ora_f32, bits=16))
+
+    sky_mask = np.zeros((h, w), dtype=bool)
+    sky_mask[80:210, 75:118] = True
+    sky_diff = np.abs(act_u8[sky_mask].astype(np.int16) - before_u8[sky_mask].astype(np.int16))
+    assert int(np.count_nonzero(np.any(sky_diff > 0, axis=1))) <= expected_sky_changed_max
+
+    ms = measure_local_mask_stack(
+        act_u8, (key_light,), before_pixels=before_u8, source_size=(w, h)
+    )
+    assert ms["mask_stack_kind"] == "isolated_stack"
+    assert ms["isolated_mask_count"] == 1
+    assert detect_action_conflicts(None, base, values_after_action(base, act)) == ()
+
+
+def test_spotlight_recipe_dark_subject_non_silhouette_overrides_and_mainwindow(app, tmp_path, monkeypatch):
+    from photocoach.adjustments import render_photo
+    from photocoach.coach_actions import build_overhead_spotlight_actions
+    from photocoach.composition import Composition
+    from photocoach.gradients import DEFAULT_LUMA_FEATHER
+    from photocoach.imaging import quantize_srgb
+    from photocoach.lens import LensCorrections
+
+    # Non-sky-backed dark subject: dim surrounding tone with subject_luma_p85 < 0.35
+    h, w = 240, 320
+    lin = np.full((h, w, 3), (0.010, 0.010, 0.010), dtype=np.float32)
+    lin[90:195, 115:205] = (0.006, 0.006, 0.006)
+    base = EditValues(base_rendering="natural_v1")
+    before_u8 = quantize_srgb(render_photo(lin, base), bits=8)
+    scene = analyze_scene_lighting(before_u8)
+    cand = scene["subject_candidates"][0]
+    assert cand["is_dark_subject"] is True
+    assert cand["sky_backed_silhouette"] is False
+    assert cand["subject_luma_p85"] < 0.35
+
+    oracle_specs = build_overhead_spotlight_actions(
+        cand["bbox"],
+        (scene["source_x"], scene["source_y"]),
+        is_dark_subject=True,
+        recipe="spotlight",
+        sky_backed_silhouette=False,
+        subject_luma_p85=cand["subject_luma_p85"],
+        backdrop_luma_p25=cand["backdrop_luma_p25"],
+    )
+    oracle_key = resolve_actions(oracle_specs, base, (w, h))[0].new_value[0]
+    act = make_lighting_action("spotlight", base, preview=before_u8, source_size=(w, h))
+    key_light = act.new_value[0]
+    assert key_light.luma_min == oracle_key.luma_min
+    assert key_light.luma_max == oracle_key.luma_max < 1.0
+    assert key_light.luma_feather == oracle_key.luma_feather == 0.12
+    assert key_light.edge_aware is True
+    assert np.array_equal(
+        quantize_srgb(render_photo(lin, replace(base, local_gradients=(key_light,))), bits=8),
+        quantize_srgb(render_photo(lin, replace(base, local_gradients=(oracle_key,))), bits=8),
+    )
+
+    # Explicit custom_* overrides still keep halo guards
+    custom_act = make_lighting_action(
+        "spotlight",
+        base,
+        preview=before_u8,
+        source_size=(w, h),
+        custom_ev=0.55,
+        custom_warmth=0.25,
+        custom_highlights=0.18,
+        custom_shadows=0.33,
+        custom_feather=0.70,
+        custom_angle=12.0,
+        custom_start=(0.25, 0.25),
+        custom_end=(0.75, 0.80),
+    )
+    custom_key = custom_act.new_value[0]
+    assert (
+        custom_key.exposure_ev, custom_key.warmth, custom_key.highlights,
+        custom_key.shadows, custom_key.feather, custom_key.angle,
+        custom_key.start, custom_key.end,
+    ) == (0.55, 0.25, 0.18, 0.33, 0.70, 12.0, (0.25, 0.25), (0.75, 0.80))
+    assert (custom_key.luma_min, custom_key.luma_max, custom_key.luma_feather, custom_key.edge_aware) == (
+        oracle_key.luma_min, oracle_key.luma_max, oracle_key.luma_feather, True,
+    )
+
+    # preview=None fallback keeps neutral defaults
+    fallback_key = make_lighting_action("spotlight", base).new_value[0]
+    assert (fallback_key.luma_min, fallback_key.luma_max, fallback_key.luma_feather, fallback_key.edge_aware) == (
+        0.0, 1.0, DEFAULT_LUMA_FEATHER, False,
+    )
+
+    # Cropped + straightened geometry preserves halo guards through map_preview_mask
+    comp_base = EditValues(
+        base_rendering="natural_v1",
+        composition=Composition(crop=(0.1, 0.05, 0.9, 0.95), angle=4.0),
+        lens_corrections=LensCorrections(distortion=15.0),
+    )
+    comp_key = make_lighting_action("spotlight", comp_base, preview=before_u8, source_size=(w, h)).new_value[0]
+    comp_ora = resolve_actions(oracle_specs, comp_base, (w, h))[0].new_value[0]
+    assert (comp_key.luma_min, comp_key.luma_max, comp_key.luma_feather, comp_key.edge_aware) == (
+        comp_ora.luma_min, comp_ora.luma_max, comp_ora.luma_feather, True,
+    )
+    assert comp_key.start == pytest.approx(comp_ora.start)
+    assert comp_key.end == pytest.approx(comp_ora.end)
+
+    # End-to-end MainWindow._apply_lighting_recipe("spotlight") + Undo/Redo
+    window = MainWindow(settings_store=SettingsStore(tmp_path / "settings.json"), dev_mode=True)
+    monkeypatch.setattr(window, "request_preview", lambda **kw: None)
+    monkeypatch.setattr(window, "request_detail", lambda: None)
+    fixture = tmp_path / "fixture.NEF"
+    fixture.write_bytes(b"fixture")
+    window.store.activate(fixture, sha256_file(fixture), base_rendering="natural_v1")
+    window.preview.configure_photo((w, h))
+    window._set_controls(True)
+    window._sync_controls()
+    window.coach_text.set_preview_pixels(before_u8)
+    assert window._apply_lighting_recipe("spotlight") is True
+    win_key = window.store.current.values.local_gradients[0]
+    assert (win_key.luma_min, win_key.luma_max, win_key.luma_feather, win_key.edge_aware) == (
+        oracle_key.luma_min, oracle_key.luma_max, oracle_key.luma_feather, True,
+    )
+    saved_after = window.store.current.values
+    window.undo()
+    assert window.store.current.values == base
+    window.redo()
+    assert window.store.current.values == saved_after
+    window._close_approved = True
+    window.close()

@@ -31,7 +31,7 @@ from .imaging import (CameraPreviewResult, DecodedCache, ExportOptions, RawOptio
                       quantize_srgb, render_srgb)
 from .models import ProbeState, ProbeStore
 from .state import EditValues
-from .lens import LensCorrections
+from .lens import LensCorrections, apply_chromatic_aberration, apply_vignetting
 from .detail import DetailControls
 from .edit_controls import EditSlider
 from .adjustments import render_edit, render_photo, required_halo
@@ -83,7 +83,8 @@ from .preview import (reduce_linear, oriented_size, DetailRequest, render_region
 from .detail_cache import DetailGeometryCache
 from .render_timing import StageTimer, timed
 from .scratch import Scratch
-from .gradients import RenderGeometry, OverlaySpec, overlay_pixels
+from .gradients import RenderGeometry, OverlaySpec, overlay_pixels, perceptual_luma_guide
+from .spots import apply_spots, prepare_spots
 from .safe_io import atomic_write, is_supported_raw_suffix, sha256_file, validate_destination
 
 
@@ -201,6 +202,31 @@ def display_render_spec(state: ProbeState, *, uncropped: bool = False) -> tuple[
     if state.compare_snapshot is not None:
         return snapshot_render_spec(state, state.compare_snapshot)
     return state.raw_options, state.values
+
+
+def _estimate_flat_patch_noise(luma: np.ndarray) -> float:
+    """Estimate local high-frequency noise std on flat interior pixels via Immerkaer's 3x3 stencil."""
+    if luma.ndim != 2 or luma.shape[0] < 3 or luma.shape[1] < 3:
+        return 0.0
+    kernel = (
+        luma[:-2, :-2] - 2.0 * luma[:-2, 1:-1] + luma[:-2, 2:]
+        - 2.0 * luma[1:-1, :-2] + 4.0 * luma[1:-1, 1:-1] - 2.0 * luma[1:-1, 2:]
+        + luma[2:, :-2] - 2.0 * luma[2:, 1:-1] + luma[2:, 2:]
+    )
+    col_avg = (luma[:-2, :] + luma[1:-1, :] + luma[2:, :]) / 3.0
+    dx = np.maximum(
+        np.abs(col_avg[:, 2:] - col_avg[:, 1:-1]),
+        np.abs(col_avg[:, 1:-1] - col_avg[:, :-2]),
+    )
+    row_avg = (luma[:, :-2] + luma[:, 1:-1] + luma[:, 2:]) / 3.0
+    dy = np.maximum(
+        np.abs(row_avg[2:, :] - row_avg[1:-1, :]),
+        np.abs(row_avg[1:-1, :] - row_avg[:-2, :]),
+    )
+    grad = dx + dy
+    flat_mask = grad <= np.percentile(grad, 10)
+    abs_k = np.abs(kernel[flat_mask]) if np.any(flat_mask) else np.abs(kernel)
+    return float(math.sqrt(math.pi * 0.5) * float(np.mean(abs_k, dtype=np.float64)) / 6.0)
 
 
 class PreviewEngine:
@@ -321,19 +347,43 @@ class PreviewEngine:
         ):
             self._preview_cache.popitem(last=False)
 
-    def _display_metadata(self, photo, values, *, full_pixels: np.ndarray | None = None):
+    def _histogram_cache_key(
+        self,
+        photo_id: str,
+        options: RawOptions,
+        half_size: bool,
+        values: EditValues,
+        histogram_source: str = "pipeline",
+    ) -> tuple:
+        if histogram_source == "pipeline":
+            return (photo_id, options, half_size, replace(values, goal=""), histogram_source)
+        return (photo_id, values.composition, values.lens_corrections.distortion, histogram_source)
+
+    def _display_metadata(
+        self,
+        photo,
+        values,
+        *,
+        full_pixels: np.ndarray | None = None,
+        full_pixels_supplier: Callable[[], np.ndarray | None] | None = None,
+        histogram_source: str = "pipeline",
+    ):
         self._check_cancel()
         photo_id = photo.metadata["sha256"]
-        key = (photo_id, photo.options, photo.half_size, replace(values, goal=""))
+        key = self._histogram_cache_key(photo_id, photo.options, photo.half_size, values, histogram_source)
         if key in self._histogram_cache:
             self._histogram_cache.move_to_end(key)
             self._histogram = self._histogram_cache[key]
             self._histogram_key = key
             self.histogram_reuse_hits += 1
             return dict(photo.metadata, display_histogram=self._histogram)
+        if full_pixels is None and full_pixels_supplier is not None:
+            full_pixels = full_pixels_supplier()
         if full_pixels is not None:
             hist = histogram_from_pixels(full_pixels, max_edge=512, timer=self.timer)
             self.histogram_reuse_hits += 1
+        elif histogram_source != "pipeline":
+            return dict(photo.metadata)
         else:
             with timed(self.timer, "histogram"):
                 options: dict = {} if not (
@@ -406,6 +456,7 @@ class PreviewEngine:
                 orientation_flip = int(meta["orientation_flip"])
         result = extract_camera_preview(
             state.source_path,
+            expected_photo_id=state.photo_id,
             expected_size=expected_size,
             orientation_flip=orientation_flip,
             cancel=self.cancel,
@@ -478,7 +529,9 @@ class PreviewEngine:
             cam_rendered = self._render_camera_as_shot(state, uncropped=compare_uncropped, photo=photo)
             if cam_rendered is not None:
                 pixels, elapsed, info = cam_rendered
-                metadata = self._display_metadata(photo, values, full_pixels=pixels)
+                metadata = self._display_metadata(
+                    photo, values, full_pixels=pixels, histogram_source=info["compare_source"]
+                )
                 metadata.update(info)
                 return pixels, elapsed, metadata
             cam = self.camera_preview(state, photo=photo)
@@ -508,7 +561,14 @@ class PreviewEngine:
         if photo.metadata["sha256"] != state.photo_id:
             raise RuntimeError("The source file has changed. Reopen the photo.")
         started = time.perf_counter()
-        pixels = self._render_small(photo, small, values, cancel=self.cancel, timer=self.timer)
+        is_identity_comp = values.composition == Composition() and not values.lens_corrections.distortion
+        needs_guide = self._needs_overlay_guide()
+        if needs_guide and is_identity_comp:
+            with timed(self.timer, "reduction"):
+                small_in = reduce_linear(small, 1600)
+        else:
+            small_in = small
+        pixels = self._render_small(photo, small_in, values, cancel=self.cancel, timer=self.timer)
         pixels.setflags(write=False)
         if not state.compare_baseline and state.compare_snapshot is None:
             self._remember_preview(photo, values, pixels)
@@ -518,7 +578,19 @@ class PreviewEngine:
         if compare_info is not None:
             metadata.update(compare_info)
         if self.overlay_spec is not None:
-            self._overlay(metadata,pixels,RenderGeometry.full(oriented_size(photo.metadata),values.composition,(pixels.shape[1],pixels.shape[0]),values.lens_corrections.distortion))
+            ov_geom = RenderGeometry.full(
+                oriented_size(photo.metadata),
+                values.composition,
+                (pixels.shape[1], pixels.shape[0]),
+                values.lens_corrections.distortion,
+            )
+            guide_provider = (
+                self._make_overlay_guide_provider(
+                    values, ov_geom, small_in, is_identity_full=is_identity_comp,
+                )
+                if needs_guide else None
+            )
+            self._overlay(metadata, pixels, ov_geom, guide_provider=guide_provider)
         return pixels, time.perf_counter() - started, metadata
 
     def backdrop(self, state: ProbeState):
@@ -735,7 +807,26 @@ class PreviewEngine:
                 if include_metadata:
                     loaded = self.cache.peek_loaded(state.photo_id, RawOptions())
                     if loaded is not None:
-                        metadata = self._display_metadata(loaded, values, full_pixels=pixels)
+                        hist_source = info["compare_source"]
+                        if compare_uncropped:
+                            metadata = self._display_metadata(
+                                loaded, values, full_pixels=pixels, histogram_source=hist_source
+                            )
+                        else:
+                            # Reuse the canonical whole aligned camera frame on cache miss,
+                            # including reduced full-rect viewports (request.step > 1).
+                            def _canonical_camera_pixels() -> np.ndarray | None:
+                                full_cam = self._render_camera_as_shot(
+                                    state, uncropped=False, request=None, photo=loaded
+                                )
+                                return None if full_cam is None else full_cam[0]
+
+                            metadata = self._display_metadata(
+                                loaded,
+                                values,
+                                full_pixels_supplier=_canonical_camera_pixels,
+                                histogram_source=hist_source,
+                            )
                 metadata.update(info)
                 return pixels, elapsed, metadata
             cam = self.camera_preview(state)
@@ -838,7 +929,27 @@ class PreviewEngine:
         if compare_info is not None:
             metadata.update(compare_info)
         if self.overlay_spec is not None:
-            self._overlay(metadata,pixels,RenderGeometry((photo.linear_rgb.shape[1],photo.linear_rgb.shape[0]),values.composition,request.rect,(pixels.shape[1],pixels.shape[0]),values.lens_corrections.distortion))
+            ov_geom = RenderGeometry(
+                (photo.linear_rgb.shape[1], photo.linear_rgb.shape[0]),
+                values.composition,
+                request.rect,
+                (pixels.shape[1], pixels.shape[0]),
+                values.lens_corrections.distortion,
+            )
+            guide_provider = self._make_overlay_guide_provider(
+                values,
+                ov_geom,
+                photo.linear_rgb,
+                composed_base=region,
+                composed_rect=geom_rect if region is not None else None,
+            )
+            self._overlay(
+                metadata,
+                pixels,
+                ov_geom,
+                guide_provider=guide_provider,
+                pad_full_rect=(request.step == 1),
+            )
         return pixels, time.perf_counter() - started, metadata
 
     def adjusting(self, state, request):
@@ -897,15 +1008,158 @@ class PreviewEngine:
         with timed(self.timer, "quantize"):
             pixels = quantize_srgb(rendered, scratch=adj_scratch)
         metadata={}
-        self._overlay(metadata,pixels,geometry)
+        guide_provider = self._make_overlay_guide_provider(
+            values,
+            geometry,
+            photo.linear_rgb,
+            composed_base=self._adjusting_pixels,
+        )
+        self._overlay(metadata, pixels, geometry, guide_provider=guide_provider)
         return pixels, time.perf_counter()-started, metadata
 
-    def _overlay(self,metadata,pixels,geometry):
+    def _needs_overlay_guide(self) -> bool:
+        spec = self.overlay_spec
+        return bool(
+            spec is not None
+            and spec.mode == "mask"
+            and spec.gradient is not None
+            and spec.gradient.uses_image_guide
+        )
+
+    def _make_overlay_guide_provider(
+        self,
+        values: EditValues,
+        geometry: RenderGeometry,
+        source_linear: np.ndarray,
+        *,
+        composed_base: np.ndarray | None = None,
+        composed_rect: tuple[int, int, int, int] | None = None,
+        is_identity_full: bool = False,
+    ):
+        """Return a strip-bounded pre-mask perceptual_luma_guide provider matching render_edit."""
+        if not self._needs_overlay_guide():
+            return None
+        active_ca = values.lens_corrections.has_ca
+        active_spots = any(s.active for s in values.spots)
+        vig_ev = values.lens_corrections.vignetting_ev
+        prepared_spots = (
+            prepare_spots(
+                values.spots,
+                source_linear,
+                geometry.source_size,
+                ca_red=values.lens_corrections.ca_red,
+                ca_blue=values.lens_corrections.ca_blue,
+            )
+            if active_spots else ()
+        )
+        scratch = Scratch()
+
+        def _norm_rect(rect: tuple[float, float, float, float]) -> tuple:
+            ints = tuple(round(v) for v in rect)
+            if all(abs(v - iv) <= 1e-6 for v, iv in zip(rect, ints)):
+                return ints
+            return rect
+
+        def provider(p_top: int, p_bottom: int, p_geom: RenderGeometry, p_grid):
+            self._check_cancel()
+            if composed_base is not None and composed_rect is None:
+                sampled = composed_base[p_top:p_bottom]
+            elif composed_base is not None and composed_rect is not None:
+                cl, ct, cr, cb = composed_rect
+                rl, rt, rr, rb = p_geom.rect
+                irl, irt, irr, irb = round(rl), round(rt), round(rr), round(rb)
+                if (
+                    abs(rl - irl) <= 1e-6
+                    and abs(rt - irt) <= 1e-6
+                    and abs(rr - irr) <= 1e-6
+                    and abs(rb - irb) <= 1e-6
+                    and (irr - irl, irb - irt) == p_geom.target_size
+                    and cl <= irl
+                    and ct <= irt
+                    and cr >= irr
+                    and cb >= irb
+                ):
+                    sampled = composed_base[irt - ct : irb - ct, irl - cl : irr - cl]
+                else:
+                    sampled = sample_composition(
+                        source_linear,
+                        values.composition,
+                        source_size=geometry.source_size,
+                        rect=_norm_rect(p_geom.rect),
+                        target_size=p_geom.target_size,
+                        scratch=scratch,
+                        distortion=values.lens_corrections.distortion,
+                        cancel=self.cancel,
+                    )
+            elif is_identity_full:
+                sampled = source_linear[p_top:p_bottom]
+            else:
+                sampled = sample_composition(
+                    source_linear,
+                    values.composition,
+                    source_size=geometry.source_size,
+                    rect=_norm_rect(p_geom.rect),
+                    target_size=p_geom.target_size,
+                    scratch=scratch,
+                    distortion=values.lens_corrections.distortion,
+                    cancel=self.cancel,
+                )
+            strip = sampled
+            if active_ca:
+                strip = apply_chromatic_aberration(
+                    strip,
+                    p_geom,
+                    values.lens_corrections.ca_red,
+                    values.lens_corrections.ca_blue,
+                    source_linear=source_linear,
+                    grid=p_grid,
+                    scratch=scratch,
+                    out=scratch.get("ov_ca", strip.shape, np.float32),
+                )
+            if active_spots:
+                strip = apply_spots(
+                    strip,
+                    values.spots,
+                    p_geom,
+                    source_linear,
+                    grid=p_grid,
+                    prepared=prepared_spots,
+                    cancel=self.cancel,
+                )
+            if vig_ev:
+                vig_out = (
+                    strip
+                    if (strip is not sampled and strip.flags.writeable)
+                    else scratch.get("ov_vig", strip.shape, np.float32)
+                )
+                strip = apply_vignetting(
+                    strip, p_geom, vig_ev, grid=p_grid, scratch=scratch, out=vig_out
+                )
+            return perceptual_luma_guide(
+                strip,
+                values.exposure_ev,
+                scratch=scratch,
+                out=scratch.get("ov_gl", strip.shape[:2], np.float32),
+            )
+
+        return provider
+
+    def _overlay(self, metadata, pixels, geometry, *, guide_provider=None, pad_full_rect: bool = False):
         if self.overlay_spec is not None:
             try:
-                metadata["display_overlay"]=(overlay_pixels(pixels,geometry,self.overlay_spec),geometry.rect)
+                metadata["display_overlay"] = (
+                    overlay_pixels(
+                        pixels,
+                        geometry,
+                        self.overlay_spec,
+                        guide_provider=guide_provider,
+                        cancel=self.cancel,
+                        pad_full_rect=pad_full_rect,
+                    ),
+                    geometry.rect,
+                )
             except MemoryError as error:
-                metadata["overlay_error"]=str(error)
+                metadata["overlay_error"] = str(error)
 
     def load_project(self, path: Path, source_override: Path | None = None):
         self._check_cancel()
@@ -1052,8 +1306,7 @@ class PreviewEngine:
             lap_energy = float(np.mean(np.abs(lap)))
         else:
             lap_energy = 0.0
-        flat_mask = edge_mag <= np.percentile(edge_mag, 25)
-        flat_noise = float(luma[flat_mask].std()) if np.any(flat_mask) else float(luma.std())
+        flat_noise = _estimate_flat_patch_noise(luma)
         whole_stats = measure_preview(patch)["whole"]
         metrics = {
             "rect_px": list(rect),
@@ -3766,6 +4019,15 @@ class MainWindow(QMainWindow):
         self.local_controller.layer.finish()
         self.spots_controller.layer.finish()
         was_dragging = self.store.gesture_active
+        if was_dragging:
+            draft_sliders = (
+                *self.balance_sliders,
+                self.local_gradients.brush_size,
+                self.local_gradients.brush_feather,
+            )
+            for slider in self.findChildren(EditSlider):
+                if slider.isSliderDown() and slider not in draft_sliders:
+                    slider.release_drag()
         self.curve.finish()
         self.store.end_drag()
         self._refresh_history()
@@ -6643,8 +6905,6 @@ class MainWindow(QMainWindow):
         from .batch_ui import BatchRetouchDialog
         from .i18n import get_language
 
-        style_prof = self.style_memory.style_profile() if self.style_memory.enabled else None
-        scene_snap = self.style_memory.scene_snapshot() if self.style_memory.enabled else None
         if self._batch_dialog is None:
             self._batch_dialog = BatchRetouchDialog(
                 self,
@@ -6654,9 +6914,9 @@ class MainWindow(QMainWindow):
                 inference_lock=self.local_runtime.inference_lock,
                 user_presets=self._presets,
                 playbook=self.playbook,
-                style_memory_snippet=self.style_memory.prompt_snippet(),
-                style_profile=style_prof,
-                scene_style_snapshot=scene_snap,
+                style_snapshot_provider=lambda: (
+                    self.style_memory.scene_snapshot() if self.style_memory.enabled else None
+                ),
                 initial_export_options=self._last_export_options,
                 initial_export_format=self._last_export_format,
                 agent_preferences=self._agent_preferences,
@@ -6667,11 +6927,6 @@ class MainWindow(QMainWindow):
             self._batch_dialog.configure_button.show()
         else:
             self._batch_dialog.set_user_presets(self._presets)
-            self._batch_dialog.set_style_memory(
-                self.style_memory.prompt_snippet(),
-                style_prof,
-                scene_style_snapshot=scene_snap,
-            )
             self._batch_dialog.set_language(get_language())
             self._batch_dialog.refresh_connection_status()
         self._batch_dialog.show()

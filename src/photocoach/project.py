@@ -71,6 +71,10 @@ def capture_project(store: StateStore) -> ProjectCapture:
     state = store.current
     if state is None:
         raise ValueError("Open a photo before saving a project.")
+    # Pin a caller-relative RAW before the worker runs. On disk, relative paths
+    # instead start at the project directory, just as they do in read_project.
+    if not state.source_path.is_absolute():
+        state = replace(state, source_path=state.source_path.absolute())
     # StateStore appends complete events and never edits them in place. New events,
     # stack changes and photo switches cannot change the captured sequences.
     return ProjectCapture(
@@ -386,16 +390,20 @@ def write_project(path: Path, data: dict | ProjectCapture, *, overwrite: bool = 
     if path.suffix.lower() not in (".photocoach", ".json"):
         raise ValueError("Projects use .photocoach or .json files.")
     data = data._for_write() if isinstance(data, ProjectCapture) else upgrade_project(copy.deepcopy(data))
-    source = Path(data["source"]["path"]).resolve(strict=True)
+    project_dir = path.expanduser().parent.resolve(strict=True)
+    source = (project_dir / data["source"]["path"]).resolve(strict=True)
     _require(sha256_file(source) == data["source"]["sha256"], "The original photo has changed; project save stopped.")
     data["source"]["byte_length"] = source.stat().st_size
     validate_project(data)
+    # Keep a folder portable without recording its parents or introducing ../ links.
+    if source.is_relative_to(project_dir):
+        data["source"]["path"] = source.relative_to(project_dir).as_posix()
     # Check the bytes we publish. Text-mode newline conversion on Windows
     # could otherwise push an accepted project over the reader's size limit.
     content = _encode_project(data)
     if len(content) > MAX_PROJECT_BYTES:
         raise ValueError("Project history exceeds the 64 MiB format limit.")
-    return atomic_write(path, lambda temporary: temporary.write_bytes(content),
+    return atomic_write(project_dir / path.name, lambda temporary: temporary.write_bytes(content),
                         forbidden_paths=(source,), overwrite=overwrite)
 
 

@@ -44,6 +44,7 @@ _HARD_BLOCK_REASONS = frozenset({
     "render_error",
     "no_visible_change",
     "selected_region_direction",
+    "selected_region_requested_direction",
     "selected_region_foreground_direction",
     "detail_requires_100pct",
     "ca_requires_100pct",
@@ -893,8 +894,9 @@ def candidate_edit_distance(first: TrialCandidate, second: TrialCandidate) -> fl
                 c1 = b1[i] if (b1 is not None and i < len(b1)) else default_band
                 c2 = b2[i] if (b2 is not None and i < len(b2)) else default_band
                 dh = _circular_hue_diff(float(c1[0]), float(c2[0])) / 30.0
-                ds = abs(float(c1[1]) - float(c2[1])) / 0.5
-                dl = abs(float(c1[2]) - float(c2[2])) / 0.5
+                # ColorMixer S/L use [-100, 100] percentage points; 50 matches 0.5 normalized.
+                ds = abs(float(c1[1]) - float(c2[1])) / 50.0
+                dl = abs(float(c1[2]) - float(c2[2])) / 50.0
                 sq += dh * dh + ds * ds + dl * dl
             deltas.append(math.sqrt(sq / max(1, n)))
         elif key == "color_grading":
@@ -1326,6 +1328,15 @@ def build_reflexion_prompt_summary(
         instruction = (
             "The selected region moved against the grid check. Inspect the exact box, keep the intended "
             "direction and repair local lighting in propose_and_preview_trial or stop for review."
+        )
+    elif "selected_region_requested_direction" in metrics_delta.get("failed_checks", ()):
+        rd = metrics_delta.get("requested_roi_direction") or {}
+        req_dir = "brighten" if rd.get("direction") == "increase" else "darken"
+        instruction = (
+            f"The selected region moved opposite to the user's request to {req_dir} it "
+            f"({rd.get('before', 0.0):.4f} -> {rd.get('after', 0.0):.4f}). "
+            "Adjust exposure or local lighting in propose_and_preview_trial so the selected region "
+            f"{req_dir}s, or stop for review."
         )
     elif not report.can_apply:
         instruction = (

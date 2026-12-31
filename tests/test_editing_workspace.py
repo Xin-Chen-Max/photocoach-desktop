@@ -814,6 +814,53 @@ def test_focus_loss_closes_an_edit_once(editor, monkeypatch):
     assert not w.store.gesture_active and len(w.store.undo_stack) == 1
 
 
+@pytest.mark.parametrize("mode", ["handle", "groove"])
+def test_ctrl_z_mid_mouse_drag_disarms_slider_and_preserves_redo(editor, mode):
+    from PySide6.QtWidgets import QStyle, QStyleOptionSlider
+    w = editor
+    slider = w.exposure_slider
+    slider.setFocus()
+    if mode == "handle":
+        opt = QStyleOptionSlider()
+        slider.initStyleOption(opt)
+        origin = slider.style().subControlRect(
+            QStyle.ComplexControl.CC_Slider, opt, QStyle.SubControl.SC_SliderHandle, slider,
+        ).center()
+    else:
+        origin = slider.rect().center()
+        origin.setX(slider.width() // 4)
+    dest = slider.rect().center()
+    dest.setX(3 * slider.width() // 4)
+    QTest.mousePress(slider, Qt.MouseButton.LeftButton, pos=origin)
+    QTest.mouseMove(slider, dest)
+    assert slider.isSliderDown() and w.store.gesture_active
+    dragged_ev = w.store.current.exposure_ev
+    assert dragged_ev != 0.0
+
+    QTest.keyClick(slider, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
+    assert not slider.isSliderDown() and not w.store.gesture_active
+    assert w.store.current.exposure_ev == 0.0
+    assert len(w.store.undo_stack) == 0 and len(w.store.redo_stack) == 1
+
+    # Continued mouse moves before physical button release must not reopen edits or destroy redo.
+    mid = slider.rect().center()
+    mid.setX(slider.width() * 5 // 8)
+    QTest.mouseMove(slider, mid)
+    _release_after_interrupt(slider, origin)
+    assert w.store.current.exposure_ev == 0.0
+    assert len(w.store.undo_stack) == 0 and len(w.store.redo_stack) == 1
+
+    w.redo()
+    assert w.store.current.exposure_ev == dragged_ev
+    assert len(w.store.undo_stack) == 1 and len(w.store.redo_stack) == 0
+
+    # A fresh drag after the interrupted gesture must still work cleanly as one Undo step.
+    origin2 = _press_move(slider)
+    QTest.mouseRelease(slider, Qt.MouseButton.LeftButton, pos=origin2)
+    assert not slider.isSliderDown() and not w.store.gesture_active
+    assert len(w.store.undo_stack) == 2
+
+
 def _key_event(slider, key, *, release=False, repeat=False):
     from PySide6.QtCore import QEvent
     from PySide6.QtGui import QKeyEvent

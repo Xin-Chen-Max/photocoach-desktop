@@ -835,6 +835,7 @@ def _canvas_rgb_array(widget) -> np.ndarray:
 def _create_open_window(tmp_path: Path, size: tuple[int, int] = (1400, 900)):
     from photocoach.app import MainWindow
     from photocoach.imaging import DecodedPhoto, RawOptions
+    from photocoach.safe_io import sha256_file
     from photocoach.settings import SettingsStore
 
     app = QApplication.instance() or QApplication([])
@@ -843,7 +844,7 @@ def _create_open_window(tmp_path: Path, size: tuple[int, int] = (1400, 900)):
     photo_path.write_bytes(b"synthetic-raw")
     linear = np.full((h, w, 3), 0.25, dtype=np.float32)
     linear.setflags(write=False)
-    photo_id = "synth-uniform-midtone"
+    photo_id = sha256_file(photo_path)
     photo = DecodedPhoto(
         linear_rgb=linear,
         metadata={
