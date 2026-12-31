@@ -8,6 +8,8 @@
 - Make current-only requests respect the comparison privacy setting throughout multi-turn tools; refresh batch style-memory preferences at start/retry, preserve undo/redo integrity, and bound the optional GPU probe.
 - Expand synthetic regression tests and isolated-wheel checks. This branch is an integration candidate, not a new published release; native GPU, live-provider behavior and cross-platform output quality require their own checks.
 
+- Correct neutral white-balance sampling geometry when viewing the uncropped Before baseline, while preserving saved edit state. Add an offline preview/export pixel comparison harness and regression tests.
+
 ## 0.12.2 (2026-12-28)
 
 ### Gallery Home, Focus View & Precision Darkroom Controls

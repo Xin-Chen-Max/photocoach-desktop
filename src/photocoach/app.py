@@ -2174,10 +2174,27 @@ class MainWindow(QMainWindow):
             return
         self._finish_gesture()
         state = self.store.current
+        # Uncropped full Before displays Composition() and zero distortion; bind click-time
+        # sampling geometry without mutating job.snapshot or saved edit state.
+        uncropped_view = bool(state.compare_baseline and self._compare_uncropped)
+        sample_state = (
+            replace(
+                state,
+                composition=Composition(),
+                lens_corrections=replace(state.lens_corrections, distortion=0.0),
+            )
+            if uncropped_view
+            else state
+        )
         self._wb_sampling = True
         self.pick_wb.setEnabled(False)
         self.status.setText("Sampling original sensor data… Editing remains available.")
-        self._queue(Job("wb_pick", self._generation, lambda: sample_white_balance(state, position), state))
+        self._queue(Job(
+            "wb_pick",
+            self._generation,
+            lambda s=sample_state, p=position: sample_white_balance(s, p),
+            state,
+        ))
 
     def _open_dropped_path(self, path: Path) -> None:
         from .i18n import get_language

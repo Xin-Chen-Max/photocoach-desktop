@@ -279,3 +279,217 @@ def test_scroll_over_edit_controls_never_changes_parameters(editor):
     slider=w.adjustment_sliders['vibrance'];slider.setFocus()
     QTest.keyClick(slider,Qt.Key.Key_Right)
     assert w.store.current.vibrance==.01
+
+
+class _FakeRawForWbPicker:
+    """In-memory Bayer RGBG sensor with spatially varying valid neutral patches."""
+
+    def __init__(self, width=300, height=200, flip=0):
+        colors = np.tile(np.array([[0, 1], [3, 2]], dtype=np.uint8), (height // 2, width // 2))
+        yy, xx = np.mgrid[0:height, 0:width]
+        # Smoothly vary R and B across sensor so distinct positions produce distinct valid gains.
+        r_val = np.clip(1400.0 + xx * 12.0 + yy * 4.0, 600, 10000)
+        g_val = np.full((height, width), 2500.0)
+        b_val = np.clip(4500.0 - xx * 8.0 - yy * 3.0, 600, 10000)
+        data = np.where(colors == 0, r_val, np.where(colors == 2, b_val, g_val)).astype(np.uint16)
+        self.raw_image_visible = data
+        self.raw_colors_visible = colors
+        self.raw_pattern = np.array([[0, 1], [3, 2]], dtype=np.uint8)
+        self.black_level_per_channel = [64.0, 64.0, 64.0, 64.0]
+        self.white_level = 16000.0
+        self.camera_whitebalance = [2.0, 1.0, 1.5, 1.0]
+        self.color_desc = b"RGBG"
+        self.num_colors = 3
+        self.sizes = type("_Sizes", (), {"flip": flip})()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+
+def _widget_point_for_source(preview, sx: float, sy: float) -> QPoint:
+    dpr = preview.devicePixelRatioF()
+    wx = preview.width() / 2.0 + (sx - preview.center[0]) * preview.zoom / dpr
+    wy = preview.height() / 2.0 + (sy - preview.center[1]) * preview.zoom / dpr
+    return QPoint(round(wx), round(wy))
+
+
+def _click_wb_and_capture_job(w, app, target_xy: tuple[float, float], jobs: list):
+    emitted: list[tuple[float, float]] = []
+    on_pick = lambda pt: emitted.append((float(pt[0]), float(pt[1])))
+    w.preview.neutralPicked.connect(on_pick)
+    try:
+        w.pick_wb.setChecked(True)
+        for _ in range(3):
+            app.processEvents()
+        w.preview.fit()
+        for _ in range(3):
+            app.processEvents()
+        qpt = _widget_point_for_source(w.preview, target_xy[0], target_xy[1])
+        QTest.mouseClick(w.preview, Qt.MouseButton.LeftButton, pos=qpt)
+        app.processEvents()
+    finally:
+        w.preview.neutralPicked.disconnect(on_pick)
+    assert len(emitted) == 1 and len(jobs) == 1
+    return emitted[0], jobs.pop()
+
+
+def _oracle_wb(fake_raw, state, pos, *, uncropped: bool):
+    comp = Composition() if uncropped else state.composition
+    dist = 0.0 if uncropped else state.lens_corrections.distortion
+    h, w = fake_raw.raw_image_visible.shape
+    sx, sy = sensor_position((w, h), int(fake_raw.sizes.flip), comp, pos, distortion=dist)
+    rect = (slice(max(0, sy - 16), min(h, sy + 17)), slice(max(0, sx - 16), min(w, sx + 17)))
+    gains = estimate_neutral_gains(
+        fake_raw.raw_image_visible[rect],
+        fake_raw.raw_colors_visible[rect],
+        fake_raw.black_level_per_channel,
+        fake_raw.white_level,
+        fake_raw.camera_whitebalance,
+    )
+    return (sx, sy), RawOptions("custom", gains)
+
+
+@pytest.mark.parametrize("ref_mode", ["raw_baseline", "camera_as_shot"])
+def test_wb_picker_uncropped_before_uses_displayed_geometry_and_preserves_state(editor, monkeypatch, ref_mode):
+    import rawpy
+    from photocoach.lens import LensCorrections
+
+    w, app = editor
+    w.resize(900, 640)
+    w.show()
+    fake = _FakeRawForWbPicker(width=300, height=200, flip=0)
+    monkeypatch.setattr(rawpy, "imread", lambda *_a, **_kw: fake)
+    w.preview.configure_photo((300, 200))
+
+    edit_comp = Composition(crop=(0.12, 0.14, 0.80, 0.82), angle=5.0)
+    edit_lens = LensCorrections(distortion=30.0, vignetting_ev=-0.4)
+    w.store.set_parameter("composition", edit_comp)
+    w.store.set_parameter("lens_corrections", edit_lens)
+    w.store.set_parameter("exposure_ev", 0.35)
+    w.store.set_parameter("whites", 0.2)
+    w.store.set_compare(True)
+    w._compare_ref_mode = ref_mode
+    w._compare_uncropped = True
+    w.preview.set_composition(Composition(), distortion=0.0)
+    app.processEvents()
+
+    jobs = []
+    monkeypatch.setattr(w, "_queue", jobs.append)
+    pre_state = w.store.current
+    undo_len_before = len(w.store.undo_stack)
+
+    # 1. Interior valid patch in uncropped full Before must map with Composition() & distortion=0.0.
+    clicked_int, job_int = _click_wb_and_capture_job(w, app, (70.0, 55.0), jobs)
+    assert job_int.snapshot == pre_state
+    assert job_int.snapshot.composition == edit_comp
+    assert job_int.snapshot.lens_corrections == edit_lens
+
+    # Switch view away from uncropped Before before worker runs: click-time geometry must still win.
+    w._compare_uncropped = False
+    w.store.set_compare(False)
+    w.preview.set_composition(edit_comp, distortion=edit_lens.distortion)
+    stale_check_state = w.store.current
+    # State moved when compare_baseline turned off: stale guard must reject job_int.snapshot.
+    assert not w.store.accepts(job_int.snapshot)
+
+    # Worker result must match click-time uncropped oracle at full precision.
+    _, expected_int = _oracle_wb(fake, pre_state, clicked_int, uncropped=True)
+    _, wrong_edited = _oracle_wb(fake, pre_state, clicked_int, uncropped=False)
+    assert expected_int != wrong_edited
+    actual_int = job_int.function()
+    assert actual_int == expected_int
+    assert w.store.current == stale_check_state
+
+    # Now verify stale guard rejects the obsolete job, while a fresh click applies & supports Undo/Redo.
+    w._active = (None, job_int)
+    w._done(actual_int, None)
+    assert w.store.current == stale_check_state
+
+    w.store.set_compare(True)
+    w._compare_uncropped = True
+    w.preview.set_composition(Composition(), distortion=0.0)
+    pre_fresh = w.store.current
+    clicked_fresh, job_fresh = _click_wb_and_capture_job(w, app, (70.0, 55.0), jobs)
+    _, expected_fresh = _oracle_wb(fake, pre_fresh, clicked_fresh, uncropped=True)
+    assert job_fresh.snapshot == pre_fresh
+    res_fresh = job_fresh.function()
+    assert res_fresh == expected_fresh
+    w._active = (None, job_fresh)
+    w._done(res_fresh, None)
+    assert w.store.current.raw_options == expected_fresh
+    assert w.store.current.composition == edit_comp
+    assert w.store.current.lens_corrections == edit_lens
+    assert w.store.current.exposure_ev == 0.35
+    assert w.store.current.whites == 0.2
+    assert not w.store.current.compare_baseline
+
+    # Undo restores camera WB without altering saved geometry or other edits; Redo restores exact gains.
+    w.undo()
+    assert w.store.current.raw_options == RawOptions()
+    assert w.store.current.composition == edit_comp
+    assert w.store.current.lens_corrections == edit_lens
+    w.redo()
+    assert w.store.current.raw_options == expected_fresh
+    assert len(w.store.undo_stack) == undo_len_before + 1
+
+    # 2. Valid patch in uncropped margin (outside cropped output_size) must be accepted, not rejected OOB.
+    w.store.set_compare(True)
+    w._compare_uncropped = True
+    w.preview.set_composition(Composition(), distortion=0.0)
+    ow, oh = output_size((300, 200), edit_comp)
+    assert oh + 25 < 200
+    pre_margin = w.store.current
+    clicked_margin, job_margin = _click_wb_and_capture_job(w, app, (150.0, oh + 25.0), jobs)
+    _, expected_margin = _oracle_wb(fake, pre_margin, clicked_margin, uncropped=True)
+    assert job_margin.snapshot == pre_margin
+    assert job_margin.function() == expected_margin
+    w._wb_sampling = False
+    w.pick_wb.setEnabled(True)
+
+
+def test_wb_picker_aligned_after_and_snapshot_controls_keep_edited_geometry(editor, monkeypatch):
+    import rawpy
+    from photocoach.lens import LensCorrections
+
+    w, app = editor
+    w.resize(900, 640)
+    w.show()
+    fake = _FakeRawForWbPicker(width=300, height=200, flip=0)
+    monkeypatch.setattr(rawpy, "imread", lambda *_a, **_kw: fake)
+    w.preview.configure_photo((300, 200))
+
+    edit_comp = Composition(crop=(0.12, 0.14, 0.80, 0.82), angle=5.0)
+    edit_lens = LensCorrections(distortion=30.0)
+    w.save_named_snapshot("base-snap")
+    snap = w.store.snapshots[0]
+    snap_id = snap.id
+    w.store.set_parameter("composition", edit_comp)
+    w.store.set_parameter("lens_corrections", edit_lens)
+    assert snap.values.composition != edit_comp
+    assert snap.values.lens_corrections.distortion != edit_lens.distortion
+    jobs = []
+    monkeypatch.setattr(w, "_queue", jobs.append)
+
+    for mode_name in ("aligned_before", "after_view", "snapshot_ab"):
+        w.store.set_compare_snapshot(None)
+        if mode_name == "aligned_before":
+            w.store.set_compare(True)
+            w._compare_uncropped = False
+        elif mode_name == "after_view":
+            w.store.set_compare(False)
+            w._compare_uncropped = True
+        else:
+            w.store.set_compare(False)
+            w.store.set_compare_snapshot(snap_id)
+            w._compare_uncropped = True
+        w.preview.set_composition(edit_comp, distortion=edit_lens.distortion)
+        pre = w.store.current
+        clicked, job = _click_wb_and_capture_job(w, app, (70.0, 55.0), jobs)
+        _, expected = _oracle_wb(fake, pre, clicked, uncropped=False)
+        assert job.snapshot == pre
+        assert job.function() == expected, mode_name
+        w._wb_sampling = False
+        w.pick_wb.setEnabled(True)

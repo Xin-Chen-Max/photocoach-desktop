@@ -247,7 +247,12 @@ def test_missing_engine_and_port_conflict(monkeypatch, tmp_path):
     engine = runtime.LocalRuntime(runtime.LocalSettingsStore(tmp_path / "local.json"))
     cfg = runtime.LocalConfig(model_dir=str(tmp_path / "models"))
     monkeypatch.setattr(runtime, "find_ollama", lambda: None)
+    # Explicitly model a missing service; the host may already run Ollama.
+    monkeypatch.setattr(runtime, "probe_existing_ollama", lambda *a, **k: "")
     with pytest.raises(RuntimeError, match="not installed"):
+        engine.start(cfg, threading.Event())
+    monkeypatch.setattr(runtime, "probe_existing_ollama", lambda *a, **k: "0.40.16")
+    with pytest.raises(RuntimeError, match="Existing local Ollama service"):
         engine.start(cfg, threading.Event())
     monkeypatch.setattr(runtime, "find_ollama", lambda: str(Path(__file__)))
     class Occupied:
