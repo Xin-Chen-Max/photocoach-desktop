@@ -2206,10 +2206,14 @@ def test_mainwindow_histogram_channel_readout_and_zero_worker_rgb_clipping_toggl
     px[90:91, :1] = (0, 255, 0)   # 0.01% G-only (<0.1% formatting!)
     px[95:, :20] = (0, 0, 0)      # 1% all-0 black floor
     window.preview.configure_photo((100, 100))
+    # Fit enlarges the tiny 100x100 buffer past 1:1, so toolbar reflow on language
+    # switch would legitimately schedule a detail render; keep view below 1:1 instead.
+    window.preview.set_zoom(0.5)
     window.preview.display(px)
     hist = histogram_from_pixels(px)
     window.histogram.display(hist)
     application.processEvents()
+    assert not window.preview.needs_detail()
 
     assert "RGB 255" in window.histogram.limits.text()
     assert "R 10.0%" in window.histogram.limits.text()
