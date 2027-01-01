@@ -1,13 +1,14 @@
 # Release notes
 
-## Unreleased — reliability integration candidate
+## 0.12.3 (2026-12-31)
 
 - Preserve RAW identity across decode, camera comparison and batch export; reject replaced sources instead of mixing old and new pixels or metadata. Save portable relative RAW references when the RAW is within the project folder.
 - Align editor and Coach reduced/detail previews with whole-region rendering, including non-divisible dimensions, all eight LibRaw orientation cases, native heal/clone color-aberration sampling, and edge-aware mask overlays.
 - Strengthen the Coach verification gate for explicit brightness goals, foreground protection, warmth/style preservation, and magnitude limits on curve, detail, lens and grading changes. Improve flat-patch noise measurement and Bayer highlight estimates.
 - Make current-only requests respect the comparison privacy setting throughout multi-turn tools; refresh batch style-memory preferences at start/retry, preserve undo/redo integrity, and bound the optional GPU probe.
-- Expand synthetic regression tests and isolated-wheel checks. This branch is an integration candidate, not a new published release; native GPU, live-provider behavior and cross-platform output quality require their own checks.
+- Expand synthetic regression tests and isolated-wheel checks. Native GPU, live-provider behavior and cross-renderer color accuracy require their own checks.
 
+- Redact complete diagnostic filesystem paths when directory names contain dots or spaces, with regression coverage for Windows, UNC and POSIX styles.
 - Correct neutral white-balance sampling geometry when viewing the uncropped Before baseline, while preserving saved edit state. Add an offline preview/export pixel comparison harness and regression tests.
 
 ## 0.12.2 (2026-12-28)

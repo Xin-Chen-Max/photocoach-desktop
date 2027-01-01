@@ -53,6 +53,23 @@ def test_trace_store_sanitizes_rotates_and_otel_falls_back(tmp_path):
     assert isinstance(export_otel_spans("run-0", spans, {"turns": 1}), bool)
 
 
+def test_trace_sanitizes_dotted_and_spaced_path_components():
+    # Synthetic paths only: intermediate dots or spaces are not a file boundary.
+    paths = (
+        r"E:\Synthetic\v0.12.3-verified\PrivateClient\Alice\My Shot.ARW",
+        "/tmp/v0.12.3-verified/PrivateClient/Alice/My Shot.NEF",
+        r"\\server\share\v0.12.3-verified\PrivateClient\Alice\My Shot.ARW",
+        r"E:\Synthetic\release.v1 folder\PrivateClient\Alice\My Shot.ARW",
+        "/tmp/release.v1 folder/PrivateClient/Alice/My Shot.NEF",
+    )
+    for path in paths:
+        for literals in ((), (path,)):
+            cleaned = sanitize_trace_value(f"Read {path}. ok", forbidden_literals=literals)
+            for token in ("PrivateClient", "Alice", "My Shot", "v0.12.3", "release.v1", "folder"):
+                assert token not in cleaned
+            assert cleaned.endswith(". ok")
+
+
 def test_trace_store_hardened_sanitization_diagnostics_and_fake_otel(tmp_path, monkeypatch):
     secret_path = Path(r"C:\Users\ExampleUser\Private Shoot\7C204108.ARW")
     secret_hash = "0123456789abcdef" * 4

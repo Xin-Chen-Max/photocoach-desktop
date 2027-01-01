@@ -34,13 +34,13 @@ All edits below run through PhotoCoach's non-destructive linear/sRGB RAW pipelin
 
 ## Download (Windows & macOS)
 
-- **Windows 64-bit (`v0.12.2`)**: Download **`PhotoCoach-0.12.2-win64.zip`** and `SHA256SUMS.txt` from the [v0.12.2 release](https://github.com/Xin-Chen-Max/photocoach-desktop/releases/tag/v0.12.2) — extract the entire ZIP and run **PhotoCoach/PhotoCoach.exe** (keep `_internal` beside it).
-- **macOS Apple Silicon (`arm64`, `v0.12.2`)**: Download **`PhotoCoach-0.12.2-macos-arm64.dmg`** and `SHA256SUMS.txt` from the [v0.12.2 release](https://github.com/Xin-Chen-Max/photocoach-desktop/releases/tag/v0.12.2) — open the DMG and drag `PhotoCoach.app` into `Applications`.
+- **Windows 64-bit (`v0.12.3`)**: Download **`PhotoCoach-0.12.3-win64.zip`** and `SHA256SUMS.txt` from the [v0.12.3 release](https://github.com/Xin-Chen-Max/photocoach-desktop/releases/tag/v0.12.3) — extract the entire ZIP and run **PhotoCoach/PhotoCoach.exe** (keep `_internal` beside it).
+- **macOS Apple Silicon (`arm64`, `v0.12.3`)**: Download **`PhotoCoach-0.12.3-macos-arm64.dmg`** and `SHA256SUMS.txt` from the [v0.12.3 release](https://github.com/Xin-Chen-Max/photocoach-desktop/releases/tag/v0.12.3) — open the DMG and drag `PhotoCoach.app` into `Applications`.
   - *macOS first launch (ad-hoc signed)*: open **System Settings → Privacy & Security → Open Anyway**, or run `xattr -dr com.apple.quarantine /Applications/PhotoCoach.app`.
   - App data lives in `%LOCALAPPDATA%\PhotoCoach\` (Windows), `~/Library/Application Support/PhotoCoach/` (macOS), or `$XDG_DATA_HOME/PhotoCoach` (Linux). Saved cloud API keys use Windows Credential Manager on Windows and **macOS Keychain** on macOS (or remain session-only in memory).
 - Python and required image/UI libraries are bundled; Ollama and AI model weights are separate. Verify downloads against `SHA256SUMS.txt`.
 
-> Current release: **0.12.2** · Project schema **15** / pipeline **`phase1-sdr-srgb-v15`** · Offline tests: **2,281 passed, 4 skipped** · Eval benchmark: **101 scenarios / 30 categories** (`v1 26.7% -> v2 100.0%`). Built automatically by [`.github/workflows/release-desktop.yml`](.github/workflows/release-desktop.yml) on `windows-latest` + `macos-15`.
+> Current release: **0.12.3** · Project schema **15** / pipeline **`phase1-sdr-srgb-v15`** · Offline tests: **2,659 passed, 4 skipped (Windows)** · Eval benchmark: **101 scenarios / 30 categories** (`v1 26.7% -> v2 100.0%`). Built automatically by [`.github/workflows/release-desktop.yml`](.github/workflows/release-desktop.yml) on `windows-latest` + `macos-15`.
 
 ## Key Features
 

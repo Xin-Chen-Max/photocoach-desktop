@@ -62,9 +62,9 @@ _KEY_PATTERNS: tuple[re.Pattern[str], ...] = (
 _FULL_PATH_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?<=\")(?:[A-Za-z]:[\\/]|(?:\\\\|//)[^\s\\/:\"'<>|]+[\\/]|/(?:Users|home|etc|var|tmp|mnt|Volumes|opt|media|srv|root)/|~/)[^\"\r\n]+(?=\")"),
     re.compile(r"(?<=')(?:[A-Za-z]:[\\/]|(?:\\\\|//)[^\s\\/:\"'<>|]+[\\/]|/(?:Users|home|etc|var|tmp|mnt|Volumes|opt|media|srv|root)/|~/)[^'\r\n]+(?=')"),
-    re.compile(r"(?<![A-Za-z0-9_])(?:[A-Za-z]:[\\/]|(?:\\\\|//)[^\s\\/:\"'<>|]+[\\/])[^\r\n:\"'<>|]{0,220}?\.[A-Za-z0-9]{1,12}(?=$|[\s\"')\],;:.!?])"),
-    re.compile(r"(?<![A-Za-z0-9_])/(?:Users|home|etc|var|tmp|mnt|Volumes|opt|media|srv|root)/[^\r\n:\"'<>|]{0,220}?\.[A-Za-z0-9]{1,12}(?=$|[\s\"')\],;:.!?])"),
-    re.compile(r"(?<![A-Za-z0-9_])~/[^\r\n:\"'<>|]{0,220}?\.[A-Za-z0-9]{1,12}(?=$|[\s\"')\],;:.!?])"),
+    re.compile(r"(?<![A-Za-z0-9_])(?:[A-Za-z]:[\\/]|(?:\\\\|//)[^\s\\/:\"'<>|]+[\\/])[^\r\n:\"'<>|]{0,220}\.[A-Za-z0-9]{1,12}(?=$|[\s\"')\],;!?]|[.:](?=$|[\s\"')\],;!?]))"),
+    re.compile(r"(?<![A-Za-z0-9_])/(?:Users|home|etc|var|tmp|mnt|Volumes|opt|media|srv|root)/[^\r\n:\"'<>|]{0,220}\.[A-Za-z0-9]{1,12}(?=$|[\s\"')\],;!?]|[.:](?=$|[\s\"')\],;!?]))"),
+    re.compile(r"(?<![A-Za-z0-9_])~/[^\r\n:\"'<>|]{0,220}\.[A-Za-z0-9]{1,12}(?=$|[\s\"')\],;!?]|[.:](?=$|[\s\"')\],;!?]))"),
 )
 _FALLBACK_PATH_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?<![A-Za-z0-9_])(?:[A-Za-z]:[\\/]|(?:\\\\|//)[^\s\\/:\"'<>|]+[\\/])(?:[^\r\n\\/:\"'<>|]+[\\/])*[^\s\"'<>|]+"),

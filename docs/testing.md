@@ -1,6 +1,8 @@
 # Testing and verification
 
-## Current release: 0.12.2 (Schema 15 / `phase1-sdr-srgb-v15`)
+## Current release: 0.12.3 (Schema 15 / `phase1-sdr-srgb-v15`)
+
+Version 0.12.3 integrates RAW identity and preview/export consistency fixes, neutral white-balance geometry, AI verification and privacy improvements, and expanded offline regressions. See the changelog for details.
 
 The `0.12.2` release includes Gallery Home with interactive *Morning Alpenglow* comparison, Focus view, compact `< 1140 px` layout, 40 precision sliders (`F2` / `Return` on macOS) with held-key Undo, Ollama NDJSON streaming, OpenAI `prompt_cache_key` & `cached_input_tokens`, loopback-only OpenTelemetry / Phoenix export, `PerRunRenderCache`, Auto trial-exhaustion pruning, backlit selected-region dark-foreground conflict protection, scene-specific style memory, diverse candidate ranking, multi-turn batch warning gating, Windows `MAX_PATH`-safe `TraceStore`, macOS Keychain & DMG support, and the 6 P3 fixes (**2,281 passed, 4 skipped** offline).
 
@@ -40,7 +42,7 @@ python scripts/verify_auto_coach_layout.py --output verification-runs/auto-coach
 ```powershell
 python -m pip install -r requirements-build.txt
 python scripts/build_windows.py --output dist/win64
-python scripts/verify_windows_bundle.py dist/win64/PhotoCoach-0.12.2-win64.zip verification-runs/bundle --raw path/to/sample.ARW
+python scripts/verify_windows_bundle.py dist/win64/PhotoCoach-0.12.3-win64.zip verification-runs/bundle --raw path/to/sample.ARW
 ```
 
 ## Evidence limits
