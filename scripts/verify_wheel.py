@@ -294,7 +294,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication
 from PySide6.QtGui import QFontDatabase
 assert Path(photocoach.__file__).is_relative_to(Path(sys.argv[1]))
-assert photocoach.__version__ == "0.12.3"
+assert photocoach.__version__ == "0.12.4"
 app=QApplication([])
 QFontDatabase.addApplicationFont("C:/Windows/Fonts/segoeui.ttf")
 QFontDatabase.addApplicationFont("C:/Windows/Fonts/msyh.ttc")

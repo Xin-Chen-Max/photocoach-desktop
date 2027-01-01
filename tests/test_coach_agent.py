@@ -1789,6 +1789,77 @@ def test_color_balance_grounding_zones_intents_presets_and_scoring():
     assert "before_color_balance" in ev_ctx
 
 
+def test_skin_protection_chroma_controls_whole_and_roi():
+    import math
+    from photocoach.coach import validate_coach_roi
+    from photocoach.coach_agent import build_reflexion_prompt_summary, evaluate_trial_candidate
+
+    wf = parse_plan(workflow(checks=[dict(region="center", metric="visual", direction="visual",
+                                         expectation="Verify skin tones stay natural.")]))
+
+    def _run_case(side: int, param: str, value: float, *, protect: bool):
+        h, w = 120, 160
+        y0, x0 = (h - side) // 2, (w - side) // 2
+        lin = np.full((h, w, 3), 0.18, dtype=np.float32)
+        lin[y0:y0 + side, x0:x0 + side] = (0.38, 0.20, 0.13)
+        st = StateStore()
+        st.activate(Path("skin_chroma.ARW"), "skin-chroma-hash", base_rendering="natural_v1")
+        if protect:
+            st.set_parameter("goal", "Keep skin tones natural")
+        assert st.current.values.color_grading.is_identity
+        assert st.current.values.raw_options.wb_mode != "custom"
+        before = quantize_srgb(render_edit(lin, st.current.values))
+        roi = validate_coach_roi([x0 / w, y0 / h, (x0 + side) / w, (y0 + side) / h])
+        assert roi is not None
+        req = build_request(st.current, st.current, st.events, before, before, roi=roi, source_size=(w, h))
+        acts = resolve_actions([{"operation": "set", "parameter": param, "value": value}], st.current.values)
+        rep, md = evaluate_trial_candidate(req, wf, acts, lambda ev: quantize_srgb(render_edit(lin, ev)))
+        return rep, md, build_reflexion_prompt_summary(rep, md)
+
+    strong_cases = [
+        ("saturation", 1.5, 15.92),
+        ("vibrance", 0.9, 11.00),
+        ("color_mixer.orange.saturation", 60.0, 13.33),
+    ]
+    for side, expected_issue in ((48, "skin_tone_shift"), (8, "roi_skin_tone_shift")):
+        for param, value, expected_shift in strong_cases:
+            rep, md, refl = _run_case(side, param, value, protect=True)
+            assert rep.can_apply is True
+            cb_g = md.get("color_balance_grounding")
+            assert isinstance(cb_g, dict) and cb_g["guard_triggered"] is True
+            assert cb_g["color_balance_changed"] is False
+            assert cb_g["triggered_issues"] == [expected_issue]
+            measured_shift = (
+                cb_g["skin_shift_ab"] if side == 48 else md["roi_color_balance"]["skin_shift_ab"]
+            )
+            assert math.isclose(measured_shift, expected_shift, abs_tol=0.05)
+            assert rep.score is not None and rep.score.color_balance_penalty >= 11.0
+            assert refl["needs_repair"] is True
+            skin_notices = [(en, zh) for en, zh in rep.notices if "skin" in en.lower() and "肤色" in zh]
+            assert skin_notices
+            for en, zh in skin_notices:
+                low = en.lower()
+                assert "grading" not in low and "white balance" not in low and " wb" not in low
+                assert "分级" not in zh and "白平衡" not in zh
+
+        # Mild chroma change stays clean even with explicit skin protection
+        rep_m, md_m, refl_m = _run_case(side, "saturation", 1.03, protect=True)
+        assert rep_m.can_apply is True and not md_m["warnings"]
+        assert rep_m.score is not None and rep_m.score.color_balance_penalty == 0.0
+        assert refl_m["needs_repair"] is False
+        cb_m = md_m.get("color_balance_grounding")
+        assert not (isinstance(cb_m, dict) and cb_m.get("guard_triggered"))
+
+    # Without explicit skin protection request, plain saturation stays clean
+    rep_np, md_np, refl_np = _run_case(48, "saturation", 1.5, protect=False)
+    assert rep_np.can_apply is True and not md_np["warnings"]
+    assert rep_np.score is not None and rep_np.score.color_balance_penalty == 0.0
+    assert refl_np["needs_repair"] is False
+    cb_np = md_np.get("color_balance_grounding")
+    assert isinstance(cb_np, dict) and cb_np["guard_triggered"] is False
+    assert cb_np["triggered_issues"] == []
+
+
 def test_local_mask_stack_grounding_and_replay():
     import dataclasses
     from photocoach.coach import validate_coach_roi

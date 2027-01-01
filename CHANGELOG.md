@@ -1,5 +1,10 @@
 # Release notes
 
+## 0.12.4 (2026-12-31)
+
+- When natural skin tones are explicitly requested, flag substantial warm skin-like color shifts from saturation, vibrance, or Color Mixer trials, including selected regions. Feed warnings into the existing scoring and repair loop so gentler candidates can rank higher. Manual Apply remains available; renderer and thresholds are unchanged.
+- Add failing-before/passing-after synthetic regressions covering whole-image and selected-region cases, mild adjustments, and generic requests. No claim of face detection or universal color accuracy.
+
 ## 0.12.3 (2026-12-31)
 
 - Preserve RAW identity across decode, camera comparison and batch export; reject replaced sources instead of mixing old and new pixels or metadata. Save portable relative RAW references when the RAW is within the project folder.

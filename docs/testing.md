@@ -1,6 +1,8 @@
 # Testing and verification
 
-## Current release: 0.12.3 (Schema 15 / `phase1-sdr-srgb-v15`)
+## Current release: 0.12.4 (Schema 15 / `phase1-sdr-srgb-v15`)
+
+Version 0.12.4 adds an explicit natural-skin-tone check for saturation, vibrance and Color Mixer trials, including selected regions. It ranks gentler candidates when a significant skin-like color shift is detected. This advisory heuristic is verified with synthetic fixtures, not face detection or a guarantee of real-photo color accuracy. The renderer is unchanged.
 
 Version 0.12.3 integrates RAW identity and preview/export consistency fixes, neutral white-balance geometry, AI verification and privacy improvements, and expanded offline regressions. See the changelog for details.
 
@@ -42,7 +44,7 @@ python scripts/verify_auto_coach_layout.py --output verification-runs/auto-coach
 ```powershell
 python -m pip install -r requirements-build.txt
 python scripts/build_windows.py --output dist/win64
-python scripts/verify_windows_bundle.py dist/win64/PhotoCoach-0.12.3-win64.zip verification-runs/bundle --raw path/to/sample.ARW
+python scripts/verify_windows_bundle.py dist/win64/PhotoCoach-0.12.4-win64.zip verification-runs/bundle --raw path/to/sample.ARW
 ```
 
 ## Evidence limits

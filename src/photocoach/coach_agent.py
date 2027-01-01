@@ -1014,6 +1014,11 @@ def evaluate_trial_candidate(request, plan: AgentPlan, actions, render: Callable
             "guard_triggered": bool(triggered_curve_issues),
         }
 
+    chroma_changed = (
+        candidate.saturation != baseline.saturation
+        or candidate.vibrance != baseline.vibrance
+        or candidate.color_mixer != baseline.color_mixer
+    )
     color_guard_active = bool(
         same_geometry
         and (
@@ -1021,11 +1026,7 @@ def evaluate_trial_candidate(request, plan: AgentPlan, actions, render: Callable
             or candidate.raw_options != baseline.raw_options
             or (
                 (not candidate.color_grading.is_identity or candidate.raw_options.wb_mode == "custom")
-                and (
-                    candidate.saturation != baseline.saturation
-                    or candidate.vibrance != baseline.vibrance
-                    or candidate.color_mixer != baseline.color_mixer
-                )
+                and chroma_changed
             )
         )
     )
@@ -1043,7 +1044,20 @@ def evaluate_trial_candidate(request, plan: AgentPlan, actions, render: Callable
             goal=request.goal,
             question=getattr(request, "question", ""),
         )
-        whole_cb_issues = list(whole_cb["issues"]) if color_guard_active else []
+        skin_chroma_guard_active = bool(
+            not color_guard_active
+            and chroma_changed
+            and whole_cb["skin_protect_intent"]
+        )
+        whole_cb_issues = (
+            list(whole_cb["issues"])
+            if color_guard_active
+            else (
+                ["skin_tone_shift"]
+                if skin_chroma_guard_active and "skin_tone_shift" in whole_cb["issues"]
+                else []
+            )
+        )
         if color_guard_active:
             if "wb_grading_conflict" in whole_cb_issues:
                 triggered_cb_issues.append("wb_grading_conflict")
@@ -1105,6 +1119,20 @@ def evaluate_trial_candidate(request, plan: AgentPlan, actions, render: Callable
                     )
                 notices.append((en, zh))
                 warnings.append(en)
+        elif skin_chroma_guard_active and "skin_tone_shift" in whole_cb_issues:
+            triggered_cb_issues.append("skin_tone_shift")
+            sk = whole_cb["skin_tone"]
+            en = (
+                f"Saturation, vibrance, or Color Mixer shifts warm skin-tone pixels by Δab={sk['shift_ab']:.1f} "
+                f"(Δa*={sk['delta_a']:+.1f}, Δb*={sk['delta_b']:+.1f}); dial back chroma or orange/red mixer adjustments "
+                "to keep skin tones natural."
+            )
+            zh = (
+                f"饱和度、自然饱和度或混色器使肤色区域发生明显偏移（Δab={sk['shift_ab']:.1f}，Δa*={sk['delta_a']:+.1f}，"
+                f"Δb*={sk['delta_b']:+.1f}）；请适度回调饱和度或橙/红混色以保持肤色自然。"
+            )
+            notices.append((en, zh))
+            warnings.append(en)
 
         if raw_roi is not None:
             from .coach import validate_coach_roi
@@ -1133,7 +1161,7 @@ def evaluate_trial_candidate(request, plan: AgentPlan, actions, render: Callable
                     sk_a_lim=2.8,
                 )
                 roi_sk_bad = bool(
-                    color_guard_active
+                    (color_guard_active or skin_chroma_guard_active)
                     and roi_sk["available"]
                     and (
                         roi_sk["delta_a"] < -2.8
@@ -1162,14 +1190,25 @@ def evaluate_trial_candidate(request, plan: AgentPlan, actions, render: Callable
                 )
                 if roi_sk_bad and "skin_tone_shift" not in triggered_cb_issues:
                     triggered_cb_issues.append("roi_skin_tone_shift")
-                    en = (
-                        f"Selected ROI skin tones shift significantly (Δab={roi_sk['shift_ab']:.1f}, "
-                        f"Δa*={roi_sk['delta_a']:+.1f}); isolate grading away from midtone skin."
-                    )
-                    zh = (
-                        f"所选区域（ROI）内肤色明显偏色（Δab={roi_sk['shift_ab']:.1f}，Δa*={roi_sk['delta_a']:+.1f}）；"
-                        "请减少对中间调肤色的染色。"
-                    )
+                    if skin_chroma_guard_active:
+                        en = (
+                            f"Selected ROI skin tones shift significantly under saturation, vibrance, or Color Mixer "
+                            f"(Δab={roi_sk['shift_ab']:.1f}, Δa*={roi_sk['delta_a']:+.1f}); dial back chroma or "
+                            "orange/red mixer adjustments to keep skin tones natural."
+                        )
+                        zh = (
+                            f"所选区域（ROI）内肤色在饱和度、自然饱和度或混色器调整下明显偏移（Δab={roi_sk['shift_ab']:.1f}，"
+                            f"Δa*={roi_sk['delta_a']:+.1f}）；请适度回调饱和度或橙/红混色以保持肤色自然。"
+                        )
+                    else:
+                        en = (
+                            f"Selected ROI skin tones shift significantly (Δab={roi_sk['shift_ab']:.1f}, "
+                            f"Δa*={roi_sk['delta_a']:+.1f}); isolate grading away from midtone skin."
+                        )
+                        zh = (
+                            f"所选区域（ROI）内肤色明显偏色（Δab={roi_sk['shift_ab']:.1f}，Δa*={roi_sk['delta_a']:+.1f}）；"
+                            "请减少对中间调肤色的染色。"
+                        )
                     notices.append((en, zh))
                     warnings.append(en)
                 if roi_ng_bad and "neutral_gray_shift" not in triggered_cb_issues:
@@ -1200,7 +1239,7 @@ def evaluate_trial_candidate(request, plan: AgentPlan, actions, render: Callable
                 f"三向色彩分级（{whole_cb['dominant_cast'].replace('_', ' ')}）符合指定创意风格，且未明显破坏中性灰或肤色平衡。",
             ))
 
-        if color_guard_active or whole_cb["color_balance_kind"] != "neutral":
+        if color_guard_active or triggered_cb_issues or whole_cb["color_balance_kind"] != "neutral":
             color_balance_doc = {
                 "color_balance_changed": bool(color_guard_active),
                 "color_balance_kind": whole_cb["color_balance_kind"],
