@@ -2266,6 +2266,43 @@ def test_candidate_rank_key_edit_distance_and_diversity_ledger():
     assert "similar to Trial #1" in refl["instruction"]
 
 
+def test_candidate_edit_distance_counts_detail_masking_only_when_sharpening_active():
+    from photocoach.coach_actions import resolve_actions
+    from photocoach.coach_scoring import (
+        NEAR_DUPLICATE_DISTANCE, AgentPlan, AgentReport, TrialCandidate, TrialScore,
+        candidate_edit_distance, find_near_duplicate,
+    )
+    from photocoach.state import EditValues
+
+    base = EditValues(base_rendering="natural_v1")
+    plan = AgentPlan("recommend", "Sharpen", (), (), "Review pixels")
+    score = TrialScore(total=85.0, checks_score=80.0, clipping_penalty=0.0, halo_penalty=0.0, goal_alignment=4.0,
+                       passed_checks=1, total_checks=1, warnings_count=0, failed_checks_count=0,
+                       curve_penalty=0.0, color_balance_penalty=0.0)
+
+    def det(idx, sharpening, masking, nr=None):
+        items = [{"operation": "set", "parameter": "detail.sharpening", "value": sharpening},
+                 {"operation": "set", "parameter": "detail.masking", "value": masking}]
+        if nr is not None:
+            items.append({"operation": "set", "parameter": "detail.luminance_nr", "value": nr})
+        return TrialCandidate(idx, resolve_actions(items, base, (100, 100)), plan,
+                              AgentReport("review", True), {}, score)
+
+    # Masking changes the sharpened pixels, so masking-only differences are distinct candidates.
+    a, b = det(1, 40, 0), det(2, 40, 80)
+    assert candidate_edit_distance(a, b) == pytest.approx(0.8)
+    assert candidate_edit_distance(det(1, 40, 10), det(2, 40, 100)) == pytest.approx(0.9)
+    assert find_near_duplicate(b, [a]) == (None, pytest.approx(0.8))
+
+    # Negative controls.
+    assert candidate_edit_distance(det(1, 40, 20), det(2, 40, 20)) == 0.0
+    assert candidate_edit_distance(det(1, 40, 20), det(2, 60, 20)) == pytest.approx(0.2)
+    assert candidate_edit_distance(det(1, 40, 20, nr=0), det(2, 40, 20, nr=50)) == pytest.approx(0.5)
+    assert 0.0 < candidate_edit_distance(det(1, 40, 20), det(2, 41, 20)) < NEAR_DUPLICATE_DISTANCE
+    # Without sharpening, masking is a render no-op and must stay invisible to the distance.
+    assert candidate_edit_distance(det(1, 0, 0, nr=30), det(2, 0, 90, nr=30)) == 0.0
+
+
 def test_dark_foreground_conflict_gate_thresholds_intent_and_repair():
     from photocoach.coach import build_request
     from photocoach.coach_actions import _selected_spotlight_override, resolve_actions

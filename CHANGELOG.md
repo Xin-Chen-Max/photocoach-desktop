@@ -1,5 +1,10 @@
 # Release notes
 
+## 0.12.5 (2027-01-01)
+
+- Count detail edge masking in trial distance when sharpening is active. Masking-only alternatives are no longer incorrectly treated as duplicates; no-sharpening masking remains a no-op.
+- Add a synthetic regression and negative controls for duplicate detection, sharpening, and noise reduction. No renderer or color-processing changes.
+
 ## 0.12.4 (2026-12-31)
 
 - When natural skin tones are explicitly requested, flag substantial warm skin-like color shifts from saturation, vibrance, or Color Mixer trials, including selected regions. Feed warnings into the existing scoring and repair loop so gentler candidates can rank higher. Manual Apply remains available; renderer and thresholds are unchanged.

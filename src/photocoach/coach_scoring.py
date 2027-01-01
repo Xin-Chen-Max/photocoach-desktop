@@ -965,6 +965,13 @@ def candidate_edit_distance(first: TrialCandidate, second: TrialCandidate) -> fl
                 a = float(getattr(v1, attr, 0.0)) if v1 is not None else 0.0
                 b = float(getattr(v2, attr, 0.0)) if v2 is not None else 0.0
                 deltas.append(abs(a - b) / sc)
+            # Masking only changes pixels while sharpening is active.
+            sharp1 = float(getattr(v1, "sharpening", 0.0)) if v1 is not None else 0.0
+            sharp2 = float(getattr(v2, "sharpening", 0.0)) if v2 is not None else 0.0
+            if max(sharp1, sharp2) > 0.0:
+                mask1 = float(getattr(v1, "masking", 0.0)) if v1 is not None else 0.0
+                mask2 = float(getattr(v2, "masking", 0.0)) if v2 is not None else 0.0
+                deltas.append(abs(mask1 - mask2) / 100.0)
         elif key == "composition":
             ang1 = float(getattr(v1, "angle", 0.0)) if v1 is not None else 0.0
             ang2 = float(getattr(v2, "angle", 0.0)) if v2 is not None else 0.0
