@@ -1,5 +1,10 @@
 # Release notes
 
+## 0.12.9 (2027-01-02)
+
+- Avoid redundant native preview renders when returning from Compare or toggling clipping indicators on unchanged edits, reusing only exact, read-only cached frames.
+- Added cache identity and negative-control tests for changed edits, sampling steps, partial regions and same-size coach previews. Tested RAW output remains pixel-identical; cached revisits are faster, new-edit latency is largely unchanged.
+
 ## 0.12.8 (2027-01-02)
 
 - Reduce temporary memory for wide detail renders using overlapped horizontal tiles while preserving bit-exact float and 8/16-bit output in tested cases.

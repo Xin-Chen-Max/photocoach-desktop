@@ -243,6 +243,9 @@ class PreviewEngine:
         self._histogram = None
         self._histogram_cache: OrderedDict[tuple, dict] = OrderedDict()
         self._preview_cache: OrderedDict[tuple, np.ndarray] = OrderedDict()
+        self._detail_provenance: dict[
+            tuple, tuple[tuple[int, int], int, weakref.ReferenceType, weakref.ReferenceType]
+        ] = {}
         self.preview_cache_hits = 0
         self.histogram_reuse_hits = 0
         self._adjusting_key = None
@@ -263,6 +266,7 @@ class PreviewEngine:
         self._histogram = None
         self._histogram_cache.clear()
         self._preview_cache.clear()
+        self._detail_provenance.clear()
 
     @property
     def retained_bytes(self) -> int:
@@ -329,6 +333,7 @@ class PreviewEngine:
         for old_key in list(self._preview_cache):
             if old_key[0] != photo_id:
                 del self._preview_cache[old_key]
+                self._detail_provenance.pop(old_key, None)
         if pixels.nbytes > PREVIEW_CACHE_MAX_BYTES:
             return
         key = self._preview_cache_key(photo, values)
@@ -340,12 +345,56 @@ class PreviewEngine:
         stored = pixels if not pixels.flags.writeable else pixels.copy()
         stored.setflags(write=False)
         self._preview_cache[key] = stored
+        self._detail_provenance.pop(key, None)
         self._preview_cache.move_to_end(key)
         while self._preview_cache and (
             len(self._preview_cache) > PREVIEW_CACHE_MAX_ENTRIES
             or self.preview_cache_bytes > PREVIEW_CACHE_MAX_BYTES
         ):
-            self._preview_cache.popitem(last=False)
+            evicted_key, _ = self._preview_cache.popitem(last=False)
+            self._detail_provenance.pop(evicted_key, None)
+
+    def _cached_detail_frame(self, photo, values: EditValues, request: DetailRequest) -> np.ndarray | None:
+        if (
+            photo.half_size
+            or type(request.step) is not int
+            or request.step < 1
+            or request.rect != (0, 0, *request.full_size)
+            or output_size((photo.linear_rgb.shape[1], photo.linear_rgb.shape[0]), values.composition) != request.full_size
+        ):
+            return None
+        key = self._preview_cache_key(photo, values)
+        prov = self._detail_provenance.get(key)
+        cached = self._preview_cache.get(key)
+        if prov is None or cached is None:
+            return None
+        full_size, step, src_ref, px_ref = prov
+        if (
+            full_size != request.full_size
+            or step != request.step
+            or src_ref() is not photo.linear_rgb
+            or px_ref() is not cached
+            or cached.dtype != np.uint8
+            or cached.flags.writeable
+            or cached.shape != (math.ceil(request.full_size[1] / step), math.ceil(request.full_size[0] / step), 3)
+        ):
+            return None
+        self._preview_cache.move_to_end(key)
+        return cached
+
+    def _record_detail_provenance(
+        self, photo, values: EditValues, request: DetailRequest, pixels: np.ndarray
+    ) -> None:
+        if photo.half_size or type(request.step) is not int or request.step < 1:
+            return
+        key = self._preview_cache_key(photo, values)
+        if self._preview_cache.get(key) is pixels:
+            self._detail_provenance[key] = (
+                request.full_size,
+                request.step,
+                weakref.ref(photo.linear_rgb),
+                weakref.ref(pixels),
+            )
 
     def _histogram_cache_key(
         self,
@@ -909,15 +958,26 @@ class PreviewEngine:
                 self._adjusting_pixels = None
                 self._adjusting_key = None
             self.cache.trim_to(max(0, LINEAR_CACHE_BYTES - small_bytes - self._geometry.retained_bytes))
-        pixels = render_region(
-            photo.linear_rgb, values, request,
-            composed_region=region,
-            composed_rect=geom_rect if region is not None else None,
-            cancel=self.cancel, timer=self.timer,
-        )
         is_full_frame = request.rect == (0, 0, *request.full_size)
-        if is_full_frame and not state.compare_baseline and state.compare_snapshot is None:
-            self._remember_preview(photo, values, pixels)
+        can_reuse = (
+            is_full_frame
+            and not state.compare_baseline
+            and state.compare_snapshot is None
+            and photo.options == options
+        )
+        pixels = self._cached_detail_frame(photo, values, request) if can_reuse else None
+        if pixels is not None:
+            self._check_cancel()
+        else:
+            pixels = render_region(
+                photo.linear_rgb, values, request,
+                composed_region=region,
+                composed_rect=geom_rect if region is not None else None,
+                cancel=self.cancel, timer=self.timer,
+            )
+            if can_reuse:
+                self._remember_preview(photo, values, pixels)
+                self._record_detail_provenance(photo, values, request, pixels)
         usable_for_hist = (
             is_full_frame
             and max(pixels.shape[0], pixels.shape[1]) >= min(512, max(request.full_size))

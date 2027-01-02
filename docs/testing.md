@@ -1,6 +1,8 @@
 # Testing and verification
 
-## Current release: 0.12.8 (Schema 15 / `phase1-sdr-srgb-v15`)
+## Current release: 0.12.9 (Schema 15 / `phase1-sdr-srgb-v15`)
+
+Version 0.12.9 reuses exact full-frame native preview results already in the bounded display cache. Comparison return and clipping-overlay toggles avoid redundant rendering while preserving source, edit, geometry and sampling identity. In one Nikon 21MP example (three paired runs), comparison return went from 2782 ms to 0.65 ms and clipping enabled from 2803 ms to 26.9 ms at the engine layer. These are medians for cached revisits, not P95 or new-edit latency.
 
 Version 0.12.8 tiles wide detail-processing strips horizontally while keeping existing halo and output precision. On two representative full-resolution RAW inputs, all six decode/preview/export comparisons matched before/after hashes; peak working set during detail rendering fell 33-40% on the measured Windows host. Three samples per case are insufficient to estimate P95; actual results vary by hardware and edits.
 
@@ -52,7 +54,7 @@ python scripts/verify_auto_coach_layout.py --output verification-runs/auto-coach
 ```powershell
 python -m pip install -r requirements-build.txt
 python scripts/build_windows.py --output dist/win64
-python scripts/verify_windows_bundle.py dist/win64/PhotoCoach-0.12.8-win64.zip verification-runs/bundle --raw path/to/sample.ARW
+python scripts/verify_windows_bundle.py dist/win64/PhotoCoach-0.12.9-win64.zip verification-runs/bundle --raw path/to/sample.ARW
 ```
 
 ## Evidence limits

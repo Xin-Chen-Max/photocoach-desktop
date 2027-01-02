@@ -120,3 +120,64 @@ def test_detail_slider_keeps_native_radius_at_zero_and_releases_one_gesture(tmp_
         window.close()
         window.deleteLater()
         app.processEvents()
+
+
+def test_detail_reuses_exact_full_frame_cache_with_guards(engine_photo, monkeypatch):
+    from unittest.mock import Mock
+    import photocoach.app as desktop
+    from photocoach.gradients import OverlaySpec
+
+    engine, state, _ = engine_photo
+    rr = Mock(wraps=desktop.render_region)
+    ov = Mock(wraps=desktop.overlay_pixels)
+    monkeypatch.setattr(desktop, 'render_region', rr)
+    monkeypatch.setattr(desktop, 'overlay_pixels', ov)
+
+    st1 = replace(state, revision=1, exposure_ev=0.2, detail=CAMERA_RAW_DETAIL)
+    req_s2 = DetailRequest(1, (504, 336), (0, 0, 504, 336), step=2, source_size=(504, 336))
+    req_s1 = DetailRequest(2, (504, 336), (0, 0, 504, 336), step=1, source_size=(504, 336))
+    req_roi = DetailRequest(3, (504, 336), (40, 30, 240, 180), step=1, source_size=(504, 336))
+
+    # Cold render populates cache; same-revision clipping overlay and same-value revisit hit.
+    px_cold, _, _ = engine.detail(st1, req_s2)
+    assert rr.call_count == 1
+
+    rr.reset_mock()
+    ov.reset_mock()
+    engine.overlay_spec = OverlaySpec('clipping')
+    px_clip, _, md_clip = engine.detail(st1, req_s2)
+    engine.overlay_spec = None
+    assert rr.call_count == 0 and ov.call_count == 1 and 'display_overlay' in md_clip
+    assert np.array_equal(px_clip, px_cold)
+
+    keys_before = list(engine._preview_cache.keys())
+    engine.detail(replace(st1, revision=2, compare_baseline=True), req_s2)
+    assert list(engine._preview_cache.keys()) == keys_before
+    rr.reset_mock()
+    px_revisit, _, _ = engine.detail(replace(st1, revision=3), req_s2)
+    assert rr.call_count == 0 and np.array_equal(px_revisit, px_cold)
+
+    # Misses: changed exposure, alternate step (and replacement preference), float step alias, partial ROI.
+    for call_state, call_req in (
+        (replace(st1, revision=4, exposure_ev=0.35), req_s2),
+        (st1, req_s1),
+        (st1, req_s2),
+        (st1, req_roi),
+    ):
+        rr.reset_mock()
+        engine.detail(call_state, call_req)
+        assert rr.call_count == 1
+    with pytest.raises(ValueError):
+        engine.detail(st1, DetailRequest(4, (504, 336), (0, 0, 504, 336), step=1.0, source_size=(504, 336)))
+
+    # Prior same-shape half-size coach preview must never be mislabeled as native detail.
+    engine.clear()
+    photo, small = engine.photo(state.source_path, state.raw_options)
+    coach_px = engine._coach_preview(photo, small, st1.values)
+    assert coach_px.shape == px_cold.shape and not np.array_equal(coach_px, px_cold)
+    rr.reset_mock()
+    px_first, _, _ = engine.detail(st1, req_s2)
+    assert rr.call_count == 1 and np.array_equal(px_first, px_cold)
+    rr.reset_mock()
+    px_second, _, _ = engine.detail(st1, req_s2)
+    assert rr.call_count == 1 and np.array_equal(px_second, px_cold)
