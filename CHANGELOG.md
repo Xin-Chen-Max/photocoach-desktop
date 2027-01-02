@@ -1,5 +1,10 @@
 # Release notes
 
+## 0.12.8 (2027-01-02)
+
+- Reduce temporary memory for wide detail renders using overlapped horizontal tiles while preserving bit-exact float and 8/16-bit output in tested cases.
+- Added regression coverage for tile seams and disjoint, in-place and overlapping output buffers. Two representative RAW inputs showed 33-40% lower peak working set in detail renders on the tested Windows host; speed varies by case and hardware.
+
 ## 0.12.7 (2027-01-01)
 
 - Fixed a Color Grading issue where strong opposing luminance adjustments at low Blend could make lighter tones appear darker than neighboring tones in previews and exports.

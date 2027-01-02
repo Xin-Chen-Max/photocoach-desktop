@@ -294,3 +294,54 @@ def test_edge_masking_suppresses_flat_noise_amplification_while_keeping_edges():
     neutral_edge_grad = float(np.mean(np.abs(np.diff(src[16:144, 117:124, 0], axis=1))))
     masked_edge_grad = float(np.mean(np.abs(np.diff(out_masked[16:144, 117:124, 0], axis=1))))
     assert masked_edge_grad > 1.15 * neutral_edge_grad
+
+
+def test_detail_horizontal_tiling_bit_exact_aliasing_and_scratch():
+    from photocoach.detail import DETAIL_HALO_PX, _DETAIL_TILE_W
+    from photocoach.scratch import Scratch
+
+    rng = np.random.default_rng(137)
+    hh = 296
+    ww = 2 * _DETAIL_TILE_W + 300  # forces 3 tiles and triggers wide chunk path (> 524,288 px)
+    src = rng.uniform(0.02, 0.98, (hh, ww, 3)).astype(np.float32)
+    # High-contrast impulses at tile seams and halo edges
+    for seam in (_DETAIL_TILE_W, 2 * _DETAIL_TILE_W):
+        for off in (-DETAIL_HALO_PX - 1, -DETAIL_HALO_PX, -1, 0, 1, DETAIL_HALO_PX, DETAIL_HALO_PX + 1):
+            c = seam + off
+            if 0 <= c < ww:
+                src[:, c, 0] = 1.0 if (off % 2 == 0) else 0.0
+                src[:, c, 2] = 0.0 if (off % 2 == 0) else 1.0
+
+    for d in (
+        CAMERA_RAW_DETAIL,
+        DetailControls(sharpening=40.0, masking=10.0, luminance_nr=15.0, chroma_nr=25.0),
+        DetailControls(sharpening=100.0, masking=100.0, luminance_nr=100.0, chroma_nr=100.0),
+    ):
+        sc_ref = Scratch()
+        ref = _detail_patch(src, d, scratch=sc_ref, _tile=False)
+
+        # Case A: disjoint out
+        sc_tiled = Scratch()
+        got_disjoint = _detail_patch(src, d, scratch=sc_tiled, out=np.empty_like(src))
+        np.testing.assert_array_equal(got_disjoint.view(np.uint32), ref.view(np.uint32))
+        assert np.array_equal(quantize_srgb(got_disjoint, bits=8), quantize_srgb(ref, bits=8))
+        assert np.array_equal(quantize_srgb(got_disjoint, bits=16), quantize_srgb(ref, bits=16))
+
+        # Case B: exact in-place out is srgb
+        inplace = src.copy()
+        _detail_patch(inplace, d, scratch=Scratch(), out=inplace)
+        np.testing.assert_array_equal(inplace.view(np.uint32), ref.view(np.uint32))
+
+        # Case C: shifted/overlapping view sharing memory with srgb (out is not srgb)
+        padded = np.empty((hh, ww + 5, 3), dtype=np.float32)
+        padded[:, :ww, :] = src
+        padded[:, ww:, :] = 0.5
+        s_view = padded[:, :ww, :]
+        d_view = padded[:, 5:, :]
+        assert np.shares_memory(d_view, s_view) and d_view is not s_view
+        _detail_patch(s_view, d, scratch=Scratch(), out=d_view)
+        np.testing.assert_array_equal(d_view.view(np.uint32), ref.view(np.uint32))
+
+        # Scratch memory must be strictly smaller than untiled wide strip.
+        assert sc_tiled.nbytes < sc_ref.nbytes * 0.6
+        assert len(sc_tiled._buffers) > 0

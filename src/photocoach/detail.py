@@ -17,6 +17,7 @@ from .scratch import (
 DETAIL_HALO_PX = 20
 _DETAIL_BLOCK_PX = 524_288
 _DETAIL_WIDE_CHUNK_PX = 524_288
+_DETAIL_TILE_W = 1024
 _DETAIL_PARALLEL_MIN_PX = 500_000
 
 
@@ -538,6 +539,7 @@ def _detail_patch(
     *,
     scratch: Scratch | None = None,
     out: np.ndarray | None = None,
+    _tile: bool = True,
 ) -> np.ndarray:
     """Apply 2-scale chroma NR, shadow-adaptive luma NR, and edge-masked dual-band USM on one patch."""
     sc = Scratch() if scratch is None else scratch
@@ -547,6 +549,43 @@ def _detail_patch(
     if hh == 0 or ww == 0:
         return dst
     wide = hh * ww > _DETAIL_WIDE_CHUNK_PX
+    if _tile and wide and ww > _DETAIL_TILE_W + 2 * DETAIL_HALO_PX:
+        # Tile horizontally with DETAIL_HALO_PX overlap (worst-case support radius is 19 px <= 20 px)
+        # so each tile stays on the non-wide fast path with L2/L3-friendly scratch planes.
+        # Do not wrap in sc.stage(): callers inspect sc._buffers and reuse tile buffers across strips.
+        tile_w = _DETAIL_TILE_W
+        if out is None or not np.shares_memory(dst, srgb):
+            src_work = srgb
+            in_place_same = False
+        elif dst is srgb:
+            src_work = srgb
+            in_place_same = True
+        else:
+            src_work = srgb.copy()
+            in_place_same = False
+        prev_tail: np.ndarray | None = None
+        for x0 in range(0, ww, tile_w):
+            x1 = min(ww, x0 + tile_w)
+            pad_left = max(0, x0 - DETAIL_HALO_PX)
+            pad_right = min(ww, x1 + DETAIL_HALO_PX)
+            pw = pad_right - pad_left
+            lead = x0 - pad_left
+            tile_in = sc.get("dp_tin", (hh, pw, 3), np.float32)
+            if in_place_same:
+                next_tail = src_work[:, x1 - DETAIL_HALO_PX : x1].copy() if x1 < ww else None
+                if prev_tail is None:
+                    np.copyto(tile_in, src_work[:, pad_left:pad_right])
+                else:
+                    tile_in[:, :lead, :] = prev_tail[:, -lead:, :]
+                    tile_in[:, lead:, :] = src_work[:, x0:pad_right, :]
+            else:
+                next_tail = None
+                np.copyto(tile_in, src_work[:, pad_left:pad_right])
+            tile_out = sc.get("dp_tout", (hh, pw, 3), np.float32)
+            _detail_patch(tile_in, detail, scratch=sc, out=tile_out, _tile=False)
+            dst[:, x0:x1, :] = tile_out[:, lead : lead + (x1 - x0), :]
+            prev_tail = next_tail
+        return dst
     bh = _detail_chunk_rows(hh, ww) if wide else hh
 
     y0 = sc.get("dp_y0", shape, np.float32)
