@@ -2303,6 +2303,65 @@ def test_candidate_edit_distance_counts_detail_masking_only_when_sharpening_acti
     assert candidate_edit_distance(det(1, 0, 0, nr=30), det(2, 0, 90, nr=30)) == 0.0
 
 
+@pytest.mark.parametrize("zone", ("shadows", "midtones", "highlights"))
+def test_candidate_edit_distance_ignores_zero_sat_color_wheel_hue(zone):
+    import math
+    from photocoach.coach_actions import detect_action_conflicts
+    from photocoach.coach_scoring import (
+        NEAR_DUPLICATE_DISTANCE, AgentPlan, AgentReport, TrialCandidate, TrialLedger, TrialScore,
+        candidate_edit_distance, find_near_duplicate, rank_diverse_candidates,
+    )
+    from photocoach.color_grading import ColorGrading, ColorWheel
+
+    base = EditValues(color_grading=ColorGrading().with_wheel(zone, ColorWheel(30.0, 0.20, 0.0)))
+    plan = AgentPlan("recommend", "Grade", (), (), "Review pixels")
+
+    def wheel_items(**fields):
+        return [{"operation": "set", "parameter": f"color_grading.{zone}.{k}", "value": v} for k, v in fields.items()]
+
+    def cand(idx, raw_items, *, baseline=base, total=85.0):
+        acts = resolve_actions(raw_items, baseline, (16, 4))
+        vals = replace(baseline, **dict(acts[0].changes))
+        assert not detect_action_conflicts(raw_items, baseline, vals)
+        sc = TrialScore(total, 80.0, 0.0, 0.0, total - 80.0, 1, 1, 0, 0)
+        return TrialCandidate(idx, acts, plan, AgentReport("review", True), {}, sc), vals
+
+    c_keep, v_keep = cand(1, wheel_items(saturation=0.0), total=89.0)
+    c_reset, v_reset = cand(2, wheel_items(hue=0.0, saturation=0.0), total=89.0)
+    c_tint, v_tint = cand(3, wheel_items(hue=210.0, saturation=0.03), total=90.0)
+    c_exp, _ = cand(4, [{"operation": "set", "parameter": "exposure_ev", "value": 0.25}], total=85.0)
+
+    ramp = np.repeat(np.linspace(0.0, 1.0, 16, dtype=np.float32)[None, :, None], 3, axis=2)
+    assert np.array_equal(render_edit(ramp, v_keep).view(np.uint32), render_edit(ramp, v_reset).view(np.uint32))
+    assert not np.array_equal(render_edit(ramp, v_keep).view(np.uint32), render_edit(ramp, v_tint).view(np.uint32))
+
+    assert candidate_edit_distance(c_keep, c_reset) == 0.0
+    for c_neu in (c_keep, c_reset):
+        assert candidate_edit_distance(c_neu, c_tint) == pytest.approx(0.06)
+        assert find_near_duplicate(c_neu, [c_tint]) == (3, pytest.approx(0.06))
+        assert [c.trial_index for c in rank_diverse_candidates((c_tint, c_neu, c_exp))] == [3, 4, c_neu.trial_index]
+        ledger = TrialLedger()
+        ledger.record(c_tint)
+        assert ledger.record(c_neu)["near_duplicate_of"] == 3
+
+    # Luminance with zero saturation ignores hue; positive pairs keep max(s1, s2) and hue wrap.
+    c_lum_keep, _ = cand(5, wheel_items(saturation=0.0, luminance=0.30))
+    c_lum_reset, _ = cand(6, wheel_items(hue=0.0, saturation=0.0, luminance=0.30))
+    expected_lum = round(math.hypot(0.03 / 0.5, 0.30 / 0.5), 4)
+    assert candidate_edit_distance(c_lum_keep, c_tint) == expected_lum
+    assert candidate_edit_distance(c_lum_reset, c_tint) == expected_lum
+    assert candidate_edit_distance(c_lum_keep, c_keep) == pytest.approx(0.6)
+
+    c_small, _ = cand(7, wheel_items(saturation=0.02))
+    assert candidate_edit_distance(c_small, c_tint) == round(math.hypot((180.0 * 0.03) / 60.0, 0.01 / 0.5), 4) >= NEAR_DUPLICATE_DISTANCE
+    c_w1, _ = cand(8, wheel_items(hue=350.0, saturation=0.30), baseline=EditValues())
+    c_w2, _ = cand(9, wheel_items(hue=10.0, saturation=0.30), baseline=EditValues())
+    assert candidate_edit_distance(c_w1, c_w2) == pytest.approx(0.1)
+    c_tiny, _ = cand(10, wheel_items(saturation=0.0001))
+    c_strong, _ = cand(11, wheel_items(hue=210.0, saturation=0.25))
+    assert candidate_edit_distance(c_tiny, c_strong) == round(math.hypot((180.0 * 0.25) / 60.0, (0.25 - 0.0001) / 0.5), 4)
+
+
 def test_dark_foreground_conflict_gate_thresholds_intent_and_repair():
     from photocoach.coach import build_request
     from photocoach.coach_actions import _selected_spotlight_override, resolve_actions

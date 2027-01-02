@@ -1,6 +1,8 @@
 # Testing and verification
 
-## Current release: 0.12.5 (Schema 15 / `phase1-sdr-srgb-v15`)
+## Current release: 0.12.6 (Schema 15 / `phase1-sdr-srgb-v15`)
+
+Version 0.12.6 makes zero-saturation color-wheel hue irrelevant to candidate distance. The synthetic regression checks all three grading zones, consistent near-duplicate ranking and active-color controls; rendering, thresholds and real-photo behavior have not been changed.
 
 Version 0.12.5 distinguishes trials that differ only in detail masking when sharpening is active. If sharpening is disabled, masking remains a render no-op and does not contribute to candidate edit distance. This is a synthetic, offline candidate-diversity regression; the renderer is unchanged.
 
@@ -46,7 +48,7 @@ python scripts/verify_auto_coach_layout.py --output verification-runs/auto-coach
 ```powershell
 python -m pip install -r requirements-build.txt
 python scripts/build_windows.py --output dist/win64
-python scripts/verify_windows_bundle.py dist/win64/PhotoCoach-0.12.5-win64.zip verification-runs/bundle --raw path/to/sample.ARW
+python scripts/verify_windows_bundle.py dist/win64/PhotoCoach-0.12.6-win64.zip verification-runs/bundle --raw path/to/sample.ARW
 ```
 
 ## Evidence limits

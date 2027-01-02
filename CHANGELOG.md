@@ -1,5 +1,10 @@
 # Release notes
 
+## 0.12.6 (2027-01-01)
+
+- Ignore remembered hue in candidate distance when either color-grading wheel has zero saturation, preventing inconsistent duplicate classification and eviction of neutral alternatives. Preserve active-color distance, saturation and luminance terms, thresholds and render behavior.
+- Add synthetic regressions for shadows, midtones and highlights, including neutral equivalence, ranking and active-color controls. No renderer or real-photo color accuracy claim.
+
 ## 0.12.5 (2027-01-01)
 
 - Count detail edge masking in trial distance when sharpening is active. Masking-only alternatives are no longer incorrectly treated as duplicates; no-sharpening masking remains a no-op.

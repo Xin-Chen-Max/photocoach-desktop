@@ -911,8 +911,9 @@ def candidate_edit_distance(first: TrialCandidate, second: TrialCandidate) -> fl
                     (float(getattr(w2, "hue", 0.0)), float(getattr(w2, "saturation", 0.0)), float(getattr(w2, "luminance", 0.0)))
                     if w2 is not None else (0.0, 0.0, 0.0)
                 )
-                max_s = max(s1, s2, 0.0)
-                deltas.append((_circular_hue_diff(h1, h2) * max_s) / 60.0)
+                # Zero saturation renders no hue; positive pairs keep max(s1, s2).
+                hue_weight = max(s1, s2) if s1 > 0.0 and s2 > 0.0 else 0.0
+                deltas.append((_circular_hue_diff(h1, h2) * hue_weight) / 60.0)
                 deltas.append(abs(s1 - s2) / 0.5)
                 deltas.append(abs(l1 - l2) / 0.5)
             bl1 = float(getattr(v1, "blend", 0.5)) if v1 is not None else 0.5
