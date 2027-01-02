@@ -1,5 +1,10 @@
 # Release notes
 
+## 0.12.10 (2027-01-02)
+
+- Keep AgentRuntime transport timeouts within the configured wall-clock budget, avoiding floating-point overshoot and negative elapsed times at the boundary.
+- Added 26 deterministic regression and negative-control cases for bounded timeouts, expiration, cancellation, retry behavior and genuine transport errors; no changes to image rendering.
+
 ## 0.12.9 (2027-01-02)
 
 - Avoid redundant native preview renders when returning from Compare or toggling clipping indicators on unchanged edits, reusing only exact, read-only cached frames.

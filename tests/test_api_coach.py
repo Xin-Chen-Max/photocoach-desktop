@@ -1317,4 +1317,32 @@ def test_api_coach_step_omits_tools_and_enforces_schema_when_tools_unsupported()
     assert resp_cloud.diagnostics["schema_enforced"] is True
 
 
+@pytest.mark.parametrize(
+    "bad_limit",
+    [float("nan"), float("inf"), float("-inf"), 0.999, 0.0, -1.0],
+)
+def test_before_dispatch_rejects_non_finite_or_sub_second_limits(bad_limit):
+    cfg = api.ApiConfig(api.GEMINI_ENDPOINT, "gemini-2.5-flash", "gemini", timeout_seconds=30)
+    adapter = api.ApiCoach(cfg, "sk-test-dummy-key", transport=lambda *_: pytest.fail("transport must not run"))
+    with pytest.raises(api.ApiError) as exc:
+        adapter._dispatch(b"{}", threading.Event(), None, before_dispatch=lambda: bad_limit)
+    assert exc.value.code == "timeout"
 
+
+@pytest.mark.parametrize("bad_timeout", [float("inf"), float("-inf"), 0.99, 0, -5, True])
+def test_api_config_rejects_invalid_timeout_seconds(bad_timeout):
+    with pytest.raises(api.ApiError) as exc:
+        api.ApiConfig(model="test", timeout_seconds=bad_timeout)
+    assert exc.value.code == "configuration"
+
+
+def test_genuine_transport_exception_in_analyze_is_sanitized(coach_request):
+    def boom(*_args):
+        raise ConnectionError("secret-provider-detail")
+
+    adapter = api.ApiCoach(api.ApiConfig(model="test", timeout_seconds=15), "dummy", transport=boom)
+    with pytest.raises(api.ApiError) as exc:
+        adapter.analyze(coach_request)
+    assert exc.value.code == "connection"
+    assert exc.value.timeout_seconds == 15
+    assert "secret-provider-detail" not in str(exc.value)

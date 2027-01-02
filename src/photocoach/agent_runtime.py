@@ -453,13 +453,14 @@ class AgentRuntime:
         def remaining_time(*, before_dispatch: bool = False) -> float:
             if cancel.is_set() or (stale_check is not None and stale_check()):
                 raise ApiError("cancelled")
-            remaining = deadline - time.monotonic()
+            elapsed = max(0.0, time.monotonic() - t_start)
+            remaining = self.run_budget.max_wall_seconds - elapsed
             # A new ApiConfig needs at least one second. Do not reserve an
             # attempt if its minimum transport timeout would exceed the run.
             if remaining <= 0 or (before_dispatch and isinstance(self.adapter, ApiCoach) and remaining < 1):
-                raise ApiError("timeout", elapsed_seconds=self.run_budget.max_wall_seconds - remaining,
+                raise ApiError("timeout", elapsed_seconds=elapsed,
                                timeout_seconds=self.run_budget.max_wall_seconds)
-            return remaining
+            return min(float(self.run_budget.max_wall_seconds), remaining)
 
         def ensure_active(*, before_dispatch: bool = False, started: float | None = None,
                           late_turn: Callable[[], dict[str, Any]] | None = None) -> None:

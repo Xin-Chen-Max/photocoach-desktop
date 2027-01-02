@@ -568,6 +568,196 @@ def test_turn_timeout_shrinks_with_remaining_run_time_and_preserves_config(monke
     assert progress.attempt_timeout == timeouts[-1]
 
 
+@pytest.mark.parametrize(
+    "t_start, max_wall, config_timeout, expected_max",
+    [
+        (1009.099, 15, 30, 15.0),
+        (1009.099, 15, 120, 15.0),
+        (1009.099, 15, 15, 15),
+        (1009.099, 15.5, 30, 15.5),
+        (1.003, 1.25, 30, 1.25),
+    ],
+)
+def test_turn_timeout_caps_float_overshoot_at_wall_budget(
+    monkeypatch, t_start, max_wall, config_timeout, expected_max
+):
+    from types import SimpleNamespace
+    from photocoach import agent_runtime
+
+    monkeypatch.setattr(agent_runtime, "time", SimpleNamespace(monotonic=lambda: t_start))
+    _, state, request = _make_request()
+    seen_timeouts = []
+
+    def transport(config, *_):
+        seen_timeouts.append(config.timeout_seconds)
+        assert 1 <= config.timeout_seconds <= expected_max
+        return 200, _final_response("gemini", _final_json(workflow=_sample_workflow("stop")))
+
+    cfg = api.ApiConfig(api.GEMINI_ENDPOINT, "gemini-3.8-flash", "gemini", timeout_seconds=config_timeout)
+    adapter = api.ApiCoach(cfg, "k", transport)
+    progress = AgentProgress(2)
+    run = AgentRuntime(adapter, run_budget=RunBudget(max_llm_turns=2, max_wall_seconds=max_wall))
+    result = run.run(request, state=state, progress=progress)
+    assert result.turns_used == 1
+    assert seen_timeouts == [expected_max]
+    assert progress.attempt_timeout == expected_max
+    assert adapter.config is cfg and cfg.timeout_seconds == config_timeout
+
+
+def test_backward_monotonic_clock_stays_bounded_to_wall_budget(monkeypatch):
+    from types import SimpleNamespace
+    from photocoach import agent_runtime
+
+    ticks = iter([1009.099])
+    last = [1009.099]
+
+    def fake_monotonic():
+        try:
+            last[0] = next(ticks)
+        except StopIteration:
+            last[0] = 1008.5
+        return last[0]
+
+    monkeypatch.setattr(agent_runtime, "time", SimpleNamespace(monotonic=fake_monotonic))
+    _, state, request = _make_request()
+    seen_timeouts = []
+
+    def transport(config, *_):
+        seen_timeouts.append(config.timeout_seconds)
+        assert 1 <= config.timeout_seconds <= 15
+        return 200, _final_response("gemini", _final_json(workflow=_sample_workflow("stop")))
+
+    cfg = api.ApiConfig(api.GEMINI_ENDPOINT, "gemini-3.8-flash", "gemini", timeout_seconds=30)
+    progress = AgentProgress(2)
+    run = AgentRuntime(api.ApiCoach(cfg, "k", transport), run_budget=RunBudget(max_llm_turns=2, max_wall_seconds=15))
+    run.run(request, state=state, progress=progress)
+    assert seen_timeouts == [15.0]
+    assert progress.attempt_timeout == 15.0
+
+
+def test_timeout_preserves_non_negative_elapsed_seconds(monkeypatch):
+    from types import SimpleNamespace
+    from photocoach import agent_runtime
+
+    _, state, request = _make_request()
+    cfg = api.ApiConfig(api.GEMINI_ENDPOINT, "gemini-3.8-flash", "gemini", timeout_seconds=30)
+    adapter = api.ApiCoach(cfg, "k", lambda *_: pytest.fail("transport must not run"))
+
+    # Immediate sub-second budget timeout where (t_start + 0.5) - t_start overshoots 0.5.
+    monkeypatch.setattr(agent_runtime, "time", SimpleNamespace(monotonic=lambda: 1.503))
+    run_short = AgentRuntime(adapter, run_budget=RunBudget(max_llm_turns=1, max_wall_seconds=0.5))
+    with pytest.raises(api.ApiError) as exc_short:
+        run_short.run(request, state=state)
+    assert exc_short.value.code == "timeout"
+    assert exc_short.value.elapsed_seconds == 0.0
+    assert exc_short.value.timeout_seconds == 0.5
+
+    # Exact overshoot exhaustion after payload encoding.
+    now = [1009.099]
+    monkeypatch.setattr(agent_runtime, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    encode = api.build_tool_turn_payload
+
+    def slow_encode(*args, **kwargs):
+        result = encode(*args, **kwargs)
+        now[0] += 5.0
+        return result
+
+    monkeypatch.setattr(api, "build_tool_turn_payload", slow_encode)
+    run_over = AgentRuntime(adapter, run_budget=RunBudget(max_llm_turns=1, max_wall_seconds=4.0))
+    with pytest.raises(api.ApiError) as exc_over:
+        run_over.run(request, state=state)
+    assert exc_over.value.code == "timeout"
+    assert exc_over.value.elapsed_seconds == pytest.approx(5.0)
+    assert exc_over.value.timeout_seconds == 4.0
+
+
+@pytest.mark.parametrize("case", ["exhausted", "sub_second", "cancel_event", "stale_check"])
+def test_remaining_time_exhaustion_and_cancellation_prevent_dispatch(monkeypatch, case):
+    from types import SimpleNamespace
+    from photocoach import agent_runtime
+
+    now = [1009.099]
+    monkeypatch.setattr(agent_runtime, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    _, state, request = _make_request()
+    encode = api.build_tool_turn_payload
+
+    def advance_encode(*args, **kwargs):
+        result = encode(*args, **kwargs)
+        if case == "exhausted":
+            now[0] += 15.0
+        elif case == "sub_second":
+            now[0] += 14.5
+        return result
+
+    monkeypatch.setattr(api, "build_tool_turn_payload", advance_encode)
+    cfg = api.ApiConfig(api.GEMINI_ENDPOINT, "gemini-3.8-flash", "gemini", timeout_seconds=30)
+    adapter = api.ApiCoach(cfg, "k", lambda *_: pytest.fail("transport must not be called"))
+    cancel = threading.Event()
+    if case == "cancel_event":
+        cancel.set()
+    run = AgentRuntime(adapter, run_budget=RunBudget(max_llm_turns=2, max_wall_seconds=15))
+    with pytest.raises(api.ApiError) as exc:
+        run.run(request, state=state, cancel=cancel, stale_check=(lambda: case == "stale_check"))
+    expected_code = "cancelled" if case in ("cancel_event", "stale_check") else "timeout"
+    assert exc.value.code == expected_code
+
+
+def test_advancing_clock_decay_and_rate_limit_retry_preserve_bounds(monkeypatch):
+    from types import SimpleNamespace
+    from photocoach import agent_runtime
+
+    clock = [1009.099]
+
+    def fake_sleep(dt):
+        clock[0] += dt
+
+    monkeypatch.setattr(agent_runtime, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=fake_sleep))
+    _, state, request = _make_request()
+    seen_timeouts = []
+
+    def transport(config, *_):
+        seen_timeouts.append(config.timeout_seconds)
+        if len(seen_timeouts) == 1:
+            clock[0] += 1.5
+            return 200, _tool_response("gemini", "analyze_color_zones", {})
+        if len(seen_timeouts) == 2:
+            # Trigger one retryable turn>1 rate_limit while deadline - now > 8.0.
+            return 429, b"rate limited"
+        return 200, _final_response("gemini", _final_json(workflow=_sample_workflow("stop")))
+
+    cfg = api.ApiConfig(api.GEMINI_ENDPOINT, "gemini-3.8-flash", "gemini", timeout_seconds=30)
+    progress = AgentProgress(3)
+    run = AgentRuntime(api.ApiCoach(cfg, "k", transport), run_budget=RunBudget(max_llm_turns=3, max_wall_seconds=15))
+    result = run.run(request, state=state, progress=progress)
+    assert result.turns_used == 2
+    assert len(seen_timeouts) == 3
+    assert seen_timeouts[0] == 15.0
+    assert seen_timeouts[1] == pytest.approx(13.5)
+    assert 10.0 < seen_timeouts[2] < seen_timeouts[1]
+    assert all(1 <= t <= 15.0 for t in seen_timeouts)
+    assert progress.attempt_timeout == seen_timeouts[-1]
+
+
+def test_genuine_transport_exception_surfaces_as_connection_error(monkeypatch):
+    from types import SimpleNamespace
+    from photocoach import agent_runtime
+
+    monkeypatch.setattr(agent_runtime, "time", SimpleNamespace(monotonic=lambda: 1009.099))
+    _, state, request = _make_request()
+
+    def failing_transport(config, *_):
+        assert 1 <= config.timeout_seconds <= 15
+        raise RuntimeError("sensitive-transport-failure")
+
+    cfg = api.ApiConfig(api.GEMINI_ENDPOINT, "gemini-3.8-flash", "gemini", timeout_seconds=30)
+    run = AgentRuntime(api.ApiCoach(cfg, "k", failing_transport), run_budget=RunBudget(max_llm_turns=2, max_wall_seconds=15))
+    with pytest.raises(api.ApiError) as exc:
+        run.run(request, state=state)
+    assert exc.value.code == "connection"
+    assert exc.value.timeout_seconds == 15.0
+    assert "sensitive-transport-failure" not in str(exc.value)
+
+
 @pytest.mark.parametrize("failure", ["cancelled", "timeout"])
 def test_abort_during_payload_encoding_prevents_transport(monkeypatch, failure):
     from types import SimpleNamespace
