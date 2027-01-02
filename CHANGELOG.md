@@ -1,5 +1,10 @@
 # Release notes
 
+## 0.12.11 (2027-01-02)
+
+- Register existing system fonts for Windows offscreen desktop verification, keeping the sharpening controls fully within the viewport.
+- Make the desktop self-check return prompt non-zero exit codes for invalid arguments and failures rather than hanging in a windowed exception dialog. Added regression coverage for geometry, error handling, and teardown; normal GUI launch and rendering are unchanged.
+
 ## 0.12.10 (2027-01-02)
 
 - Keep AgentRuntime transport timeouts within the configured wall-clock budget, avoiding floating-point overshoot and negative elapsed times at the boundary.

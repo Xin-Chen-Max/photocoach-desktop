@@ -1,6 +1,8 @@
 # Testing and verification
 
-## Current release: 0.12.10 (Schema 15 / `phase1-sdr-srgb-v15`)
+## Current release: 0.12.11 (Schema 15 / `phase1-sdr-srgb-v15`)
+
+Version 0.12.11 fixes two desktop self-check reliability issues: Windows offscreen font availability and prompt non-zero exits on invalid inputs or errors in a windowed bundle. Source-level regression tests preserve viewport containment, error diagnostics where a stream is available, and normal GUI launch. Image rendering is unchanged.
 
 Version 0.12.10 corrects a deterministic remaining-wall-time calculation edge: a 15-second configured budget could previously produce 15.000000000000114 seconds for the transport. The correction preserves cancellation, expiration and genuine transport error handling; 26 new offline tests cover this boundary and related controls.
 
@@ -56,7 +58,7 @@ python scripts/verify_auto_coach_layout.py --output verification-runs/auto-coach
 ```powershell
 python -m pip install -r requirements-build.txt
 python scripts/build_windows.py --output dist/win64
-python scripts/verify_windows_bundle.py dist/win64/PhotoCoach-0.12.10-win64.zip verification-runs/bundle --raw path/to/sample.ARW
+python scripts/verify_windows_bundle.py dist/win64/PhotoCoach-0.12.11-win64.zip verification-runs/bundle --raw path/to/sample.ARW
 ```
 
 ## Evidence limits
