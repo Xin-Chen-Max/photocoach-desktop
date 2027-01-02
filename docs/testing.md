@@ -1,6 +1,8 @@
 # Testing and verification
 
-## Current release: 0.12.6 (Schema 15 / `phase1-sdr-srgb-v15`)
+## Current release: 0.12.7 (Schema 15 / `phase1-sdr-srgb-v15`)
+
+Version 0.12.7 bounds opposing Color Grading luminance adjustments to preserve the order of nearby tones. In a synthetic comparison of 2,445 settings, the 246 reversing cases became ordered and the other 2,199 were bit-identical. Near-flat grades may receive a conservative adjustment; 16-bit precision uses extra working storage only when limiting is needed. No real-photo or external-renderer accuracy claim.
 
 Version 0.12.6 makes zero-saturation color-wheel hue irrelevant to candidate distance. The synthetic regression checks all three grading zones, consistent near-duplicate ranking and active-color controls; rendering, thresholds and real-photo behavior have not been changed.
 
@@ -48,7 +50,7 @@ python scripts/verify_auto_coach_layout.py --output verification-runs/auto-coach
 ```powershell
 python -m pip install -r requirements-build.txt
 python scripts/build_windows.py --output dist/win64
-python scripts/verify_windows_bundle.py dist/win64/PhotoCoach-0.12.6-win64.zip verification-runs/bundle --raw path/to/sample.ARW
+python scripts/verify_windows_bundle.py dist/win64/PhotoCoach-0.12.7-win64.zip verification-runs/bundle --raw path/to/sample.ARW
 ```
 
 ## Evidence limits

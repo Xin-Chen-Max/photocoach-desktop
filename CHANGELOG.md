@@ -1,5 +1,10 @@
 # Release notes
 
+## 0.12.7 (2027-01-01)
+
+- Fixed a Color Grading issue where strong opposing luminance adjustments at low Blend could make lighter tones appear darker than neighboring tones in previews and exports.
+- Added synthetic regression coverage for monotonic tone order, unaffected controls and 16-bit adjacent-code precision. Existing extreme grades may render differently; no real-photo or external-renderer accuracy claim.
+
 ## 0.12.6 (2027-01-01)
 
 - Ignore remembered hue in candidate distance when either color-grading wheel has zero saturation, preventing inconsistent duplicate classification and eviction of neutral alternatives. Preserve active-color distance, saturation and luminance terms, thresholds and render behavior.

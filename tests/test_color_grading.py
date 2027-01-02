@@ -246,6 +246,122 @@ def test_zone_color_casts_luma_neutrality_endpoints_and_hue_seam():
     assert np.max(np.abs(a - b)) < 1e-5
 
 
+def _enc_to_linear_srgb(enc: np.ndarray) -> np.ndarray:
+    x = np.clip(enc.astype(np.float64), 0.0, 1.0)
+    return np.where(x <= 0.04045, x / 12.92, ((x + 0.055) / 1.055) ** 2.4).astype(np.float32)
+
+
+@pytest.mark.parametrize(
+    ("lums", "blend", "balance"),
+    [
+        ((1.0, -1.0, 0.0), 0.0, 0.0),
+        ((1.0, -1.0, 0.0), 0.0, 1.0),
+        ((1.0, -1.0, 0.0), 0.04, 0.0),
+        ((1.0, -1.0, 0.0), 0.10, 1.0),
+        ((0.0, 1.0, -1.0), 0.0, 0.0),
+        ((0.0, 1.0, -1.0), 0.0, -1.0),
+        ((0.0, 1.0, -1.0), 0.04, 0.0),
+        ((0.0, 1.0, -1.0), 0.10, -1.0),
+        ((1.0, -1.0, 1.0), 0.0, 1.0),
+        ((-1.0, 1.0, -1.0), 0.0, -1.0),
+    ],
+)
+def test_pure_luminance_opposing_zones_preserve_tone_order(lums, blend, balance):
+    enc = np.repeat(np.linspace(0.0, 1.0, 257, dtype=np.float32)[None, :, None], 3, axis=2)
+    lin = _enc_to_linear_srgb(enc)
+    ls, lm, lh = lums
+    grading = ColorGrading(
+        shadows=ColorWheel(0.0, 0.0, ls),
+        midtones=ColorWheel(0.0, 0.0, lm),
+        highlights=ColorWheel(0.0, 0.0, lh),
+        blend=blend,
+        balance=balance,
+    )
+    base = render_edit(lin, EditValues())
+    out = render_edit(lin, EditValues(color_grading=grading))
+    np.testing.assert_allclose(out[..., 0], out[..., 1], atol=1e-7)
+    np.testing.assert_allclose(out[..., 1], out[..., 2], atol=1e-7)
+    np.testing.assert_array_equal(out[0, 0], [0.0, 0.0, 0.0])
+    np.testing.assert_allclose(out[0, -1], base[0, -1], atol=1e-7)
+    assert float(np.max(np.abs(out - base))) > 0.04
+    assert float(np.diff(out[0, :, 0]).min()) >= -1e-6
+    assert int(np.diff(quantize_srgb(out, bits=8)[0, :, 0].astype(np.int32)).min()) >= 0
+    assert int(np.diff(quantize_srgb(out, bits=16)[0, :, 0].astype(np.int32)).min()) >= 0
+    direct = apply_color_grading(enc, grading)
+    np.testing.assert_array_equal(direct[0, 0], [0.0, 0.0, 0.0])
+    np.testing.assert_array_equal(direct[0, -1], [1.0, 1.0, 1.0])
+
+
+def test_color_grading_luminance_limiter_preserves_controls():
+    enc_1d = np.linspace(0.0, 1.0, 257, dtype=np.float32)
+    enc = np.repeat(enc_1d[None, :, None], 3, axis=2)
+    lin = _enc_to_linear_srgb(enc)
+
+    # Non-inverting single, reversed, moderate, and ordinary edits match zone_weights formula unchanged.
+    for (ls, lm, lh), blend, balance in (
+        ((1.0, 0.0, 0.0), 0.0, 0.0),
+        ((-1.0, 1.0, 0.0), 0.0, 0.0),
+        ((0.5, -0.5, 0.0), 0.0, 0.0),
+        ((0.3, -0.2, 0.1), 0.5, 0.2),
+    ):
+        ws, wm, wh = zone_weights(enc_1d, blend=blend, balance=balance)
+        expected = enc_1d + 4.0 * enc_1d * (1.0 - enc_1d) * 0.15 * (ws * ls + wm * lm + wh * lh)
+        grading = ColorGrading(
+            shadows=ColorWheel(0.0, 0.0, ls),
+            midtones=ColorWheel(0.0, 0.0, lm),
+            highlights=ColorWheel(0.0, 0.0, lh),
+            blend=blend,
+            balance=balance,
+        )
+        np.testing.assert_allclose(apply_color_grading(enc, grading)[0, :, 0], expected, atol=1e-6)
+
+    # Tiny nonzero saturation still triggers the limiter, and tint chroma stays intact.
+    low_sat = ColorGrading(
+        shadows=ColorWheel(210.0, 1e-6, 1.0), midtones=ColorWheel(35.0, 1e-6, -1.0), blend=0.0, balance=1.0
+    )
+    out_ls = render_edit(lin, EditValues(color_grading=low_sat))
+    y_ls = 0.2126 * out_ls[0, :, 0] + 0.7152 * out_ls[0, :, 1] + 0.0722 * out_ls[0, :, 2]
+    assert float(np.diff(y_ls).min()) >= -1e-6
+
+    patch = np.full((2, 2, 3), 0.35, dtype=np.float32)
+    t_only = apply_color_grading(
+        patch, ColorGrading(shadows=ColorWheel(210.0, 0.4, 0.0), midtones=ColorWheel(35.0, 0.3, 0.0), blend=0.0)
+    )
+    t_both = apply_color_grading(
+        patch, ColorGrading(shadows=ColorWheel(210.0, 0.4, 1.0), midtones=ColorWheel(35.0, 0.3, -1.0), blend=0.0)
+    )
+    np.testing.assert_allclose(t_both[..., 0] - t_both[..., 1], t_only[..., 0] - t_only[..., 1], atol=1e-6)
+    np.testing.assert_allclose(t_both[..., 1] - t_both[..., 2], t_only[..., 1] - t_only[..., 2], atol=1e-6)
+
+    # Pointwise independence matches the full ramp pixel-for-pixel.
+    assert np.array_equal(
+        render_edit(lin[:, 96:97, :], EditValues(color_grading=low_sat))[0, 0].view(np.uint32),
+        out_ls[0, 96].view(np.uint32),
+    )
+
+
+@pytest.mark.parametrize(
+    ("space", "codes", "lums", "blend", "balance"),
+    [
+        ("linear", (13152, 13153), (0.0, 1.0, -1.0), 0.0, 1.0),
+        ("encoded", (41299, 41300), (-1.0, 1.0, -1.0), 0.06, 0.0),
+    ],
+)
+def test_limited_luminance_adjacent_16bit_codes_stay_nondecreasing(space, codes, lums, blend, balance):
+    pair = np.repeat((np.asarray(codes, dtype=np.float32) / np.float32(65535.0))[None, :, None], 3, axis=2)
+    ls, lm, lh = lums
+    grading = ColorGrading(
+        shadows=ColorWheel(0.0, 0.0, ls),
+        midtones=ColorWheel(0.0, 0.0, lm),
+        highlights=ColorWheel(0.0, 0.0, lh),
+        blend=blend,
+        balance=balance,
+    )
+    out = render_edit(pair, EditValues(color_grading=grading)) if space == "linear" else apply_color_grading(pair, grading)
+    assert float(out[0, 1, 0]) >= float(out[0, 0, 0])
+    assert int(quantize_srgb(out, bits=16)[0, 1, 0]) >= int(quantize_srgb(out, bits=16)[0, 0, 0])
+
+
 def test_apply_color_grading_scratch_reuse_read_only_and_validation():
     rng = np.random.default_rng(77)
     grading = ColorGrading(
